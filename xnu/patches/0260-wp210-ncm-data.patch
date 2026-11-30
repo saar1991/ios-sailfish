@@ -1,0 +1,414 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index cb1d660..244ecc2 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -1534,6 +1534,23 @@ wp210_battery_sample(unsigned *mv, int *ma, unsigned *percent, int *external)
+  * Mbit/s. No packets yet (step 3). wp210usb=SECS after the keys start
+  * (default 25; 0 = off: the controller is then only read, as in 0257).
+  */
++extern void wp210_net_start(void);
++extern void wp210_net_link(int up);
++extern void wp210_net_input(const uint8_t *frame, unsigned len);
++extern unsigned wp210_net_dequeue(uint8_t *out, unsigned max);
++
++#define U_RXCSR3(n)     (0x21c + ((n) - 1) * 0x10)
++#define NCM_NTB_MAX     16384
++
++static uint8_t wp210_rxb[NCM_NTB_MAX + 512];
++static uint8_t wp210_txb[2048];
++static struct {
++	unsigned rxn, txn, txoff, txbusy;
++	uint16_t seq;
++	uint64_t rx_pk, rx_ntb, rx_dg, rx_bad, tx_dg, tx_pk;
++	unsigned logged;
++} wnc;
++
+ static vm_offset_t wp210_umac, wp210_uippc;
+ #define UMR(o) (*(volatile uint32_t *)(wp210_umac + (o)))
+ #define UIR(o) (*(volatile uint32_t *)(wp210_uippc + 0xe00 + (o)))
+@@ -1766,6 +1783,9 @@ wp210_ud_request(const uint8_t *st)
+ 			if (idx == 1 && val <= 1) {
+ 				wp210_ud.alt = (uint8_t)val;
+ 				wp210_ud.notify = val == 1 ? 1 : 0;
++				wp210_net_link(val == 1);
++				wnc.rxn = 0;
++				wnc.txbusy = 0;
+ 				return 0;
+ 			}
+ 			return idx == 0 && val == 0 ? 0 : -1;
+@@ -1891,6 +1911,177 @@ wp210_ud_ep0(void)
+ 	}
+ }
+ 
++/*
++ * 0260, step 3: Ethernet over the NCM data interface, by PIO (2 MB/s or so:
++ * enough for SSH; QMU DMA later). 0259 showed Windows enumerating "Sailfish
++ * CDC NCM" (Ethernet 5) and selecting data alt 1, but "Network cable
++ * unplugged": TX1 still held the first notification (TXCSR0 0x2000010:
++ * FIFOFULL set, TXPKTRDY already clear) when the second was written over
++ * it. Now a FIFO is refilled only once FIFOFULL and TXPKTRDY are both clear.
++ *
++ * OUT: 512-byte packets gathered until a short one (or 16 KiB), then the
++ * NTB16 is unpacked (NTH16 "NCMH", NDP16 "NCM0"/"NCM1" chain, (index,
++ * length) pairs up to 0,0) and each datagram goes to ue0. The packet length
++ * is taken from RX2CSR3 bits 31:16 (MediaTek's mu3d layout, not in Linux
++ * mtu3, which only uses QMU); the first ones are logged with the raw CSRs.
++ * IN: one datagram per NTB: NTH16 at 0, NDP16 at 12, the frame at 28,
++ * padded by 4 bytes when the block would be a multiple of 512 (no ZLP).
++ */
++static inline unsigned
++le16at(const uint8_t *p)
++{
++	return p[0] | (p[1] << 8);
++}
++
++static inline uint32_t
++le32at(const uint8_t *p)
++{
++	return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static void
++wp210_ncm_parse(const uint8_t *b, unsigned n)
++{
++	wnc.rx_ntb++;
++	if (n < 12 || le32at(b) != 0x484d434eu) {
++		if (wnc.logged++ < 40) {
++			printf("SWEET USB: wp210 NTB of %u bytes: bad header %08x\n", n, n >= 4 ? le32at(b) : 0);
++		}
++		wnc.rx_bad++;
++		return;
++	}
++	unsigned blk = le16at(b + 8), ndp = le16at(b + 10);
++	if (blk == 0 || blk > n) {
++		blk = n;
++	}
++	for (int guard = 0; ndp != 0 && ndp + 8 <= blk && guard < 8; guard++) {
++		uint32_t sig = le32at(b + ndp);
++		if (sig != 0x304d434eu && sig != 0x314d434eu) {
++			wnc.rx_bad++;
++			return;
++		}
++		unsigned len = le16at(b + ndp + 4), next = le16at(b + ndp + 6);
++		for (unsigned e = ndp + 8; e + 4 <= ndp + len && e + 4 <= blk; e += 4) {
++			unsigned di = le16at(b + e), dl = le16at(b + e + 2);
++			if (di == 0 || dl == 0) {
++				break;
++			}
++			if (di + dl <= blk) {
++				wnc.rx_dg++;
++				wp210_net_input(b + di, dl);
++			} else {
++				wnc.rx_bad++;
++			}
++		}
++		ndp = next;
++	}
++}
++
++static int
++wp210_ud_rx(void)
++{
++	int moved = 0;
++	for (int k = 0; k < 64; k++) {
++		uint32_t csr = UMR(U_RXCSR0(2));
++		if (!(csr & (1u << 16))) {
++			/* a full packet came before: the next one is usually microseconds away */
++			int w = 0;
++			while (wnc.rxn != 0 && w < 40 && !(csr & (1u << 16))) {
++				delay(5);
++				csr = UMR(U_RXCSR0(2));
++				w++;
++			}
++			if (!(csr & (1u << 16))) {
++				break;
++			}
++		}
++		uint32_t c3 = UMR(U_RXCSR3(2));
++		unsigned cnt = c3 >> 16;
++		if (wnc.logged < 12) {
++			wnc.logged++;
++			printf("SWEET USB: wp210 OUT packet: RX2 CSR0 %#x CSR3 %#x -> %u bytes\n", csr, c3, cnt);
++		}
++		if (cnt > 512) {
++			cnt = 512;
++		}
++		if (wnc.rxn + cnt > sizeof(wp210_rxb)) {
++			wnc.rxn = 0;
++			wnc.rx_bad++;
++		}
++		uint8_t *d = wp210_rxb + wnc.rxn;
++		for (unsigned i = 0; i < cnt; i += 4) {
++			uint32_t w = UMR(U_FIFO(2));
++			memcpy(d + i, &w, cnt - i < 4 ? cnt - i : 4);
++		}
++		wnc.rxn += cnt;
++		wnc.rx_pk++;
++		moved = 1;
++		UMR(U_RXCSR0(2)) = (csr & ~((1u << 22) | (1u << 16))) | (1u << 16);
++		if (cnt < 512 || wnc.rxn >= NCM_NTB_MAX) {
++			wp210_ncm_parse(wp210_rxb, wnc.rxn);
++			wnc.rxn = 0;
++		}
++	}
++	return moved;
++}
++
++static int
++wp210_ud_txdata(void)
++{
++	int moved = 0;
++	for (int k = 0; k < 16; k++) {
++		if (!wnc.txbusy) {
++			unsigned n = wp210_net_dequeue(wp210_txb + 28, sizeof(wp210_txb) - 32);
++			if (n == 0) {
++				break;
++			}
++			unsigned blk = 28 + n;
++			if (blk % 512 == 0) {
++				memset(wp210_txb + blk, 0, 4);
++				blk += 4;
++			}
++			uint8_t *h = wp210_txb;
++			memcpy(h, "NCMH", 4);
++			h[4] = 12; h[5] = 0;
++			h[6] = (uint8_t)wnc.seq; h[7] = (uint8_t)(wnc.seq >> 8);
++			wnc.seq++;
++			h[8] = (uint8_t)blk; h[9] = (uint8_t)(blk >> 8);
++			h[10] = 12; h[11] = 0;
++			memcpy(h + 12, "NCM0", 4);
++			h[16] = 16; h[17] = 0; h[18] = 0; h[19] = 0;
++			h[20] = 28; h[21] = 0; h[22] = (uint8_t)n; h[23] = (uint8_t)(n >> 8);
++			memset(h + 24, 0, 4);
++			wnc.txn = blk;
++			wnc.txoff = 0;
++			wnc.txbusy = 1;
++			wnc.tx_dg++;
++		}
++		uint32_t csr = UMR(U_TXCSR0(2));
++		int w = 0;
++		while ((csr & ((1u << 25) | (1u << 16))) && w < 40) {
++			delay(5);
++			csr = UMR(U_TXCSR0(2));
++			w++;
++		}
++		if (csr & ((1u << 25) | (1u << 16))) {
++			break;          /* the host is not reading: later */
++		}
++		unsigned c = wnc.txn - wnc.txoff;
++		if (c > 512) {
++			c = 512;
++		}
++		wp210_ud_fifo_write(2, wp210_txb + wnc.txoff, c);
++		UMR(U_TXCSR0(2)) = (csr & ~(1u << 22)) | (1u << 16);
++		wnc.txoff += c;
++		wnc.tx_pk++;
++		moved = 1;
++		if (wnc.txoff >= wnc.txn) {
++			wnc.txbusy = 0;
++		}
++	}
++	return moved;
++}
++
+ static int wp210_usb_chan;
+ 
+ static void
+@@ -1969,6 +2160,8 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 	printf("SWEET USB: wp210 U2 PHY powered on: ACR3 %#x ACR4 %#x ACR6 %#x DTM0 %#x DTM1 %#x\n", UPR(0x1c),
+ 	    UPR(0x20), UPR(0x18), UPR(0x68), UPR(0x6c));
+ 
++	wp210_net_start();
++
+ 	/* disconnect, reset our state, then connect again (Linux mtu3_start + mtu3_dev_on_off) */
+ 	UMR(U_POWER_MGMT) &= ~(SOFT_CONN | SUSPENDM_ENABLE);
+ 	delay(200000);
+@@ -2014,6 +2207,9 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 				wp210_ud.config = wp210_ud.alt = wp210_ud.addr = 0;
+ 				wp210_ud.notify = 0;
+ 				notify_step = 0;
++				wp210_net_link(0);
++				wnc.rxn = 0;
++				wnc.txbusy = 0;
+ 				UMR(U_DEVICE_CONF) &= ~(0x7fu << 24);
+ 			}
+ 			if (wp210_ud.logged++ < 160) {
+@@ -2037,7 +2233,7 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 			ev = 1;
+ 		}
+ 		/* NCM notifications once the host picks data alt 1: NETWORK_CONNECTION, then CONNECTION_SPEED_CHANGE */
+-		if (wp210_ud.notify && notify_step < 2 && !(UMR(U_TXCSR0(1)) & (1u << 16))) {
++		if (wp210_ud.notify && notify_step < 2 && !(UMR(U_TXCSR0(1)) & ((1u << 16) | (1u << 25)))) {
+ 			static const uint8_t conn[8] = {0xa1, 0x00, 1, 0, 0, 0, 0, 0};
+ 			static const uint8_t spd[16] = {0xa1, 0x2a, 0, 0, 0, 0, 8, 0, 0x00, 0x08, 0x9b, 0x1c,
+ 				                        0x00, 0x08, 0x9b, 0x1c};
+@@ -2051,6 +2247,11 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 			    UMR(U_TXCSR0(1)));
+ 			notify_step++;
+ 		}
++		if (wp210_ud.config == 1 && wp210_ud.alt == 1) {
++			if (wp210_ud_rx() | wp210_ud_txdata()) {
++				ev = 2;
++			}
++		}
+ 		uint64_t now = mach_absolute_time();
+ 		if (ev) {
+ 			last_event = now;
+@@ -2059,14 +2260,16 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 			last_report = now;
+ 			if (wp210_ud.setups || wp210_ud.resets) {
+ 				printf("SWEET USB: wp210 state: address %u config %u alt %u speed %u, %u setups, %u resets, "
+-				    "POWER %#x DEVCONF %#x RX2 %#x\n", wp210_ud.addr, wp210_ud.config, wp210_ud.alt,
+-				    wp210_ud.speed, wp210_ud.setups, wp210_ud.resets, UMR(U_POWER_MGMT), UMR(U_DEVICE_CONF),
+-				    UMR(U_RXCSR0(2)));
++				    "RX2 %#x TX2 %#x; in %llu packets %llu NTBs %llu frames %llu bad, out %llu frames %llu packets\n",
++				    wp210_ud.addr, wp210_ud.config, wp210_ud.alt, wp210_ud.speed, wp210_ud.setups, wp210_ud.resets,
++				    UMR(U_RXCSR0(2)), UMR(U_TXCSR0(2)), wnc.rx_pk, wnc.rx_ntb, wnc.rx_dg, wnc.rx_bad, wnc.tx_dg,
++				    wnc.tx_pk);
+ 			}
+ 		}
+ 		/* 0.25 ms after activity, 2 ms when quiet */
+-		(void)assert_wait_timeout(&wp210_usb_chan, THREAD_UNINT, now - last_event < quiet ? 250 : 2000,
+-		    NSEC_PER_USEC);
++		/* 50 us while frames move, 0.25 ms after other activity, 1 ms when quiet */
++		(void)assert_wait_timeout(&wp210_usb_chan, THREAD_UNINT,
++		    ev == 2 ? 50 : now - last_event < quiet ? 250 : 1000, NSEC_PER_USEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+ }
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 9c42e45..67d8c20 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -490,6 +490,8 @@ ud_rx_arm(void)
+ 	ud_start_trb(EP_RX, UD_TRB_RX, UD_RX, UD_FRAME_MAX, TRBCTL_NORMAL);
+ }
+ 
++static void ud_input(const void *src, uint32_t len);
++
+ static void
+ ud_rx_done(void)
+ {
+@@ -497,6 +499,14 @@ ud_rx_done(void)
+ 	ud_sync(UD_TRB_RX, 16);
+ 	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
+ 	ud_sync(UD_RX, UD_FRAME_MAX);
++	ud_input((const void *)(ud.dma + UD_RX), len);
++	ud_rx_arm();
++}
++
++/* One received Ethernet frame (no CRC) to the stack. */
++static void
++ud_input(const void *src, uint32_t len)
++{
+ 	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+ 		/*
+ 		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
+@@ -508,7 +518,7 @@ ud_rx_done(void)
+ 		    mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
+ 		    (mbuf_flags(m) & MBUF_EXT) && mbuf_maxlen(m) >= len) {
+ 			struct ifnet_stat_increment_param stats = {};
+-			memcpy(mbuf_data(m), (const void *)(ud.dma + UD_RX), len);
++			memcpy(mbuf_data(m), src, len);
+ 			mbuf_setlen(m, len);
+ 			mbuf_pkthdr_setlen(m, len);
+ 			void *frame_header = mbuf_data(m);
+@@ -524,7 +534,6 @@ ud_rx_done(void)
+ 			mbuf_freem(m);
+ 		}
+ 	}
+-	ud_rx_arm();
+ }
+ 
+ /* Start the next queued frame if the IN endpoint is idle. ud.lock held. */
+@@ -553,6 +562,8 @@ ud_tx_kick_locked(void)
+ 	}
+ }
+ 
++static int ud_wp210;            /* 1: the WP210 MTU3 gadget (bsd/dev/sweet_keys.c) moves the frames */
++
+ static errno_t
+ ud_if_output(ifnet_t ifp, mbuf_t m)
+ {
+@@ -566,7 +577,9 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
+ 	ifnet_stat_increment_out(ifp, 1, mbuf_pkthdr_len(m), 0);
+ 	ud.txq[(ud.txq_head + ud.txq_count) % UD_TXQ] = m;
+ 	ud.txq_count++;
+-	ud_tx_kick_locked();
++	if (!ud_wp210) {
++		ud_tx_kick_locked();
++	}
+ 	lck_mtx_unlock(ud.lock);
+ 	return 0;
+ }
+@@ -812,6 +825,70 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 	}
+ }
+ 
++/*
++ * 0260: the same ue0 (192.168.7.2/24) and live log for the WP210, whose
++ * MTU3 CDC NCM gadget in sweet_keys.c unpacks and packs the NTBs and calls
++ * these with plain Ethernet frames.
++ */
++void
++wp210_net_start(void)
++{
++	thread_t thread;
++	if (ud_wp210) {
++		return;
++	}
++	ud_wp210 = 1;
++	ud_if_create();
++	int livelog = 1;
++	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
++	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++void
++wp210_net_link(int up)
++{
++	ud.configured = up != 0;
++}
++
++void
++wp210_net_input(const uint8_t *frame, unsigned len)
++{
++	ud_input(frame, len);
++}
++
++/* Next frame to send, copied to out (at most max bytes): its length, or 0 if none. */
++unsigned
++wp210_net_dequeue(uint8_t *out, unsigned max)
++{
++	unsigned len = 0;
++	if (ud.lock == NULL) {
++		return 0;
++	}
++	lck_mtx_lock(ud.lock);
++	while (ud.txq_count > 0 && len == 0) {
++		mbuf_t m = ud.txq[ud.txq_head];
++		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
++		ud.txq_count--;
++		size_t n = mbuf_pkthdr_len(m);
++		if (n <= max) {
++			mbuf_copydata(m, 0, n, out);
++			len = (unsigned)n;
++			ud.tx_frames++;
++		}
++		mbuf_freem(m);
++	}
++	lck_mtx_unlock(ud.lock);
++	return len;
++}
++
++unsigned
++wp210_net_pending(void)
++{
++	return ud.txq_count;
++}
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
