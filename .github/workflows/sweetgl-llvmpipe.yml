@@ -86,7 +86,7 @@ jobs:
           done
   sshbundle:
     if: ${{ inputs.ssh_bundle == 'yes' }}
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
