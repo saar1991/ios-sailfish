@@ -1,0 +1,38 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index c2ccd16..6f7f436 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6390,6 +6390,33 @@ exec_check_permissions(struct image_params *imgp)
+ 	if ((vp->v_mount->mnt_flag & MNT_NOSUID) || (p->p_lflag & P_LTRACED)) {
+ 		vap->va_mode &= ~(VSUID | VSGID);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * 0261: the SSH server for USB networking. backboardd (uid 501) unpacks
++	 * it from the sweetgl shim file and starts it, but it must run as root
++	 * to log in root: this one path is treated as setuid/setgid root.
++	 * Boot-arg wp210ssh=0 turns it off.
++	 */
++	{
++		static int sweet_ssh = -1;
++		if (sweet_ssh < 0) {
++			int v = 1;
++			(void)PE_parse_boot_argn("wp210ssh", &v, sizeof(v));
++			sweet_ssh = v != 0;
++		}
++		if (sweet_ssh && vap->va_uid == 501 && (vap->va_mode & (S_IWGRP | S_IWOTH)) == 0) {
++			char path[96];          /* longer paths fail with ENOSPC: not ours */
++			int len = sizeof(path);
++			if (vn_getpath(vp, path, &len) == 0 &&
++			    strcmp(path, "/private/var/mobile/Library/sweetssh/bin/dropbear") == 0) {
++				vap->va_mode |= VSUID | VSGID;
++				vap->va_uid = 0;
++				vap->va_gid = 0;
++				printf("SWEET SSH: %s runs as root\n", path);
++			}
++		}
++	}
++#endif
+ 
+ 	/*
+ 	 * Disable _POSIX_SPAWN_ALLOW_DATA_EXEC and _POSIX_SPAWN_DISABLE_ASLR
