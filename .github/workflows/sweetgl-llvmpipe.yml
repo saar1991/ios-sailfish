@@ -38,7 +38,7 @@ on:
         default: iPhone10,1
 
 concurrency:
-  group: sweetgl-llvmpipe-${{ github.ref }}-${{ inputs.ssh_bundle }}-${{ inputs.hash_from_run }}-${{ inputs.dyld_a2s != '' || inputs.dyld_disass != '' }}
+  group: sweetgl-llvmpipe-${{ github.ref }}-${{ inputs.runner }}-${{ inputs.ssh_bundle }}-${{ inputs.hash_from_run }}-${{ inputs.dyld_a2s != '' || inputs.dyld_disass != '' }}
   cancel-in-progress: true
 
 jobs:
