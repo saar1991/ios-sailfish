@@ -1466,3 +1466,18 @@ The changes come from the iOS boot in the trace image, not from our install.
   - endpoints PIO, slot 0: TX1 interrupt 16, TX2 bulk 512 (FIFO 512), RX2 bulk 512;
   - selecting alt 1 queues NETWORK_CONNECTION and CONNECTION_SPEED_CHANGE (480 Mbit/s);
   - every SETUP is logged (`SWEET USB: wp210 SETUP ...`). No data path yet.
+
+## 0259 / 0260: USB networking works (2026-11-30)
+
+- **0258:** pull-up on, host saw nothing.
+- **0259:** the XSPHY U2 port (0x11e40000 + 0x300) was in LK's save-current state (DTM0 0x2be00d4: suspend/xcvr/pulldowns forced; DTM1 0). Linux u2_phy_instance_power_on + device-mode IDDIG left DTM0 0x2000000 and DTM1 0x226. Windows then enumerated it: "Sailfish CDC NCM" (Ethernet 5, UsbNcm), with SET_INTERFACE data alt 1. But it showed "cable unplugged": TX1 had been refilled while still FIFOFULL.
+- **0260 (xnu run 46489699687), PIO data path:**
+  - RX2CSR3 bits 31:16 = OUT packet length (confirmed: 100, 108, 92 ... bytes);
+  - RXPKTRDY (CSR0 bit 16) is acked by writing 1;
+  - TX waits for FIFOFULL (bit 25) and TXPKTRDY to clear.
+  - NTB16 in and out (one datagram per IN NTB). ue0 = 192.168.7.2/24 (sweet_usb.c ifnet, `wp210_net_*` glue); live console log as UDP to 192.168.7.1:5140.
+- **Results:** `ping 192.168.7.2` from Windows, 4/4 replies at 1-2 ms. After about 40 s: in 189 packets / 182 NTBs / 190 frames, 0 bad; out 181 frames / 267 packets. Windows shows "Unidentified network" (connected).
+- **PC side:**
+  - `netsh interface ipv4 set address name="Ethernet 5" static 192.168.7.1 255.255.255.0`
+  - firewall rule for UDP 5140
+  - PowerShell UdpClient listener for the log.
