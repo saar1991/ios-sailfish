@@ -1481,3 +1481,16 @@ The changes come from the iOS boot in the trace image, not from our install.
   - `netsh interface ipv4 set address name="Ethernet 5" static 192.168.7.1 255.255.255.0`
   - firewall rule for UDP 5140
   - PowerShell UdpClient listener for the log.
+
+## SSH over USB (2026-11-30)
+
+- **Kernel 0261** (xnu run 46494305116): exec of `/private/var/mobile/Library/sweetssh/bin/dropbear` runs it as setuid/setgid root, if the file is owned by 501 and not group/other writable. Boot-arg `wp210ssh=0` turns this off.
+- **Bundle** (sweetgl-llvmpipe `ssh_bundle=yes`, run 46500535101 on macos-15-intel; tools/sweetssh):
+  - contents: dropbear 2026.94 (patched: root password `alpine`, shell `/var/mobile/Library/sweetssh/bin/sh`, no /etc/shells check, no privilege drop), dbclient, dropbearkey, scp, OpenSSH 10.2p1 sftp-server, dash 0.5.12 (`sh`), toybox 0.8.15 plus 92 applet symlinks;
+  - 99 entries, 1734240 bytes, sha256 f3e23884…;
+  - format: pack.py, "SWSSHB01".
+- **Shim 606a1cb** (run 46505484969, macos-15-intel: no arm64 runners were free for hours; the LLVM cache was rebuilt for an x64 host):
+  - sweet_ssh.c runs in backboardd (uid 501). After 5 s it reads the bundle at 96 MiB in its own file (arm64SURamDisk.dmg), unpacks it to /var/mobile/Library/sweetssh (`.bundle-id` stamp), then starts and restarts `dropbear -F -E -R -p 22`, logging to dropbear.log there.
+  - dylib 51412768 bytes, b7eaf67a…; payload with the bundle 1f781009…
+- **Install script:** `notes/scripts/install-sweetgl-ssh-606a1cb.sh` (OLD = 242e54d payload 43bbae66…; the bundle goes at block 24576 of the space).
+- **Workflow changes:** concurrency group per mode/runner; the hash mode takes `bundle_from_run` and can run on ubuntu-latest.
