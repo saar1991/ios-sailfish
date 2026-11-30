@@ -8,8 +8,14 @@ W=${W:-$PWD/sweetssh-work}
 mkdir -p "$OUT/bin" "$W"
 SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 export CC="$(xcrun -sdk iphoneos -f clang) -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0"
-export CFLAGS="-Os"
+export CFLAGS="-Os -Werror=unguarded-availability-new"
 HOSTCC="xcrun -sdk macosx clang"
+# one-word compiler for toybox's scripts
+cat > "$W/ios-cc" <<C
+#!/bin/sh
+exec $CC "\$@"
+C
+chmod +x "$W/ios-cc"
 HOST=aarch64-apple-darwin
 
 # --- dropbear (server, scp, key tool) ---
@@ -29,7 +35,8 @@ cp dropbear dbclient dropbearkey scp "$OUT/bin/"
 cd "$W"
 curl -fsSL -o dash.tgz "http://gondor.apana.org.au/~herbert/dash/files/dash-${DASH_VERSION:-0.5.12}.tar.gz"
 tar xzf dash.tgz && cd dash-*/
-./configure --host=$HOST CC_FOR_BUILD="$HOSTCC"
+# strchrnul is iOS 18.4+: dash's own fallback instead
+./configure --host=$HOST CC_FOR_BUILD="$HOSTCC" ac_cv_func_strchrnul=no
 make -j8
 cp src/dash "$OUT/bin/sh"
 
@@ -37,8 +44,8 @@ cp src/dash "$OUT/bin/sh"
 cd "$W"
 if git clone -q --depth 1 --branch "${TOYBOX_TAG:-0.8.15}" https://github.com/landley/toybox.git; then
 	cd toybox
-	if make macos_defconfig HOSTCC="$HOSTCC" && \
-	    make -j8 toybox HOSTCC="$HOSTCC" CC="$CC" CFLAGS="-Os" LDFLAGS="" NOSTRIP=1; then
+	if make macos_defconfig HOSTCC="$HOSTCC" CC="$W/ios-cc" && \
+	    make -j8 toybox HOSTCC="$HOSTCC" CC="$W/ios-cc" CFLAGS="$CFLAGS" LDFLAGS="" NOSTRIP=1; then
 		cp toybox "$OUT/bin/toybox"
 	else
 		echo "TOYBOX FAILED" | tee "$OUT/toybox-failed.txt"
@@ -49,7 +56,7 @@ fi
 cd "$W"
 if curl -fsSL -o openssh.tgz "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${OPENSSH_VERSION:-10.2p1}.tar.gz"; then
 	tar xzf openssh.tgz && cd openssh-*/
-	if ./configure --host=$HOST --without-openssl --without-zlib --disable-strip \
+	if ./configure --host=$HOST --without-openssl --without-zlib --disable-strip ac_cv_func_getentropy=no \
 	    --without-pam --without-selinux && make -j8 sftp-server; then
 		cp sftp-server "$OUT/bin/sftp-server"
 	else
