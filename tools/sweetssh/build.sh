@@ -45,6 +45,9 @@ cp src/dash "$OUT/bin/sh"
 cd "$W"
 if git clone -q --depth 1 --branch "${TOYBOX_TAG:-0.8.15}" https://github.com/landley/toybox.git; then
 	cd toybox
+	# toybox's scripts need GNU sed
+	brew install gnu-sed >/dev/null 2>&1 || true
+	export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
 	if make macos_defconfig HOSTCC="$HOSTCC" CC="$W/ios-cc" && \
 	    make -j8 toybox HOSTCC="$HOSTCC" CC="$W/ios-cc" CFLAGS="$CFLAGS" LDFLAGS="" NOSTRIP=1; then
 		cp toybox "$OUT/bin/toybox"
@@ -57,6 +60,8 @@ fi
 cd "$W"
 if curl -fsSL -o openssh.tgz "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${OPENSSH_VERSION:-10.2p1}.tar.gz"; then
 	tar xzf openssh.tgz && cd openssh-*/
+	# a MacTypes.h typedef has the same name
+	perl -pi -e 's/\bHandle\b/SftpHandle/g' sftp-server.c
 	if ./configure --host=$HOST --without-openssl --without-zlib --disable-strip ac_cv_func_getentropy=no \
 	    --without-pam --without-selinux && make -j8 sftp-server; then
 		cp sftp-server "$OUT/bin/sftp-server"
