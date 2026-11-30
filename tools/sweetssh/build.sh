@@ -36,8 +36,9 @@ cd "$W"
 curl -fsSL -o dash.tgz "http://gondor.apana.org.au/~herbert/dash/files/dash-${DASH_VERSION:-0.5.12}.tar.gz"
 tar xzf dash.tgz && cd dash-*/
 # strchrnul is iOS 18.4+: dash's own fallback instead
-./configure --host=$HOST CC_FOR_BUILD="$HOSTCC" ac_cv_func_strchrnul=no
-make -j8
+# (dash's static fallback inherits the SDK's availability note: warning only)
+CFLAGS="-Os" ./configure --host=$HOST CC_FOR_BUILD="$HOSTCC" ac_cv_func_strchrnul=no
+make -j8 CFLAGS="-Os"
 cp src/dash "$OUT/bin/sh"
 
 # --- toybox: ls, cp, cat, ps, ... (best effort) ---
@@ -77,6 +78,14 @@ P
 for b in "$OUT"/bin/*; do
 	codesign -f -s - --entitlements "$W/ent.plist" "$b"
 	file "$b"
+done
+
+# --- nothing may import a function iOS 16 lacks (it would be a NULL weak import) ---
+for b in "$OUT"/bin/*; do
+	if xcrun nm -u "$b" | grep -E '_(strchrnul|getentropy)$'; then
+		echo "$b imports an iOS 17+ function" >&2
+		exit 1
+	fi
 done
 
 # --- bundle ---
