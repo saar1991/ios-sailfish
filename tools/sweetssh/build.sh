@@ -16,6 +16,14 @@ cat > "$W/ios-cc" <<C
 exec $CC "\$@"
 C
 chmod +x "$W/ios-cc"
+# macOS headers the iOS SDK leaves out (toybox)
+mkdir -p "$W/compat/sys"
+cat > "$W/compat/sys/disk.h" <<'D'
+#include <sys/ioctl.h>
+#include <stdint.h>
+#define DKIOCGETBLOCKSIZE  _IOR('d', 24, uint32_t)
+#define DKIOCGETBLOCKCOUNT _IOR('d', 25, uint64_t)
+D
 HOST=aarch64-apple-darwin
 
 # --- dropbear (server, scp, key tool) ---
@@ -49,7 +57,7 @@ if git clone -q --depth 1 --branch "${TOYBOX_TAG:-0.8.15}" https://github.com/la
 	brew install gnu-sed >/dev/null 2>&1 || true
 	export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
 	if make macos_defconfig HOSTCC="$HOSTCC" CC="$W/ios-cc" && \
-	    make -j8 toybox HOSTCC="$HOSTCC" CC="$W/ios-cc" CFLAGS="$CFLAGS" LDFLAGS="" NOSTRIP=1; then
+	    make -j8 toybox HOSTCC="$HOSTCC" CC="$W/ios-cc" CFLAGS="$CFLAGS -I$W/compat" LDFLAGS="" NOSTRIP=1; then
 		cp toybox "$OUT/bin/toybox"
 	else
 		echo "TOYBOX FAILED" | tee "$OUT/toybox-failed.txt"
