@@ -9,7 +9,7 @@ mkdir -p "$OUT/bin" "$W"
 SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 export CC="$(xcrun -sdk iphoneos -f clang) -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0"
 export CFLAGS="-Os"
-HOSTCC=$(xcrun -sdk macosx -f clang)
+HOSTCC="xcrun -sdk macosx clang"
 HOST=aarch64-apple-darwin
 
 # --- dropbear (server, scp, key tool) ---
