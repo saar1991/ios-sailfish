@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index e361508..cb1d660 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -1926,6 +1926,49 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 		printf("SWEET USB: wp210 device side powered down (IPPC CTRL2 %#x): not started\n", UIR(0x08));
+ 		return;
+ 	}
++	/*
++	 * 0259: with 0258 the pull-up went on and the host saw nothing at all
++	 * (no reset, no speed change; log 2026-11-30). LK's last USB step is
++	 * usually the PHY "save current" power-off (Linux xsphy
++	 * u2_phy_instance_power_off): transceiver suspended, D+/D- pulled down,
++	 * session ended. So the U2 PHY (XSPHY port 0, 0x11e40000, registers at
++	 * +0x300) is dumped and powered on as Linux's u2_phy_instance_power_on
++	 * does, then put in device mode (u2_phy_instance_set_mode).
++	 */
++	vm_offset_t phy = ml_io_map(0x11e40000u, 0x1000);
++	if (phy == 0) {
++		return;
++	}
++#define UPR(o) (*(volatile uint32_t *)(phy + 0x300 + (o)))
++	printf("SWEET USB: wp210 U2 PHY as LK left it: ACR0 %#x ACR1 %#x ACR2 %#x ACR3 %#x ACR4 %#x ACR5 %#x ACR6 %#x "
++	    "DTM0 %#x DTM1 %#x\n", UPR(0x00), UPR(0x04), UPR(0x08), UPR(0x1c), UPR(0x20), UPR(0x14), UPR(0x18),
++	    UPR(0x68), UPR(0x6c));
++	{
++		const uint32_t FORCE_UART = 1u << 26, FORCE_SUSPENDM = 1u << 18, RG_SUSPENDM = 1u << 3;
++		const uint32_t DTM0_PART = (1u << 23) | (1u << 21) | (1u << 20) | (1u << 19) | (1u << 18) |
++		    (1u << 17) | (1u << 7) | (1u << 6) | (1u << 2);
++		UPR(0x68) |= FORCE_SUSPENDM;
++		UPR(0x68) &= ~RG_SUSPENDM;
++		UPR(0x68) |= RG_SUSPENDM;
++		delay(30);
++		UPR(0x68) &= ~FORCE_SUSPENDM;
++		UPR(0x68) &= ~RG_SUSPENDM;
++		UPR(0x68) &= ~FORCE_UART;
++		UPR(0x6c) &= ~(1u << 16);                       /* RG_UART_EN */
++		UPR(0x20) &= ~((1u << 9) | (1u << 8));          /* GPIO mode off */
++		UPR(0x68) &= ~FORCE_SUSPENDM;
++		UPR(0x68) &= ~((3u << 4) | (0xfu << 10) | DTM0_PART);
++		UPR(0x18) &= ~(1u << 23);                       /* BC11_SW_EN */
++		UPR(0x18) |= 1u << 20;                          /* OTG_VBUSCMP_EN */
++		UPR(0x6c) = (UPR(0x6c) | (1u << 5) | (1u << 2)) & ~(1u << 4);   /* VBUSVALID, AVALID, not SESSEND */
++		UPR(0x18) = (UPR(0x18) & ~(3u << 30)) | (1u << 30);              /* U2_PHY_REV6 = 1 */
++		delay(800);
++		UPR(0x6c) |= (1u << 9) | (1u << 1);             /* device: FORCE_IDDIG, IDDIG = 1 */
++		delay(100);
++	}
++	printf("SWEET USB: wp210 U2 PHY powered on: ACR3 %#x ACR4 %#x ACR6 %#x DTM0 %#x DTM1 %#x\n", UPR(0x1c),
++	    UPR(0x20), UPR(0x18), UPR(0x68), UPR(0x6c));
++
+ 	/* disconnect, reset our state, then connect again (Linux mtu3_start + mtu3_dev_on_off) */
+ 	UMR(U_POWER_MGMT) &= ~(SOFT_CONN | SUSPENDM_ENABLE);
+ 	delay(200000);
+@@ -1946,8 +1989,19 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 	uint64_t last_event = mach_absolute_time(), quiet, last_report = 0, rep;
+ 	nanoseconds_to_absolutetime(500ull * NSEC_PER_MSEC, &quiet);
+ 	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &rep);
+-	unsigned notify_step = 0;
++	unsigned notify_step = 0, watch = 0;
++	uint64_t t_on = mach_absolute_time(), ms;
++	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &ms);
+ 	for (;;) {
++		/* 0259: the line state at 0.1, 0.5, 2 and 8 s after the pull-up, events or not */
++		static const unsigned watch_ms[] = {100, 500, 2000, 8000};
++		if (watch < 4 && mach_absolute_time() - t_on > watch_ms[watch] * ms) {
++			printf("SWEET USB: wp210 +%u ms: OPSTATE %#x DEVCONF %#x COMMON %#x LINK %#x RESET_INFO %#x POWER %#x "
++			    "IPPC STS1 %#x OTG %#x, PHY DTM0 %#x DTM1 %#x\n", watch_ms[watch], UMR(0x2460), UMR(U_DEVICE_CONF),
++			    UMR(U_COMMON_INTR), UMR(U_LINK_INTR), UMR(U_LINK_RESET_INFO), UMR(U_POWER_MGMT), UIR(0x10),
++			    UIR(0x18), UPR(0x68), UPR(0x6c));
++			watch++;
++		}
+ 		uint32_t comm = UMR(U_COMMON_INTR);
+ 		uint32_t link = UMR(U_LINK_INTR);
+ 		int ev = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 206eb1b..c1ca46a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -247,7 +247,7 @@ public:
+ 	 * The picture keeps its aspect: fPanelH is the scaled height, fPanelY0 its
+ 	 * first row on the panel (fPanelRealH rows), the rest stays black.
+ 	 */
+-	uint32_t      fPanelBpp, fPanelY0, fPanelRealH, fBarsCleared;
++	uint32_t      fPanelBpp, fPanelY0, fPanelRealH, fBarsCleared, fBarTick;
+ 	IOBufferMemoryDescriptor *fShadow;
+ 	uint8_t      *fRow, *fOut;     /* one source row, one panel row */
+ 	uint32_t     *fXmap;           /* panel column -> byte offset in fRow */
+@@ -740,7 +740,12 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 		return;
+ 	}
+ 	uint32_t n = x1 - x0;
+-	if (fPanelBpp == 4 && fPanelY0 != 0 && fBarsCleared < 4) {
++	/*
++	 * 0259: also every 512th copy. A console line drawn after the first
++	 * four copies (before sweetfb_noconsole mutes it) stayed in the bottom
++	 * bar for good ("exec xpcproxy", photo 2026-11-30).
++	 */
++	if (fPanelBpp == 4 && fPanelY0 != 0 && (fBarsCleared < 4 || (++fBarTick & 511) == 0)) {
+ 		/* black above and below the picture (the boot console drew there) */
+ 		fBarsCleared++;
+ 		uint32_t *o = (uint32_t *)fOut;
