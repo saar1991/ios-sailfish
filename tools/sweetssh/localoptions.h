@@ -14,3 +14,6 @@
 #define DROPBEAR_SVR_AGENTFWD 0
 #define DROPBEAR_CLI_AGENTFWD 0
 #define DO_MOTD 0
+/* iOS has no setresgid(); only root logs in here anyway */
+#define DROPBEAR_SVR_DROP_PRIVS 0
+#define DROPBEAR_SVR_LOCALSTREAMFWD 0
