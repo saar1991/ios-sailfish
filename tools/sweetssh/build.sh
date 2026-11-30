@@ -57,6 +57,7 @@ if git clone -q --depth 1 --branch "${TOYBOX_TAG:-0.8.15}" https://github.com/la
 	brew install gnu-sed >/dev/null 2>&1 || true
 	export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
 	if make macos_defconfig HOSTCC="$HOSTCC" CC="$W/ios-cc" && \
+	    sed -i 's/^CONFIG_READAHEAD=y/# CONFIG_READAHEAD is not set/' .config && \
 	    make -j8 toybox HOSTCC="$HOSTCC" CC="$W/ios-cc" CFLAGS="$CFLAGS -I$W/compat" LDFLAGS="" NOSTRIP=1; then
 		cp toybox "$OUT/bin/toybox"
 	else
