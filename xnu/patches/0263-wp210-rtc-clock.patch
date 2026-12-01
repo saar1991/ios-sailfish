@@ -1,0 +1,80 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 244ecc2..224072f 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -339,6 +339,67 @@ out:
+ /* 0257: the latest MT6363 TOPSTATUS (bit 2: USB power present), ~0u until read; for SweetBattery */
+ volatile uint32_t wp210_topstatus = ~0u;
+ 
++/*
++ * 0263: the date and time from the MT6685 RTC (SPMI slave 9, RTC at 0x580;
++ * Linux rtc-mt6685.c): TC_SEC..TC_YEA at +0x12..+0x1e, one 16-bit register
++ * each (low byte), month 1-12, year since 1968, kept in UTC as Android sets
++ * it. Read only (no BBPU reload): read until two passes agree, then the
++ * kernel calendar is set from it, as settimeofday() would. Until now the
++ * clock started at 0 (1 Jan 1970). Boot-arg wp210rtc=0 turns it off.
++ */
++extern void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
++
++static int64_t
++wp210_days_from_civil(int y, unsigned m, unsigned d)
++{
++	y -= m <= 2;
++	const int era = (y >= 0 ? y : y - 399) / 400;
++	const unsigned yoe = (unsigned)(y - era * 400);
++	const unsigned doy = (153 * (m + (m > 2 ? (unsigned)-3 : 9)) + 2) / 5 + d - 1;
++	const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++	return (int64_t)era * 146097 + (int64_t)doe - 719468;
++}
++
++static void
++wp210_rtc_set_clock(void)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("wp210rtc", &on, sizeof(on));
++	if (!on || wp210_pmif == 0) {
++		return;
++	}
++	uint32_t t[7], u[7];
++	int tries;
++	for (tries = 0; tries < 5; tries++) {
++		int bad = 0;
++		for (int i = 0; i < 7; i++) {
++			bad |= wp210_pmic_rd(9, 0x580 + 0x12 + 2 * i, &t[i]);
++		}
++		for (int i = 0; i < 7; i++) {
++			bad |= wp210_pmic_rd(9, 0x580 + 0x12 + 2 * i, &u[i]);
++		}
++		if (bad) {
++			printf("SWEET RTC: wp210 MT6685 read failed\n");
++			return;
++		}
++		if (memcmp(t, u, sizeof(t)) == 0) {
++			break;
++		}
++	}
++	unsigned sec = t[0] & 0x3f, min = t[1] & 0x3f, hour = t[2] & 0x1f, mday = t[3] & 0x1f;
++	unsigned mon = t[5] & 0xf;
++	int year = 1968 + (int)(t[6] & 0x7f);
++	printf("SWEET RTC: wp210 MT6685 %04d-%02u-%02u %02u:%02u:%02u UTC (raw %x %x %x %x %x %x %x)\n", year, mon,
++	    mday, hour, min, sec, t[0], t[1], t[2], t[3], t[4], t[5], t[6]);
++	if (year < 2024 || mon < 1 || mon > 12 || mday < 1 || mday > 31 || hour > 23 || min > 59 || sec > 59) {
++		printf("SWEET RTC: wp210 RTC time not plausible: clock left alone\n");
++		return;
++	}
++	int64_t secs = wp210_days_from_civil(year, mon, mday) * 86400 + hour * 3600 + min * 60 + sec;
++	clock_set_calendar_microtime((clock_sec_t)secs, 0);
++	printf("SWEET RTC: kernel calendar set to %lld\n", (long long)secs);
++}
++
+ static void
+ wp210_keys_thread(void *arg, wait_result_t result)
+ {
+@@ -349,6 +410,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 	int pmic_ok = 0, pmic_fail = 0, pwr = 0, volup = 0;
+ 	(void)arg;
+ 	(void)result;
++	wp210_rtc_set_clock();
+ 	if (wp210_keymap) {
+ 		code[0] = 2;            /* volume down */
+ 		code[1] = KEY_HOME;     /* red side key */
