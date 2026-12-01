@@ -80,6 +80,10 @@ if curl -fsSL -o openssh.tgz "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portab
 	fi
 fi
 
+# --- ps and dmesg (iOS has none; toybox's are Linux-only) ---
+$CC $CFLAGS -o "$OUT/bin/ps" "$HERE/ps.c"
+$CC $CFLAGS -o "$OUT/bin/dmesg" "$HERE/dmesg.c"
+
 # --- sign (ad hoc; the kernel's AMFI is permissive, entitlements for good measure) ---
 cat > "$W/ent.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
