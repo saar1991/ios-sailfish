@@ -1,0 +1,862 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 7068283..a1ac03e 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -20,8 +20,12 @@
+ #include <kern/locks.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void sweet_hid_key(int key, int down);
+ void sweet_keys_init(void);
+ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+@@ -1711,6 +1715,7 @@ static struct {
+ 	uint8_t config, alt, addr, speed, notify;
+ 	unsigned setups, resets, logged;
+ } wp210_ud;
++static unsigned wp210_ud_oreq;          /* class request whose OUT data is being read (0267) */
+ 
+ static void
+ wp210_ud_fifo_write(unsigned ep, const uint8_t *src, unsigned len)
+@@ -1762,21 +1767,32 @@ wp210_ud_tx(void)
+ 	UMR(U_EP0CSR) = (UMR(U_EP0CSR) & EP0_W1C) | EP0_TXPKTRDY;
+ }
+ 
++static void
++wp210_ud_config_ep2(void)
++{
++	UMR(U_TXCSR0(2)) = 512;
++	UMR(U_TXCSR1(2)) = 0;
++	UMR(U_TXCSR2(2)) = (9u << 16) | (512u >> 4);
++	UMR(U_RXCSR0(2)) = 512;
++	UMR(U_RXCSR1(2)) = 0;
++	UMR(U_RXCSR2(2)) = (9u << 16) | 0;
++}
++
++static void wp210_qmu_off(void);
++static void wp210_qmu_start(void);
++static void wp210_ud_ntb_input_size(uint32_t v);
++
+ static void
+ wp210_ud_config_eps(void)
+ {
++	wp210_qmu_off();
+ 	/* EP reset, then TX1 interrupt 16 (fifo 0), TX2 bulk 512 (fifo 512), RX2 bulk 512 (fifo 0); PIO, slot 0 */
+ 	UMR(U_EP_RST) = (1u << 17) | (1u << 18) | (1u << 2);
+ 	UMR(U_EP_RST) = 0;
+ 	UMR(U_TXCSR0(1)) = 16;
+ 	UMR(U_TXCSR1(1)) = 1u << 4;
+ 	UMR(U_TXCSR2(1)) = (9u << 24) | (9u << 16) | (0u >> 4);
+-	UMR(U_TXCSR0(2)) = 512;
+-	UMR(U_TXCSR1(2)) = 0;
+-	UMR(U_TXCSR2(2)) = (9u << 16) | (512u >> 4);
+-	UMR(U_RXCSR0(2)) = 512;
+-	UMR(U_RXCSR1(2)) = 0;
+-	UMR(U_RXCSR2(2)) = (9u << 16) | 0;
++	wp210_ud_config_ep2();
+ 	printf("SWEET USB: wp210 endpoints: TX1 %#x/%#x/%#x TX2 %#x/%#x/%#x RX2 %#x/%#x/%#x\n",
+ 	    UMR(U_TXCSR0(1)), UMR(U_TXCSR1(1)), UMR(U_TXCSR2(1)), UMR(U_TXCSR0(2)), UMR(U_TXCSR1(2)),
+ 	    UMR(U_TXCSR2(2)), UMR(U_RXCSR0(2)), UMR(U_RXCSR1(2)), UMR(U_RXCSR2(2)));
+@@ -1848,6 +1864,11 @@ wp210_ud_request(const uint8_t *st)
+ 				wp210_net_link(val == 1);
+ 				wnc.rxn = 0;
+ 				wnc.txbusy = 0;
++				if (val == 1) {
++					wp210_qmu_start();      /* 0267 */
++				} else {
++					wp210_qmu_off();
++				}
+ 				return 0;
+ 			}
+ 			return idx == 0 && val == 0 ? 0 : -1;
+@@ -1868,6 +1889,7 @@ wp210_ud_request(const uint8_t *st)
+ 		case 0x84: case 0x88: case 0x43: case 0x40: case 0x41: case 0x42:  /* SET_NTB_FORMAT etc. */
+ 			return wlen ? 2 : 0;
+ 		case 0x86:                                                          /* SET_NTB_INPUT_SIZE */
++			wp210_ud_oreq = 0x86;   /* 0267: the size is kept (wp210_ud_ep0) */
+ 			return wlen ? 2 : 0;
+ 		default:
+ 			return -1;
+@@ -1916,6 +1938,9 @@ wp210_ud_ep0(void)
+ 				cnt = 64;
+ 			}
+ 			wp210_ud_fifo_read(tmp, cnt);
++			if (wp210_ud_oreq == 0x86 && wp210_ud.rxlen == 0 && cnt >= 4) {
++				wp210_ud_ntb_input_size(tmp[0] | (tmp[1] << 8) | (tmp[2] << 16) | ((uint32_t)tmp[3] << 24));
++			}
+ 			wp210_ud.rxlen += cnt;
+ 			uint32_t w = (csr & EP0_W1C) | EP0_RXPKTRDY;
+ 			if (cnt < 64 || wp210_ud.rxlen >= wp210_ud.len) {
+@@ -1938,6 +1963,7 @@ wp210_ud_ep0(void)
+ 				break;
+ 			}
+ 			wp210_ud_fifo_read(st, 8);
++			wp210_ud_oreq = 0;
+ 			unsigned wlen = st[6] | (st[7] << 8);
+ 			int r = wp210_ud_request(st);
+ 			wp210_ud.setups++;
+@@ -2144,6 +2170,414 @@ wp210_ud_txdata(void)
+ 	return moved;
+ }
+ 
++/*
++ * 0267: the data endpoints by DMA (the MTU3 queue manager, Linux
++ * drivers/usb/mtu3/mtu3_qmu.c) instead of PIO: scp ran at 5-6 MB/s with
++ * the CPU moving every word through the FIFO registers.
++ *
++ * Each direction has a ring of 16 GPDs (16-byte descriptors, here one per
++ * 64-byte cache line so cleaning one never writes over another the
++ * controller has just updated) with a 16 KiB buffer each. The slot at the
++ * enqueue index always stays software-owned (HWO 0): the queue stops there.
++ * OUT: one GPD takes one NTB (the transfer ends with a short packet, a ZLP
++ * (RX_COZ) or a full buffer). IN: several queued frames go into one NTB16
++ * (datagrams from offset 12, the NDP16 after them), up to the host's
++ * SET_NTB_INPUT_SIZE. Completion is polled from the USB thread (HWO cleared
++ * and not the controller's current GPD); no QMU interrupts.
++ * The controller is gen2cp (IP sub-version 0x1006): the "EL" GPD layout,
++ * 36-bit addresses.
++ *
++ * If the queue reports an error or stops moving (data waiting in the RX
++ * FIFO with nothing completed for 100 ms, or a TX GPD not done in 2 s) it
++ * is stopped and the endpoints go back to PIO until the next boot.
++ * Boot-arg wp210usbdma=0: PIO from the start.
++ */
++extern unsigned wp210_net_peek_len(void);
++extern void wp210_net_drop(void);
++
++#define U_QCR1          0x404
++#define U_QCR3          0x40c
++#define U_QFCR          0x428
++#define U_TXQHIAR(n)    (0x484 + ((n) - 1) * 4)
++#define U_RXQHIAR(n)    (0x4c4 + ((n) - 1) * 4)
++#define U_TXQCSR(n)     (0x510 + ((n) - 1) * 0x10)
++#define U_TXQSAR(n)     (0x514 + ((n) - 1) * 0x10)
++#define U_TXQCPR(n)     (0x518 + ((n) - 1) * 0x10)
++#define U_RXQCSR(n)     (0x610 + ((n) - 1) * 0x10)
++#define U_RXQSAR(n)     (0x614 + ((n) - 1) * 0x10)
++#define U_RXQCPR(n)     (0x618 + ((n) - 1) * 0x10)
++#define U_QISAR0        0x700
++#define U_QISAR1        0x710
++#define U_TQERRIR0      0x780
++#define U_RQERRIR0      0x7c0
++#define Q_START         (1u << 0)
++#define Q_RESUME        (1u << 1)
++#define Q_STOP          (1u << 2)
++#define Q_ACTIVE        (1u << 15)
++#define CSR0_DMAREQEN   (1u << 29)
++#define GPD_HWO         (1u << 0)
++#define GPD_IOC         (1u << 7)
++
++#define QN              16              /* GPDs per ring */
++#define QGPD            64              /* GPD stride: a cache line each */
++#define QBUF            NCM_NTB_MAX
++#define QDMA_SIZE       (2 * QN * QGPD + 2 * QN * QBUF)
++
++static struct {
++	int on;                         /* 1: the data endpoints use the queues */
++	int failed;
++	vm_offset_t va;
++	uint64_t pa;
++	unsigned enq[2], deq[2];        /* [0] = RX (OUT), [1] = TX (IN) */
++	uint64_t t_txbusy, t_rxstuck;
++	uint64_t rx_gpd, tx_gpd, rx_bytes, tx_bytes, tx_ntb_dg, errors;
++	unsigned in_max;                /* the host's NTB input size */
++} wq;
++
++static inline volatile uint32_t *
++wq_gpd(int tx, unsigned i)
++{
++	return (volatile uint32_t *)(wq.va + ((unsigned)tx * QN + i) * QGPD);
++}
++
++static inline uint64_t
++wq_gpd_pa(int tx, unsigned i)
++{
++	return wq.pa + ((unsigned)tx * QN + i) * QGPD;
++}
++
++static inline uint8_t *
++wq_buf(int tx, unsigned i)
++{
++	return (uint8_t *)(wq.va + 2 * QN * QGPD + ((unsigned)tx * QN + i) * QBUF);
++}
++
++static inline uint64_t
++wq_buf_pa(int tx, unsigned i)
++{
++	return wq.pa + 2 * QN * QGPD + ((unsigned)tx * QN + i) * QBUF;
++}
++
++static inline void
++wq_sync(uint64_t pa, unsigned len)
++{
++	flush_dcache64((addr64_t)pa, len, TRUE);
++}
++
++static int
++wp210_qmu_alloc(void)
++{
++	if (wq.va != 0) {
++		return 1;
++	}
++	vm_offset_t va = 0;
++	if (kmem_alloc_contig(kernel_map, &va, round_page(QDMA_SIZE), PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET USB: wp210 DMA: no memory\n");
++		return 0;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
++	if (pn == 0) {
++		return 0;
++	}
++	wq.va = va;
++	wq.pa = ptoa_64(pn);
++	if ((wq.pa + QDMA_SIZE) >> 36) {
++		printf("SWEET USB: wp210 DMA: memory at %#llx is beyond 36 bits\n", wq.pa);
++		wq.va = 0;
++		return 0;
++	}
++	wq_sync(wq.pa, round_page(QDMA_SIZE));
++	printf("SWEET USB: wp210 DMA: %u KiB at %#llx\n", (unsigned)(round_page(QDMA_SIZE) >> 10), wq.pa);
++	return 1;
++}
++
++/* the GPD at the enqueue index to the controller; the next one stays ours (Linux mtu3_prepare_*_gpd) */
++static void
++wp210_qmu_queue(int tx, unsigned len)
++{
++	unsigned e = wq.enq[tx], nx = (e + 1) % QN;
++	volatile uint32_t *g = wq_gpd(tx, e), *n = wq_gpd(tx, nx);
++	uint64_t buf = wq_buf_pa(tx, e), npa = wq_gpd_pa(tx, nx);
++
++	n[0] &= ~GPD_HWO;
++	wq_sync(npa, QGPD);
++	g[0] = 0;
++	g[2] = (uint32_t)buf;
++	g[1] = (uint32_t)npa;
++	if (tx) {
++		g[3] = len & 0xfffff;
++		g[0] = (uint32_t)(((npa >> 32) & 0xf) << 28) | (uint32_t)(((buf >> 32) & 0xf) << 24);
++	} else {
++		g[3] = (uint32_t)(((npa >> 32) & 0xf) << 28) | (uint32_t)(((buf >> 32) & 0xf) << 24);
++		g[0] = (QBUF & 0xfffff) << 12;
++	}
++	wq_sync(wq_gpd_pa(tx, e), QGPD);
++	__builtin_arm_dsb(0xf);
++	g[0] |= GPD_IOC | GPD_HWO;
++	wq_sync(wq_gpd_pa(tx, e), QGPD);
++	__builtin_arm_dsb(0xf);
++	wq.enq[tx] = nx;
++	uint32_t q = tx ? U_TXQCSR(2) : U_RXQCSR(2);
++	UMR(q) = Q_RESUME;
++	if (!(UMR(q) & Q_ACTIVE)) {
++		UMR(q) = Q_RESUME;
++	}
++}
++
++/* done = the controller cleared HWO and is past it */
++static int
++wp210_qmu_done(int tx, unsigned i)
++{
++	if (i == wq.enq[tx]) {
++		return 0;
++	}
++	wq_sync(wq_gpd_pa(tx, i), QGPD);
++	if (wq_gpd(tx, i)[0] & GPD_HWO) {
++		return 0;
++	}
++	uint32_t lo = UMR(tx ? U_TXQCPR(2) : U_RXQCPR(2));
++	uint32_t hi = (UMR(tx ? U_TXQHIAR(2) : U_RXQHIAR(2)) >> 8) & 0xf;
++	return (((uint64_t)hi << 32) | lo) != wq_gpd_pa(tx, i);
++}
++
++static void
++wp210_qmu_stop(const char *why)
++{
++	static const uint32_t qcsr[2] = {U_RXQCSR(2), U_TXQCSR(2)};
++	for (int t = 0; t < 2; t++) {
++		if (UMR(qcsr[t]) & Q_ACTIVE) {
++			UMR(qcsr[t]) = Q_STOP;
++			for (int w = 0; w < 1000 && (UMR(qcsr[t]) & Q_ACTIVE); w++) {
++				delay(1);
++			}
++		}
++	}
++	UMR(U_TXCSR0(2)) = UMR(U_TXCSR0(2)) & ~(CSR0_DMAREQEN | (1u << 22) | (1u << 16));
++	UMR(U_RXCSR0(2)) = UMR(U_RXCSR0(2)) & ~(CSR0_DMAREQEN | (1u << 22) | (1u << 16));
++	/* endpoint reset (FIFOs, the queues' pointers), then the PIO setup again */
++	UMR(U_EP_RST) = (1u << 18) | (1u << 2);
++	UMR(U_EP_RST) = 0;
++	wp210_ud_config_ep2();
++	if (why != NULL) {
++		printf("SWEET USB: wp210 DMA stopped (%s): RXQ %#x TXQ %#x QISAR1 %#x TQERR %#x RQERR %#x\n", why,
++		    UMR(U_RXQCSR(2)), UMR(U_TXQCSR(2)), UMR(U_QISAR1), UMR(U_TQERRIR0), UMR(U_RQERRIR0));
++	}
++	wq.on = 0;
++	wnc.rxn = 0;
++	wnc.txbusy = 0;
++}
++
++static void
++wp210_qmu_off(void)
++{
++	if (wq.on) {
++		wp210_qmu_stop(NULL);
++	}
++}
++
++static void
++wp210_ud_ntb_input_size(uint32_t v)
++{
++	printf("SWEET USB: wp210 host NTB input size %u\n", v);
++	wq.in_max = v < 2048 ? 2048 : v > QBUF ? QBUF : v;
++}
++
++/* data alt 1 selected: both queues from empty rings, RX filled (Linux mtu3_qmu_start) */
++static void
++wp210_qmu_start(void)
++{
++	static int checked;
++	if (!checked) {
++		int dma = 1;
++		checked = 1;
++		(void)PE_parse_boot_argn("wp210usbdma", &dma, sizeof(dma));
++		if (!dma) {
++			wq.failed = 1;
++			printf("SWEET USB: wp210 DMA off (wp210usbdma=0): PIO\n");
++		}
++	}
++	if (wq.failed || !wp210_qmu_alloc()) {
++		return;
++	}
++	if (UMR(U_RXQCSR(2)) & Q_ACTIVE || UMR(U_TXQCSR(2)) & Q_ACTIVE) {
++		wp210_qmu_stop(NULL);
++	}
++	bzero((void *)wq.va, 2 * QN * QGPD);
++	wq_sync(wq.pa, 2 * QN * QGPD);
++	wq.enq[0] = wq.deq[0] = wq.enq[1] = wq.deq[1] = 0;
++	wq.t_txbusy = wq.t_rxstuck = 0;
++	if (wq.in_max == 0 || wq.in_max > QBUF) {
++		wq.in_max = QBUF;
++	}
++	UMR(U_QFCR) = ~0u;
++	for (int t = 0; t < 2; t++) {
++		uint64_t pa = wq_gpd_pa(t, 0);
++		uint32_t hiar = t ? U_TXQHIAR(2) : U_RXQHIAR(2);
++		UMR(t ? U_TXQSAR(2) : U_RXQSAR(2)) = (uint32_t)pa;
++		UMR(hiar) = (UMR(hiar) & ~0xfu) | (uint32_t)((pa >> 32) & 0xf);
++	}
++	UMR(U_TXCSR0(2)) = (UMR(U_TXCSR0(2)) & ~((1u << 22) | (1u << 16))) | CSR0_DMAREQEN;
++	UMR(U_QCR1) |= 1u << 2;                         /* TX_ZLP(2): a ZLP when a GPD asks (never here) */
++	UMR(U_RXCSR0(2)) = (UMR(U_RXCSR0(2)) & ~((1u << 22) | (1u << 16))) | CSR0_DMAREQEN;
++	UMR(U_QCR3) = (UMR(U_QCR3) & ~(1u << 2)) | (1u << 18);  /* RX: no ZLP expected, next GPD on a ZLP */
++	UMR(U_TXQCSR(2)) = Q_START;
++	UMR(U_RXQCSR(2)) = Q_START;
++	wq.on = 1;
++	for (unsigned i = 0; i < QN - 1; i++) {
++		wq_sync(wq_buf_pa(0, wq.enq[0]), QBUF);
++		wp210_qmu_queue(0, QBUF);
++	}
++	printf("SWEET USB: wp210 DMA on: RXQ %#x TXQ %#x RX2 %#x TX2 %#x QCR1 %#x QCR3 %#x, NTB in max %u\n",
++	    UMR(U_RXQCSR(2)), UMR(U_TXQCSR(2)), UMR(U_RXCSR0(2)), UMR(U_TXCSR0(2)), UMR(U_QCR1), UMR(U_QCR3),
++	    wq.in_max);
++}
++
++/* the queues' work: received NTBs unpacked and their GPDs requeued, sent GPDs freed, new NTBs built */
++static int
++wp210_qmu_poll(void)
++{
++	int moved = 0;
++	uint64_t now = mach_absolute_time(), ms;
++	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &ms);
++
++	/* QISAR1 without the queue-empty bits (TXQ_EMPTY 0, RXQ_EMPTY 16): those are routine */
++	uint32_t qa = UMR(U_QISAR1), qe = qa & ~((1u << 0) | (1u << 16)), te = UMR(U_TQERRIR0), re = UMR(U_RQERRIR0);
++	UMR(U_QISAR0) = UMR(U_QISAR0);
++	if (qa) {
++		UMR(U_QISAR1) = qa;
++	}
++	if (qe | te | re) {
++		UMR(U_TQERRIR0) = te;
++		UMR(U_RQERRIR0) = re;
++		if (wq.errors++ < 20) {
++			printf("SWEET USB: wp210 DMA error: QISAR1 %#x TQERR %#x RQERR %#x\n", qe, te, re);
++		}
++		if ((te | re) & ((1u << 2) | (1u << 18))) {
++			/* checksum or length error on endpoint 2 (QMU_*_CS_ERR(2), QMU_*_LEN_ERR(2)) */
++			wq.failed = 1;
++			wp210_qmu_stop("queue error");
++			return 1;
++		}
++	}
++
++	/* OUT */
++	unsigned rxdone = 0;
++	while (wp210_qmu_done(0, wq.deq[0]) && rxdone < QN) {
++		unsigned i = wq.deq[0];
++		unsigned len = wq_gpd(0, i)[3] & 0xfffff;
++		wq_sync(wq_buf_pa(0, i), len ? len : 64);
++		if (wq.rx_gpd++ < 6) {
++			printf("SWEET USB: wp210 DMA OUT GPD %u: %u bytes, dw0 %#x\n", i, len, wq_gpd(0, i)[0]);
++		}
++		wq.rx_bytes += len;
++		if (len > 0) {
++			wp210_ncm_parse(wq_buf(0, i), len > QBUF ? QBUF : len);
++		}
++		wq.deq[0] = (i + 1) % QN;
++		wq_sync(wq_buf_pa(0, wq.enq[0]), QBUF);
++		wp210_qmu_queue(0, QBUF);
++		rxdone++;
++		moved = 1;
++	}
++	if (rxdone == 0 && (UMR(U_RXCSR0(2)) & (1u << 16))) {
++		if (wq.t_rxstuck == 0) {
++			wq.t_rxstuck = now;
++		} else if (now - wq.t_rxstuck > 100 * ms) {
++			wq.failed = 1;
++			wp210_qmu_stop("OUT data not taken in 100 ms");
++			return 1;
++		}
++	} else {
++		wq.t_rxstuck = 0;
++	}
++
++	/* IN: completions */
++	while (wp210_qmu_done(1, wq.deq[1])) {
++		wq.deq[1] = (wq.deq[1] + 1) % QN;
++		wq.t_txbusy = 0;
++		moved = 1;
++	}
++	if (wq.deq[1] != wq.enq[1]) {
++		if (wq.t_txbusy == 0) {
++			wq.t_txbusy = now;
++		} else if (now - wq.t_txbusy > 2000 * ms) {
++			wq.failed = 1;
++			wp210_qmu_stop("IN NTB not sent in 2 s");
++			return 1;
++		}
++	}
++
++	/* IN: new NTBs, several frames each */
++	while ((wq.enq[1] + 1) % QN != wq.deq[1]) {
++		unsigned e = wq.enq[1], max = wq.in_max, off = 12, k = 0;
++		uint8_t *b = wq_buf(1, e);
++		uint16_t dg[32][2];
++		while (k < 32) {
++			unsigned fl = wp210_net_peek_len();
++			if (fl == 0) {
++				break;
++			}
++			unsigned at = (off + 3) & ~3u;
++			unsigned ndp = (at + fl + 3) & ~3u;
++			if (ndp + 8 + 4 * (k + 2) + 4 > max) {
++				if (k == 0) {
++					wp210_net_drop();       /* larger than an NTB */
++					continue;
++				}
++				break;
++			}
++			if (at > off) {
++				bzero(b + off, at - off);
++			}
++			unsigned n = wp210_net_dequeue(b + at, fl);
++			if (n == 0) {
++				break;
++			}
++			dg[k][0] = (uint16_t)at;
++			dg[k][1] = (uint16_t)n;
++			k++;
++			off = at + n;
++		}
++		if (k == 0) {
++			break;
++		}
++		unsigned ndp = (off + 3) & ~3u, nl = 8 + 4 * (k + 1);
++		if (ndp > off) {
++			bzero(b + off, ndp - off);
++		}
++		uint8_t *p = b + ndp;
++		memcpy(p, "NCM0", 4);
++		p[4] = (uint8_t)nl; p[5] = (uint8_t)(nl >> 8); p[6] = 0; p[7] = 0;
++		for (unsigned j = 0; j < k; j++) {
++			p[8 + 4 * j] = (uint8_t)dg[j][0]; p[9 + 4 * j] = (uint8_t)(dg[j][0] >> 8);
++			p[10 + 4 * j] = (uint8_t)dg[j][1]; p[11 + 4 * j] = (uint8_t)(dg[j][1] >> 8);
++		}
++		memset(p + 8 + 4 * k, 0, 4);
++		unsigned blk = ndp + nl;
++		if (blk % 512 == 0) {
++			memset(b + blk, 0, 4);
++			blk += 4;
++		}
++		memcpy(b, "NCMH", 4);
++		b[4] = 12; b[5] = 0;
++		b[6] = (uint8_t)wnc.seq; b[7] = (uint8_t)(wnc.seq >> 8);
++		wnc.seq++;
++		b[8] = (uint8_t)blk; b[9] = (uint8_t)(blk >> 8);
++		b[10] = (uint8_t)ndp; b[11] = (uint8_t)(ndp >> 8);
++		wq_sync(wq_buf_pa(1, e), blk);
++		if (wq.tx_gpd++ < 6) {
++			printf("SWEET USB: wp210 DMA IN GPD %u: %u frames in %u bytes\n", e, k, blk);
++		}
++		wq.tx_bytes += blk;
++		wq.tx_ntb_dg += k;
++		wnc.tx_dg += k;
++		wp210_qmu_queue(1, blk);
++		moved = 1;
++	}
++	return moved;
++}
++
+ static int wp210_usb_chan;
+ 
+ static void
+@@ -2272,6 +2706,7 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 				wp210_net_link(0);
+ 				wnc.rxn = 0;
+ 				wnc.txbusy = 0;
++				wp210_qmu_off();
+ 				UMR(U_DEVICE_CONF) &= ~(0x7fu << 24);
+ 			}
+ 			if (wp210_ud.logged++ < 160) {
+@@ -2310,7 +2745,7 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 			notify_step++;
+ 		}
+ 		if (wp210_ud.config == 1 && wp210_ud.alt == 1) {
+-			if (wp210_ud_rx() | wp210_ud_txdata()) {
++			if (wq.on ? wp210_qmu_poll() : (wp210_ud_rx() | wp210_ud_txdata())) {
+ 				ev = 2;
+ 			}
+ 		}
+@@ -2326,6 +2761,11 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 				    wp210_ud.addr, wp210_ud.config, wp210_ud.alt, wp210_ud.speed, wp210_ud.setups, wp210_ud.resets,
+ 				    UMR(U_RXCSR0(2)), UMR(U_TXCSR0(2)), wnc.rx_pk, wnc.rx_ntb, wnc.rx_dg, wnc.rx_bad, wnc.tx_dg,
+ 				    wnc.tx_pk);
++				if (wq.rx_gpd | wq.tx_gpd) {
++					printf("SWEET USB: wp210 DMA %s: in %llu NTBs %llu KiB, out %llu NTBs (%llu frames) %llu KiB, "
++					    "%llu errors\n", wq.on ? "on" : wq.failed ? "failed, PIO" : "off", wq.rx_gpd,
++					    wq.rx_bytes >> 10, wq.tx_gpd, wq.tx_ntb_dg, wq.tx_bytes >> 10, wq.errors);
++				}
+ 			}
+ 		}
+ 		/* 0.25 ms after activity, 2 ms when quiet */
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 67d8c20..e4667e2 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -213,7 +213,7 @@ sweet_usb_probe(void)
+ #define EP_INT          5               /* 0x82 interrupt IN */
+ #define TRBCTL_NORMAL   (1u << 4)
+ 
+-#define UD_TXQ          32
++#define UD_TXQ          128     /* 0267: was 32; USB by DMA drains it in bursts */
+ 
+ static struct {
+ 	vm_offset_t dwc;
+@@ -883,6 +883,41 @@ wp210_net_dequeue(uint8_t *out, unsigned max)
+ 	return len;
+ }
+ 
++/* 0267: the length of the next frame to send (0: none), and dropping it */
++unsigned
++wp210_net_peek_len(void)
++{
++	unsigned len = 0;
++	if (ud.lock == NULL) {
++		return 0;
++	}
++	lck_mtx_lock(ud.lock);
++	if (ud.txq_count > 0) {
++		len = (unsigned)mbuf_pkthdr_len(ud.txq[ud.txq_head]);
++	}
++	lck_mtx_unlock(ud.lock);
++	return len;
++}
++
++void
++wp210_net_drop(void)
++{
++	mbuf_t m = NULL;
++	if (ud.lock == NULL) {
++		return;
++	}
++	lck_mtx_lock(ud.lock);
++	if (ud.txq_count > 0) {
++		m = ud.txq[ud.txq_head];
++		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
++		ud.txq_count--;
++	}
++	lck_mtx_unlock(ud.lock);
++	if (m != NULL) {
++		mbuf_freem(m);
++	}
++}
++
+ unsigned
+ wp210_net_pending(void)
+ {
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 1b921a0..e1c9ba0 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2369,8 +2369,14 @@ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_ass
+ 	memorystatus_log_info("memorystatus_update: changing (%s) pid %d: priority %d, user_data 0x%llx\n",
+ 	    (*p->p_name ? p->p_name : "unknown"), proc_getpid(p), priority, user_data);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-	/* 0266: the jetsam band and memory limits launchd gives each process */
+-	if (update_memlimit) {
++	/* 0266: the jetsam band and memory limits launchd gives each process (0267: only with sweetjetsamlog=1) */
++	static int sweet_jl = -1;
++	if (sweet_jl < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("sweetjetsamlog", &v, sizeof(v));
++		sweet_jl = v;
++	}
++	if (update_memlimit && sweet_jl) {
+ 		printf("SWEET JETSAM: %s[%d] priority %d limits active %d MB%s inactive %d MB%s\n",
+ 		    (*p->p_name ? p->p_name : "unknown"), proc_getpid(p), priority, memlimit_active,
+ 		    memlimit_active_is_fatal ? " fatal" : "", memlimit_inactive, memlimit_inactive_is_fatal ? " fatal" : "");
+diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
+index 9e38d49..8c61a6d 100644
+--- a/bsd/kern/kern_memorystatus_internal.h
++++ b/bsd/kern/kern_memorystatus_internal.h
+@@ -252,8 +252,10 @@ extern memorystatus_log_level_t memorystatus_log_level;
+  */
+ #define _memorystatus_log_with_type(type, format, ...) os_log_with_type(memorystatus_log_handle, type, format, ##__VA_ARGS__)
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-/* 0266: jetsam's own messages (kills, limit violations, errors) to the console too */
+-#define memorystatus_log(format, ...) do { printf("memorystatus: " format, ##__VA_ARGS__); \
++/* 0266: jetsam's own messages (kills, limit violations, errors) to the console too;
++ * 0267: not memorystatus_update's two lines for every process launchd starts */
++#define memorystatus_log(format, ...) do { if (__builtin_strncmp(format, "memorystatus_update", 19) != 0) \
++	printf("memorystatus: " format, ##__VA_ARGS__); \
+ 	_memorystatus_log_with_type(OS_LOG_TYPE_DEFAULT, format, ##__VA_ARGS__); } while (0)
+ #else
+ #define memorystatus_log(format, ...) _memorystatus_log_with_type(OS_LOG_TYPE_DEFAULT, format, ##__VA_ARGS__)
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c1ca46a..d1b197a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -192,6 +192,12 @@ uint64_t sweet_fb_stat_stage_own, sweet_fb_stat_stage_own_abs,
+ extern "C" int sweet_fb_own_cached;
+ int sweet_fb_own_cached = -1;
+ 
++class AppleCLCD;
++struct sweet_blit_arg {
++	AppleCLCD *fb;
++	uint32_t k;
++};
++
+ class IOMobileFramebuffer : public IOService {
+ 	OSDeclareDefaultStructors(IOMobileFramebuffer);
+ };
+@@ -250,6 +256,16 @@ public:
+ 	uint32_t      fPanelBpp, fPanelY0, fPanelRealH, fBarsCleared, fBarTick;
+ 	IOBufferMemoryDescriptor *fShadow;
+ 	uint8_t      *fRow, *fOut;     /* one source row, one panel row */
++#define SWEET_BLIT_MAX  6
++	uint8_t      *fRowK[SWEET_BLIT_MAX], *fOutK[SWEET_BLIT_MAX];       /* per thread; [0] = fRow/fOut */
++	IOLock       *fBlitLock;
++	uint32_t      fBlitThreads, fBlitGen, fBlitPending;
++	int32_t       fBlitDy;
++	struct {
++		uintptr_t src;
++		uint32_t bpr, y0, y1, x0, n;
++		int32_t sx, sy, dx, w;
++	} fBlitJob;
+ 	uint32_t     *fXmap;           /* panel column -> byte offset in fRow */
+ 	/* GPU present: two 32 bpp panel buffers, the MDP flips between them */
+ 	bool          fGpu;
+@@ -277,6 +293,11 @@ public:
+ 	bool gpuStart(void);
+ 	uint64_t gpuMap(SweetSurface *s);
+ 	bool gpuLayer(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h);
++	/* 0267: the scaled copy split by rows over the presenter and helper threads */
++	void blitRows(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy, int32_t dx, int32_t w,
++	    uint32_t ya, uint32_t yb, uint32_t x0, uint32_t n, uint8_t *row, uint8_t *out);
++	static void blitHelper(void *arg, wait_result_t wr);
++	void blitStripe(uint32_t k);
+ 	void blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 	    int32_t dx, int32_t dy, int32_t w, int32_t h);
+ };
+@@ -560,7 +581,12 @@ AppleCLCD::start(IOService *provider)
+ 	 * (timed from the copy's end, as before) let only every third one
+ 	 * through, ~20 frames/s. Time from the copy's start, 3/4 period.
+ 	 */
+-	nanoseconds_to_absolutetime(hz ? NSEC_PER_SEC / hz * 3 / 4 : 0, &fMinAbs);
++	/*
++	 * 0267: 1/4 period. Each kick already waits for the panel's TE, so this
++	 * only keeps a burst of swaps from re-copying; at 3/4 a frame that came
++	 * just after a present waited up to 12.5 ms before its copy started.
++	 */
++	nanoseconds_to_absolutetime(hz ? NSEC_PER_SEC / hz / 4 : 0, &fMinAbs);
+ 	int stage_on = 1;
+ 	PE_parse_boot_argn("sweetfb_stage", &stage_on, sizeof(stage_on));
+ 	fStageOn = stage_on != 0;
+@@ -640,6 +666,37 @@ AppleCLCD::startScaled(void)
+ 		return false;
+ 	}
+ 	bzero(fShadow->getBytesNoCopy(), fShadow->getLength());
++	fRowK[0] = fRow;
++	fOutK[0] = fOut;
++	fBlitThreads = 1;
++	{
++		/*
++		 * 0267: the copy took ~9 ms of the 20-25 ms from a frame to the
++		 * panel (WP210 LAT2, log 522c92d3). Rows are independent: split.
++		 * Boot-arg sweetfb_blit=N threads including the presenter (default 4).
++		 */
++		uint32_t want = 4;
++		PE_parse_boot_argn("sweetfb_blit", &want, sizeof(want));
++		want = MAX(1u, MIN(want, (uint32_t)SWEET_BLIT_MAX));
++		fBlitLock = IOLockAlloc();
++		for (uint32_t k = 1; k < want && fBlitLock != NULL; k++) {
++			fRowK[k] = (uint8_t *)IOMallocData(SWEET_FB_P1_W * 4);
++			fOutK[k] = (uint8_t *)IOMallocData(fPanelW * 4);
++			sweet_blit_arg *ba = IOMallocType(sweet_blit_arg);
++			thread_t t;
++			if (fRowK[k] == NULL || fOutK[k] == NULL || ba == NULL) {
++				break;
++			}
++			ba->fb = this;
++			ba->k = k;
++			if (kernel_thread_start(&AppleCLCD::blitHelper, ba, &t) != KERN_SUCCESS) {
++				break;
++			}
++			thread_deallocate(t);
++			fBlitThreads = k + 1;
++		}
++		IOLog("SWEET FB: scaled copy over %u threads (sweetfb_blit)\n", fBlitThreads);
++	}
+ 	fPhys = fShadow->getPhysicalAddress();
+ 	fWidth = SWEET_FB_P1_W;
+ 	fHeight = SWEET_FB_P1_H;
+@@ -766,44 +823,109 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		fXmap[i] = ((x0 + i) * lw / fPanelW - (uint32_t)dx) * 4;
+ 	}
++	fBlitDy = dy;
++	if (fBlitThreads <= 1 || y1 - y0 < 64) {
++		blitRows(src, bpr, sx, sy, dx, w, y0, y1, x0, n, fRow, fOut);
++		return;
++	}
++	IOLockLock(fBlitLock);
++	fBlitJob.src = src;
++	fBlitJob.bpr = bpr;
++	fBlitJob.sx = sx;
++	fBlitJob.sy = sy;
++	fBlitJob.dx = dx;
++	fBlitJob.w = w;
++	fBlitJob.y0 = y0;
++	fBlitJob.y1 = y1;
++	fBlitJob.x0 = x0;
++	fBlitJob.n = n;
++	fBlitPending = fBlitThreads - 1;
++	fBlitGen++;
++	IOLockWakeup(fBlitLock, &fBlitGen, false);
++	IOLockUnlock(fBlitLock);
++	blitStripe(0);
++	IOLockLock(fBlitLock);
++	while (fBlitPending != 0) {
++		IOLockSleep(fBlitLock, &fBlitPending, THREAD_UNINT);
++	}
++	IOLockUnlock(fBlitLock);
++}
++
++void
++AppleCLCD::blitStripe(uint32_t k)
++{
++	uint32_t y0 = fBlitJob.y0, y1 = fBlitJob.y1, K = fBlitThreads;
++	uint32_t ya = y0 + (y1 - y0) * k / K, yb = y0 + (y1 - y0) * (k + 1) / K;
++	blitRows(fBlitJob.src, fBlitJob.bpr, fBlitJob.sx, fBlitJob.sy, fBlitJob.dx, fBlitJob.w, ya, yb,
++	    fBlitJob.x0, fBlitJob.n, fRowK[k], fOutK[k]);
++}
++
++void
++AppleCLCD::blitHelper(void *arg, __unused wait_result_t wr)
++{
++	struct sweet_blit_arg *ba = (struct sweet_blit_arg *)arg;
++	AppleCLCD *fb = ba->fb;
++	uint32_t seen = 0;
++	IOLockLock(fb->fBlitLock);
++	for (;;) {
++		while (fb->fBlitGen == seen) {
++			IOLockSleep(fb->fBlitLock, &fb->fBlitGen, THREAD_UNINT);
++		}
++		seen = fb->fBlitGen;
++		IOLockUnlock(fb->fBlitLock);
++		fb->blitStripe(ba->k);
++		IOLockLock(fb->fBlitLock);
++		if (fb->fBlitPending > 0 && --fb->fBlitPending == 0) {
++			IOLockWakeup(fb->fBlitLock, &fb->fBlitPending, true);
++		}
++	}
++}
++
++void
++AppleCLCD::blitRows(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy, int32_t dx, int32_t w,
++    uint32_t ya, uint32_t yb, uint32_t x0, uint32_t n, uint8_t *row, uint8_t *out)
++{
++	uint32_t lh = fHeight;
++	int32_t dy = fBlitDy;
++	(void)dx;
+ 	int32_t last = -1;
+-	for (uint32_t y = y0; y < y1; y++) {
++	for (uint32_t y = ya; y < yb; y++) {
+ 		int32_t ly = (int32_t)(y * lh / fPanelH) - dy;
+ 		if (ly != last) {
+-			memcpy(fRow, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
++			memcpy(row, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
+ 			/* 4 BGRA pixels -> 3 words of BGR (the byte loop took ~48 ms a frame). */
+ 			uint32_t i = 0;
+-			uint32_t *o = (uint32_t *)fOut;
++			uint32_t *o = (uint32_t *)out;
+ 			if (fPanelBpp == 4) {
+ 				/* 32 bpp panel: the pixels as they are, opaque */
+ 				for (; i < n; i++) {
+-					o[i] = *(const uint32_t *)(fRow + fXmap[i]) | 0xff000000u;
++					o[i] = *(const uint32_t *)(row + fXmap[i]) | 0xff000000u;
+ 				}
+ 			}
+ 			for (; i + 4 <= n; i += 4) {
+-				uint32_t p0 = *(const uint32_t *)(fRow + fXmap[i]);
+-				uint32_t p1 = *(const uint32_t *)(fRow + fXmap[i + 1]);
+-				uint32_t p2 = *(const uint32_t *)(fRow + fXmap[i + 2]);
+-				uint32_t p3 = *(const uint32_t *)(fRow + fXmap[i + 3]);
++				uint32_t p0 = *(const uint32_t *)(row + fXmap[i]);
++				uint32_t p1 = *(const uint32_t *)(row + fXmap[i + 1]);
++				uint32_t p2 = *(const uint32_t *)(row + fXmap[i + 2]);
++				uint32_t p3 = *(const uint32_t *)(row + fXmap[i + 3]);
+ 				*o++ = (p0 & 0xffffffu) | (p1 << 24);
+ 				*o++ = ((p1 >> 8) & 0xffffu) | (p2 << 16);
+ 				*o++ = ((p2 >> 16) & 0xffu) | (p3 << 8);
+ 			}
+ 			for (; i < n; i++) {
+-				const uint8_t *p = fRow + fXmap[i];
+-				fOut[3 * i] = p[0];
+-				fOut[3 * i + 1] = p[1];
+-				fOut[3 * i + 2] = p[2];
++				const uint8_t *p = row + fXmap[i];
++				out[3 * i] = p[0];
++				out[3 * i + 1] = p[1];
++				out[3 * i + 2] = p[2];
+ 			}
+ 			last = ly;
+ 		}
+ 		if (fPanelBpp == 4) {
+ 			uint32_t py = y + fPanelY0;
+-			memcpy((void *)(fPanel + (uint64_t)py * fPanelStride + (uint64_t)x0 * 4), fOut, (size_t)n * 4);
+-			sweet_fbcon_mirror_row(x0, py, fOut, (size_t)n * 4);    /* LK's other buffers */
++			memcpy((void *)(fPanel + (uint64_t)py * fPanelStride + (uint64_t)x0 * 4), out, (size_t)n * 4);
++			sweet_fbcon_mirror_row(x0, py, out, (size_t)n * 4);    /* LK's other buffers */
+ 			continue;
+ 		}
+-		memcpy((void *)(fPanel + (uint64_t)y * fPanelStride + (uint64_t)x0 * 3), fOut, (size_t)n * 3);
++		memcpy((void *)(fPanel + (uint64_t)y * fPanelStride + (uint64_t)x0 * 3), out, (size_t)n * 3);
+ 	}
+ }
+ 
