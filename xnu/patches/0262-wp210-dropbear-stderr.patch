@@ -1,0 +1,27 @@
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index 66a3528..9b67e44 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -701,6 +701,22 @@ write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+ int
+ write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *retval)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * 0262: the SSH server's stderr (a file on the iOS side) also to the
++	 * kernel log: in 0261 dropbear exited with status 1 at once, every time,
++	 * and its log file cannot be read from Android.
++	 */
++	if (uap->fd == 2 && uap->nbyte > 0 && strcmp(p->p_comm, "dropbear") == 0) {
++		static unsigned sweet_db_lines;
++		char buf[240];
++		size_t n = MIN((size_t)uap->nbyte, sizeof(buf));
++		if (sweet_db_lines < 400 && copyin(uap->cbuf, buf, n) == 0) {
++			sweet_db_lines++;
++			printf("|dropbear[%d]| %.*s%s", proc_pid(p), (int)n, buf, buf[n - 1] == '\n' ? "" : "\n");
++		}
++	}
++#endif
+ 	return write_internal(p, uap->fd, uap->cbuf, uap->nbyte, (off_t)-1, 0,
+ 	           NULL, retval);
+ }
