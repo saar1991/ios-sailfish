@@ -1494,3 +1494,4 @@ The changes come from the iOS boot in the trace image, not from our install.
   - dylib 51412768 bytes, b7eaf67a…; payload with the bundle 1f781009…
 - **Install script:** `notes/scripts/install-sweetgl-ssh-606a1cb.sh` (OLD = 242e54d payload 43bbae66…; the bundle goes at block 24576 of the space).
 - **Workflow changes:** concurrency group per mode/runner; the hash mode takes `bundle_from_run` and can run on ubuntu-latest.
+- **0262** (xnu run 46564360386): dropbear's fd-2 writes are copied to the kernel log (`|dropbear[pid]|`), and the SSH server path gets real uid/gid 0 as well (IMGPF_SWEET_ROOT). The log showed `Invalid option -E`: `--disable-syslog` also removes -E. The bundle was rebuilt with syslog (run 46567523734, 1734624 bytes, d3b755c0…; payload 5705ef92…); install script `install-sweetgl-ssh-606a1cb-b2.sh` (OLD = the first bundle's payload 1f781009…).
