@@ -33,8 +33,9 @@ cd dropbear
 python3 "$HERE/patch-dropbear.py" .
 cp "$HERE/localoptions.h" localoptions.h
 cp "$HERE/localoptions.h" src/localoptions.h
+# syslog stays: without it dropbear has no -E (log to stderr), which the shim passes
 ./configure --host=$HOST --disable-zlib --disable-lastlog --disable-utmp --disable-utmpx \
-    --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline --disable-syslog \
+    --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline \
     --disable-pam --enable-static=no
 make -j8 PROGRAMS="dropbear dbclient dropbearkey scp" MULTI=0
 cp dropbear dbclient dropbearkey scp "$OUT/bin/"
