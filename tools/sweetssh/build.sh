@@ -5,7 +5,7 @@ set -euxo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${OUT:-$PWD/sweetssh-out}
 W=${W:-$PWD/sweetssh-work}
-mkdir -p "$OUT/bin" "$W"
+mkdir -p "$OUT/bin" "$OUT/scripts" "$W"
 SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 export CC="$(xcrun -sdk iphoneos -f clang) -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0"
 export CFLAGS="-Os -Werror=unguarded-availability-new"
@@ -83,6 +83,9 @@ fi
 # --- ps and dmesg (iOS has none; toybox's are Linux-only) ---
 $CC $CFLAGS -o "$OUT/bin/ps" "$HERE/ps.c"
 $CC $CFLAGS -o "$OUT/bin/dmesg" "$HERE/dmesg.c"
+$CC $CFLAGS -o "$OUT/bin/reboot" "$HERE/reboot.c"
+# scripts (signed below like the rest: codesign skips nothing on plain files)
+cp "$HERE/wp210-flash" "$HERE/sweetlog" "$OUT/scripts/"
 
 # --- sign (ad hoc; the kernel's AMFI is permissive, entitlements for good measure) ---
 cat > "$W/ent.plist" <<'P'
@@ -110,6 +113,8 @@ done
 # --- bundle ---
 args=()
 for b in "$OUT"/bin/*; do args+=("bin/$(basename "$b")=$b:755"); done
+for b in "$OUT"/scripts/*; do args+=("bin/$(basename "$b")=$b:755"); done
+args+=("bin/poweroff=@reboot")
 if [ -f "$OUT/bin/toybox" ]; then
 	for t in ls cp mv rm mkdir rmdir cat chmod chown chgrp ln ps kill killall df du head tail grep egrep \
 	    sed find xargs tar gzip gunzip zcat md5sum sha1sum sha256sum touch uname date sleep wc sort uniq \

@@ -1,0 +1,6 @@
+#!/var/mobile/Library/sweetssh/bin/sh
+# WP210: the kernel's console log (the same text as the sweetlog from Android)
+# to a file, for scp: sweetlog [FILE]   (default /var/mobile/sweetlog.txt)
+out="${1:-/var/mobile/sweetlog.txt}"
+[ -c /dev/sweetlog ] || { echo "no /dev/sweetlog: this kernel is older than 0265"; exit 1; }
+cat /dev/sweetlog > "$out" && echo "$out: $(wc -c < "$out") bytes. From the PC: scp root@192.168.7.2:$out ."
