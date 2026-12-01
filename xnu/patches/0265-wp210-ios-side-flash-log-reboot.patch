@@ -1,0 +1,350 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 224072f..7068283 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -2336,6 +2336,34 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 	}
+ }
+ 
++/*
++ * 0265: restart and power off through PSCI (ATF at EL3): until now nothing
++ * set PE_halt_restart, so reboot(2) ended in halt_all_cpus()'s endless loop.
++ * Only kPERestartCPU / kPEHaltCPU: a panic still stops in place, so its
++ * text stays on the screen and in the sweetlog.
++ */
++extern int (*PE_halt_restart)(unsigned int type);
++
++static int
++wp210_halt_restart(unsigned int type)
++{
++	register uint64_t x0 __asm__("x0");
++	register uint64_t x1 __asm__("x1") = 0;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	if (type == 1) {                /* kPERestartCPU */
++		x0 = 0x84000009;        /* PSCI SYSTEM_RESET */
++	} else if (type == 0) {         /* kPEHaltCPU */
++		x0 = 0x84000008;        /* PSCI SYSTEM_OFF */
++	} else {
++		return -1;
++	}
++	printf("SWEET REBOOT: PSCI %s\n", type == 1 ? "SYSTEM_RESET" : "SYSTEM_OFF");
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "memory");
++	printf("SWEET REBOOT: PSCI call returned %#llx\n", x0);
++	return -1;
++}
++
+ static void
+ wp210_usb_probe_start(void)
+ {
+@@ -2364,6 +2392,7 @@ sweet_keys_init(void)
+ 		int tpprobe = 0;
+ 		wp210_keys_init();
+ 		wp210_usb_probe_start();
++		PE_halt_restart = wp210_halt_restart;
+ 		(void)PE_parse_boot_argn("wp210tpprobe", &tpprobe, sizeof(tpprobe));
+ 		if (tpprobe) {
+ 			wp210_tp_probe(tpprobe);
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index fa4e532..b2f7880 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -289,11 +289,11 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+  * must lie inside the partition: this is the only place data goes out.
+  */
+ static int
+-ufs_write_blocks(uint64_t lba, uint32_t count)
++ufs_write_blocks_in(uint64_t lba, uint32_t count, uint64_t first, uint64_t nblocks)
+ {
+-	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+-	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
+-	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
++	if (!su.writable || !nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	    lba < first || lba - first >= nblocks ||
++	    count > nblocks - (lba - first) || lba + count - 1 > UINT32_MAX) {
+ 		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+ 		return EPERM;
+ 	}
+@@ -305,6 +305,12 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+ 	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
+ }
+ 
++static int
++ufs_write_blocks(uint64_t lba, uint32_t count)
++{
++	return ufs_write_blocks_in(lba, count, su.first_block, su.nblocks);
++}
++
+ static int
+ ufs_sync_cache(void)
+ {
+@@ -1023,6 +1029,8 @@ static const struct cdevsw sweet_ufs_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++static void sweet_dev_start(void);
++
+ static int
+ sweet_ufs_init(void)
+ {
+@@ -1167,6 +1175,7 @@ sweet_ufs_init(void)
+ 		    done * UFS_BLOCK / 1024, ns / 1000000, ns ? done * UFS_BLOCK * 976563ull / ns : 0);
+ 	}
+ 	sweet_log_start();
++	sweet_dev_start();
+ 	sweet_sample_start();
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+ 	sweet_keys_init();
+@@ -1326,6 +1335,252 @@ sweet_log_start(void)
+ 	}
+ }
+ 
++/*
++ * 0265: working from iOS alone, over SSH (USB networking), without booting
++ * Android for every log and every kernel:
++ *   /dev/sweetlog    read only: the console ring above, oldest byte first
++ *                    (what tools/sweet-log-pull.sh gets from Android)
++ *   /dev/sweetboot_a the GPT partition named "boot_a", found on this LUN
++ *                    (the one fastboot flashes for iOS). Writes go through
++ *                    ufs_write_blocks_in() bounded to it, and only after a
++ *                    write at offset 0 that starts with "ANDROID!" (a boot
++ *                    image) in the same open; never boot_b (Android).
++ *                    Reading gives the current content, for a backup.
++ * Boot-arg sweetbootw=0 makes /dev/sweetboot_a read-only.
++ */
++static uint64_t sb_first, sb_nblocks;
++static bool sb_writable, sb_validated;
++static uint64_t sl_open_total;
++static int sd_cmajor = -1;
++
++static int
++ufs_gpt_lookup(const char *want, uint64_t *first_out, uint64_t *n_out)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	int error = ufs_read_blocks(1, 1);
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
++		return ENXIO;
++	}
++	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	if (error) {
++		return error;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first) {
++			return ENXIO;
++		}
++		*first_out = first;
++		*n_out = last - first + 1;
++		return 0;
++	}
++	return ENOENT;
++}
++
++static int
++sweet_dev_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (minor(dev) == 0) {
++		if (!sb_nblocks) {
++			return ENXIO;
++		}
++		if ((flags & FWRITE) && !sb_writable) {
++			return EROFS;
++		}
++		sb_validated = false;
++		return 0;
++	}
++	if (minor(dev) == 1) {
++		if (flags & FWRITE) {
++			return EROFS;
++		}
++		sl_open_total = os_atomic_load(&sweet_log_total, relaxed);
++		return 0;
++	}
++	return ENXIO;
++}
++
++static int
++sweet_dev_close(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (minor(dev) == 0 && sb_validated) {
++		lck_mtx_lock(&sweet_ufs_lock);
++		(void)ufs_sync_cache();
++		lck_mtx_unlock(&sweet_ufs_lock);
++		printf("SWEET BOOT: /dev/sweetboot_a closed after a write: cache synced\n");
++		sb_validated = false;
++	}
++	return 0;
++}
++
++static int
++sweet_dev_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int error = 0;
++	if (minor(dev) == 1) {
++		uint64_t total = sl_open_total;
++		uint64_t start = total > SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : 0;
++		char tmp[512];
++		while (uio_resid(uio) > 0 && !error) {
++			off_t off = uio_offset(uio);
++			if (off < 0 || (uint64_t)off >= total - start) {
++				break;
++			}
++			uint32_t n = (uint32_t)MIN((uint64_t)sizeof(tmp), MIN((uint64_t)uio_resid(uio), total - start - (uint64_t)off));
++			for (uint32_t i = 0; i < n; i++) {
++				tmp[i] = sweet_log_ring[(start + (uint64_t)off + i) % SWEET_LOG_SIZE];
++			}
++			error = uiomove(tmp, (int)n, uio);
++		}
++		return error;
++	}
++	if (minor(dev) != 0) {
++		return ENXIO;
++	}
++	uint64_t psize = sb_nblocks * UFS_BLOCK;
++	lck_mtx_lock(&sweet_ufs_lock);
++	while (uio_resid(uio) > 0 && !error) {
++		off_t off = uio_offset(uio);
++		if (off < 0 || (uint64_t)off >= psize) {
++			break;
++		}
++		uint64_t blk = (uint64_t)off / UFS_BLOCK;
++		uint32_t in = (uint32_t)((uint64_t)off % UFS_BLOCK);
++		uint32_t nblk = (uint32_t)MIN((uint64_t)(BOUNCE_SIZE / UFS_BLOCK), sb_nblocks - blk);
++		uint32_t n = (uint32_t)MIN((uint64_t)nblk * UFS_BLOCK - in, (uint64_t)uio_resid(uio));
++		error = ufs_read_blocks(sb_first + blk, nblk);
++		if (!error) {
++			error = uiomove((caddr_t)(su.dma + DMA_BOUNCE + in), (int)n, uio);
++		}
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
++static int
++sweet_dev_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int error = 0;
++	if (minor(dev) != 0 || !sb_writable) {
++		return EROFS;
++	}
++	uint64_t psize = sb_nblocks * UFS_BLOCK;
++	lck_mtx_lock(&sweet_ufs_lock);
++	while (uio_resid(uio) > 0 && !error) {
++		off_t off = uio_offset(uio);
++		if (off < 0 || (uint64_t)off >= psize) {
++			error = ENOSPC;
++			break;
++		}
++		if (off != 0 && !sb_validated) {
++			printf("SWEET BOOT: write at %lld before a boot image header at 0: refused\n", (long long)off);
++			error = EPERM;
++			break;
++		}
++		uint64_t blk = (uint64_t)off / UFS_BLOCK;
++		uint32_t in = (uint32_t)((uint64_t)off % UFS_BLOCK);
++		uint64_t want = MIN((uint64_t)uio_resid(uio), psize - (uint64_t)off);
++		uint32_t nblk = (uint32_t)MIN((uint64_t)(BOUNCE_SIZE / UFS_BLOCK), (in + want + UFS_BLOCK - 1) / UFS_BLOCK);
++		nblk = (uint32_t)MIN((uint64_t)nblk, sb_nblocks - blk);
++		uint32_t n = (uint32_t)MIN((uint64_t)nblk * UFS_BLOCK - in, want);
++		uint8_t *bb = (uint8_t *)(su.dma + DMA_BOUNCE);
++		/* read-modify-write: the blocks' other bytes stay as they are */
++		error = ufs_read_blocks(sb_first + blk, nblk);
++		if (!error) {
++			error = uiomove((caddr_t)(bb + in), (int)n, uio);
++		}
++		if (!error && off == 0) {
++			if (n < 8 || memcmp(bb, "ANDROID!", 8) != 0) {
++				printf("SWEET BOOT: data for /dev/sweetboot_a is not a boot image: refused\n");
++				error = EINVAL;
++				break;
++			}
++			sb_validated = true;
++			printf("SWEET BOOT: writing a boot image to boot_a (0x%llx, %llu MiB)\n", sb_first,
++			    sb_nblocks * UFS_BLOCK >> 20);
++		}
++		if (!error) {
++			error = ufs_write_blocks_in(sb_first + blk, nblk, sb_first, sb_nblocks);
++		}
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
++static const struct cdevsw sweet_dev_cdevsw = {
++	.d_open = sweet_dev_open,
++	.d_close = sweet_dev_close,
++	.d_read = sweet_dev_read,
++	.d_write = sweet_dev_write,
++	.d_ioctl = eno_ioctl,
++	.d_stop = eno_stop,
++	.d_reset = eno_reset,
++	.d_ttys = NULL,
++	.d_select = eno_select,
++	.d_mmap = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type = 0
++};
++
++static void
++sweet_dev_start(void)
++{
++	sd_cmajor = cdevsw_add(-1, &sweet_dev_cdevsw);
++	if (sd_cmajor < 0) {
++		printf("SWEET DEV: no character device major\n");
++		return;
++	}
++	devfs_make_node(makedev(sd_cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0400, "sweetlog");
++	uint32_t w = 1;
++	PE_parse_boot_argn("sweetbootw", &w, sizeof(w));
++	lck_mtx_lock(&sweet_ufs_lock);
++	int error = ufs_gpt_lookup("boot_a", &sb_first, &sb_nblocks);
++	lck_mtx_unlock(&sweet_ufs_lock);
++	if (error || sb_nblocks == 0 || sb_nblocks > (256u << 20) / UFS_BLOCK) {
++		printf("SWEET BOOT: no usable boot_a partition (error %d, %llu blocks)\n", error, sb_nblocks);
++		sb_nblocks = 0;
++		return;
++	}
++	if (sb_first <= su.first_block + su.nblocks - 1 && su.first_block <= sb_first + sb_nblocks - 1) {
++		printf("SWEET BOOT: boot_a overlaps the iOS root: not offered\n");
++		sb_nblocks = 0;
++		return;
++	}
++	sb_writable = su.writable && w != 0;
++	devfs_make_node(makedev(sd_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "sweetboot_a");
++	printf("SWEET BOOT: /dev/sweetboot_a = GPT \"boot_a\" at 0x%llx, %llu MiB, %s; /dev/sweetlog\n", sb_first,
++	    sb_nblocks * UFS_BLOCK >> 20, sb_writable ? "writable" : "read-only");
++}
++
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+ int sweet_ufs_rootdev(dev_t *dev);
+ 
