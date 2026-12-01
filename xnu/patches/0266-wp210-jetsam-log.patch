@@ -1,0 +1,45 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 1750d3a..1b921a0 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2368,6 +2368,14 @@ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_ass
+ 
+ 	memorystatus_log_info("memorystatus_update: changing (%s) pid %d: priority %d, user_data 0x%llx\n",
+ 	    (*p->p_name ? p->p_name : "unknown"), proc_getpid(p), priority, user_data);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* 0266: the jetsam band and memory limits launchd gives each process */
++	if (update_memlimit) {
++		printf("SWEET JETSAM: %s[%d] priority %d limits active %d MB%s inactive %d MB%s\n",
++		    (*p->p_name ? p->p_name : "unknown"), proc_getpid(p), priority, memlimit_active,
++		    memlimit_active_is_fatal ? " fatal" : "", memlimit_inactive, memlimit_inactive_is_fatal ? " fatal" : "");
++	}
++#endif
+ 
+ 	KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_MEMSTAT, BSD_MEMSTAT_UPDATE) | DBG_FUNC_START, proc_getpid(p), priority, user_data, effective, 0);
+ 
+diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
+index 5d31265..9e38d49 100644
+--- a/bsd/kern/kern_memorystatus_internal.h
++++ b/bsd/kern/kern_memorystatus_internal.h
+@@ -251,10 +251,21 @@ extern memorystatus_log_level_t memorystatus_log_level;
+  *  - rdar://80958044 (Kernel Logging Configuration)
+  */
+ #define _memorystatus_log_with_type(type, format, ...) os_log_with_type(memorystatus_log_handle, type, format, ##__VA_ARGS__)
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* 0266: jetsam's own messages (kills, limit violations, errors) to the console too */
++#define memorystatus_log(format, ...) do { printf("memorystatus: " format, ##__VA_ARGS__); \
++	_memorystatus_log_with_type(OS_LOG_TYPE_DEFAULT, format, ##__VA_ARGS__); } while (0)
++#else
+ #define memorystatus_log(format, ...) _memorystatus_log_with_type(OS_LOG_TYPE_DEFAULT, format, ##__VA_ARGS__)
++#endif
+ #define memorystatus_log_info(format, ...) if (memorystatus_log_level >= MEMORYSTATUS_LOG_LEVEL_INFO) { _memorystatus_log_with_type(OS_LOG_TYPE_INFO, format, ##__VA_ARGS__); }
+ #define memorystatus_log_debug(format, ...) if (memorystatus_log_level >= MEMORYSTATUS_LOG_LEVEL_DEBUG) { _memorystatus_log_with_type(OS_LOG_TYPE_DEBUG, format, ##__VA_ARGS__); }
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#define memorystatus_log_error(format, ...) do { printf("memorystatus error: " format, ##__VA_ARGS__); \
++	_memorystatus_log_with_type(OS_LOG_TYPE_ERROR, format, ##__VA_ARGS__); } while (0)
++#else
+ #define memorystatus_log_error(format, ...) _memorystatus_log_with_type(OS_LOG_TYPE_ERROR, format, ##__VA_ARGS__)
++#endif
+ #define memorystatus_log_fault(format, ...) _memorystatus_log_with_type(OS_LOG_TYPE_FAULT, format, ##__VA_ARGS__)
+ 
+ #pragma mark Freezer
