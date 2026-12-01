@@ -1498,3 +1498,12 @@ The changes come from the iOS boot in the trace image, not from our install.
 - **2026-12-01 05:27: SSH works.** `ssh root@192.168.7.2` from Windows' OpenSSH: ED25519 host key generated on the first connection (-R), password `alpine`, root dash prompt `#`. Kernel 0262, shim 606a1cb, bundle 2.
 - **0263** (xnu run 46569370318): the kernel calendar is set at boot from the MT6685 RTC (SPMI sid 9, base 0x580, TC_SEC..TC_YEA at +0x12..+0x1e, year since 1968, UTC; read only, two agreeing passes). Boot-arg `wp210rtc=0` turns it off. Log line: `SWEET RTC:`.
 - **Bundle 3** (run 46569490567, 1873216 bytes, 5c5ce67f…; payload 4f8e83a5…): adds `ps` (KERN_PROC_ALL + KERN_PROCARGS2 + proc_pidinfo task info) and `dmesg` (proc_kmsgbuf, `-w` follows). Install script `install-sweetgl-ssh-606a1cb-b3.sh`.
+
+## Working from iOS alone (2026-12-01)
+
+- **driverkitd:** jetsam reason 7 (JETSAM_REASON_MEMORY_PERPROCESSLIMIT) inside read() under NSData initWithContentsOfFile. /System/Library/DriverExtensions is empty. **0264** (xnu run 46588293565) logs its reads ≥ 64 KiB (`SWEET READ:`).
+- **0265** (xnu run 46591655371; includes 0264):
+  - `/dev/sweetlog`: read only, the 4 MiB console ring, oldest byte first.
+  - `/dev/sweetboot_a`: the GPT partition "boot_a" on LUN 2, bounded writes through ufs_write_blocks_in(). A write at offset 0 must start with "ANDROID!" before any other offset is accepted. Read-modify-write per chunk; user copies happen outside sweet_ufs_lock. Sync cache on close. Boot-arg `sweetbootw=0` makes it read-only.
+  - `PE_halt_restart` = PSCI SYSTEM_RESET / SYSTEM_OFF (smc). Before this, reboot(2) looped forever. Panics still stop in place.
+- **Bundle 4** (run 46591518498, 1945384 bytes, f06f62ea…, 103 files): `wp210-flash --check|--install IMAGE` (backup of boot_a, dd, read back and compare sha256), `sweetlog [FILE]`, `reboot` / `poweroff` (reboot(2) via svc), and the ps fixes (mach time units; S/R from numrunning). Installed FROM iOS by `notes/scripts/ios-install-bundle-4.sh`: dd into the shim file at block 24576, with backup and verify.
