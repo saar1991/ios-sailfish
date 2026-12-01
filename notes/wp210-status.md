@@ -1513,3 +1513,18 @@ The changes come from the iOS boot in the trace image, not from our install.
 - **Flashing from iOS works** (2026-12-01): `wp210-flash --install` wrote 0266 (backup boot_a-backup-20261201-071419.img, read back and matched), then `reboot` (PSCI SYSTEM_RESET) came back on 0266.
 - **driverkitd fixed.** launchd gives it priority 40, 6 MB active (non-fatal) and 6 MB inactive (fatal), the default for daemons without a jetsamproperties entry. It was killed at 7008 KB ("InactiveHard 6 MB") while reading the 4 MB DriverKit-AppleBCMWLAN.dext. That is the Broadcom Wi-Fi of the iPhone ADT, which this phone lacks. The dext was moved by hand (on the phone only) to `/var/mobile/disabled-dexts/`; undo by moving it back to /System/Library/DriverExtensions. Now driverkitd reads HID, the 4 Ethernet dexts and ECM, stays up (5 MB), and nothing crashes.
 - To do: quiet 0266's memorystatus_update logging (two lines per spawn).
+
+## 0267: USB by DMA, faster panel copy, quieter log (2026-12-01)
+
+xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
+
+- **USB data by DMA (MTU3 QMU, Linux mtu3_qmu.c).**
+  - Endpoint 2 IN and OUT each get a 16-GPD ring (one GPD per 64-byte cache line) with 16 KiB buffers. The controller is gen2cp, so GPDs use the "EL" layout with 36-bit addresses.
+  - OUT: one GPD = one NTB (it ends on a short packet or ZLP via RX_COZ).
+  - IN: queued frames are packed into one NTB16 (datagrams first, NDP16 after), up to the host's SET_NTB_INPUT_SIZE (now honored).
+  - Completion is polled; no QMU interrupts.
+  - Automatic fallback to PIO until reboot on a QMU CS/LEN error, OUT data left in the FIFO for 100 ms with nothing completed, or an IN GPD not done in 2 s.
+  - Boot-arg `wp210usbdma=0` = PIO. Log lines: `SWEET USB: wp210 DMA ...`. The TX queue grew from 32 to 128 frames.
+- **Panel copy:** the scaled copy is split by rows over the presenter plus 3 helper threads (`sweetfb_blit=N`, 1..6, default 4). The present gate fMinAbs is now 1/4 of the period (was 3/4); each kick already waits for TE.
+- **Log:** memorystatus_update's per-spawn lines are no longer printed. `SWEET JETSAM:` appears only with `sweetjetsamlog=1`. Kills and errors still go to the console.
+- Recovery if USB is dead: Android/fastboot `fastboot flash boot_a wp210-boot-0266.img`.
