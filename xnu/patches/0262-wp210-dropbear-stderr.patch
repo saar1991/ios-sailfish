@@ -1,3 +1,44 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 6f7f436..e6c578e 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6391,6 +6391,7 @@ exec_check_permissions(struct image_params *imgp)
+ 		vap->va_mode &= ~(VSUID | VSGID);
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++#define IMGPF_SWEET_ROOT 0x00100000     /* 0261/0262: the SSH server path, made root */
+ 	/*
+ 	 * 0261: the SSH server for USB networking. backboardd (uid 501) unpacks
+ 	 * it from the sweetgl shim file and starts it, but it must run as root
+@@ -6412,6 +6413,7 @@ exec_check_permissions(struct image_params *imgp)
+ 				vap->va_mode |= VSUID | VSGID;
+ 				vap->va_uid = 0;
+ 				vap->va_gid = 0;
++				imgp->ip_flags |= IMGPF_SWEET_ROOT;
+ 				printf("SWEET SSH: %s runs as root\n", path);
+ 			}
+ 		}
+@@ -6569,6 +6571,20 @@ handle_mac_transition:
+ 		 * a garbage credential.
+ 		 */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/*
++		 * 0262: the SSH server gets real ids 0 too: dropbear only switches
++		 * to the login user when getuid() == 0, and exits otherwise.
++		 */
++		if (imgp->ip_flags & IMGPF_SWEET_ROOT) {
++			proc_update_label(p, false, ^kauth_cred_t (kauth_cred_t my_cred) {
++				return kauth_cred_setresuid(my_cred, 0, 0, 0, KAUTH_UID_NONE);
++			});
++			proc_update_label(p, false, ^kauth_cred_t (kauth_cred_t my_cred) {
++				return kauth_cred_setresgid(my_cred, 0, 0, 0);
++			});
++		} else
++#endif
+ 		if (imgp->ip_origvattr->va_mode & VSUID) {
+ 			proc_update_label(p, false, ^kauth_cred_t (kauth_cred_t my_cred) {
+ 				return kauth_cred_setresuid(my_cred,
 diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
 index 66a3528..9b67e44 100644
 --- a/bsd/kern/sys_generic.c
