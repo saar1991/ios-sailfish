@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <mach/mach_time.h>
 
 /* libproc (no header in the iOS SDK) */
 struct sweet_taskinfo {
@@ -107,15 +108,22 @@ main(int argc, char **argv)
 		}
 		struct sweet_taskinfo ti;
 		char rss[16] = "-", tm[16] = "-";
+		int running = -1;
+		static mach_timebase_info_data_t tb;
+		if (tb.denom == 0) {
+			mach_timebase_info(&tb);
+		}
 		if (proc_pidinfo(pid, SWEET_PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
 			snprintf(rss, sizeof(rss), "%llu", (unsigned long long)(ti.resident_size / 1024));
-			uint64_t s = (ti.total_user + ti.total_system) / 1000000000ull;
+			/* CPU times are in mach time units, not nanoseconds */
+			uint64_t s = (ti.total_user + ti.total_system) * tb.numer / tb.denom / 1000000000ull;
+			running = ti.numrunning > 0;
 			snprintf(tm, sizeof(tm), "%llu:%02llu", (unsigned long long)(s / 60), (unsigned long long)(s % 60));
 		}
 		char st = '?';
 		switch (k->kp_proc.p_stat) {
 		case SIDL: st = 'I'; break;
-		case SRUN: st = 'R'; break;
+		case SRUN: st = running == 0 ? 'S' : 'R'; break;  /* Darwin keeps p_stat SRUN for live processes */
 		case SSLEEP: st = 'S'; break;
 		case SSTOP: st = 'T'; break;
 		case SZOMB: st = 'Z'; break;
