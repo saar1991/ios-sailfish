@@ -46,10 +46,19 @@ index 224072f..7068283 100644
  		if (tpprobe) {
  			wp210_tp_probe(tpprobe);
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index fa4e532..b2f7880 100644
+index fa4e532..2c070bb 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -289,11 +289,11 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+@@ -27,6 +27,8 @@
+ #include <sys/errno.h>
+ #include <sys/proc.h>
+ #include <sys/uio.h>
++#include <sys/fcntl.h>
++#include <kern/kalloc.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
+@@ -289,11 +291,11 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
   * must lie inside the partition: this is the only place data goes out.
   */
  static int
@@ -65,7 +74,7 @@ index fa4e532..b2f7880 100644
  		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
  		return EPERM;
  	}
-@@ -305,6 +305,12 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+@@ -305,6 +307,12 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
  	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
  }
  
@@ -78,7 +87,7 @@ index fa4e532..b2f7880 100644
  static int
  ufs_sync_cache(void)
  {
-@@ -1023,6 +1029,8 @@ static const struct cdevsw sweet_ufs_cdevsw = {
+@@ -1023,6 +1031,8 @@ static const struct cdevsw sweet_ufs_cdevsw = {
  	.d_type       = D_DISK,
  };
  
@@ -87,7 +96,7 @@ index fa4e532..b2f7880 100644
  static int
  sweet_ufs_init(void)
  {
-@@ -1167,6 +1175,7 @@ sweet_ufs_init(void)
+@@ -1167,6 +1177,7 @@ sweet_ufs_init(void)
  		    done * UFS_BLOCK / 1024, ns / 1000000, ns ? done * UFS_BLOCK * 976563ull / ns : 0);
  	}
  	sweet_log_start();
@@ -95,7 +104,7 @@ index fa4e532..b2f7880 100644
  	sweet_sample_start();
  	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
  	sweet_keys_init();
-@@ -1326,6 +1335,252 @@ sweet_log_start(void)
+@@ -1326,6 +1337,272 @@ sweet_log_start(void)
  	}
  }
  
@@ -112,6 +121,7 @@ index fa4e532..b2f7880 100644
 + *                    Reading gives the current content, for a backup.
 + * Boot-arg sweetbootw=0 makes /dev/sweetboot_a read-only.
 + */
++#define SB_CHUNK        (256u << 10)
 +static uint64_t sb_first, sb_nblocks;
 +static bool sb_writable, sb_validated;
 +static uint64_t sl_open_total;
@@ -228,8 +238,15 @@ index fa4e532..b2f7880 100644
 +	if (minor(dev) != 0) {
 +		return ENXIO;
 +	}
++	/*
++	 * Copies to and from the user go through tmp with the lock dropped: a
++	 * page fault there may need the root disk, which needs the same lock.
++	 */
 +	uint64_t psize = sb_nblocks * UFS_BLOCK;
-+	lck_mtx_lock(&sweet_ufs_lock);
++	uint8_t *tmp = kalloc_data(SB_CHUNK, Z_WAITOK);
++	if (tmp == NULL) {
++		return ENOMEM;
++	}
 +	while (uio_resid(uio) > 0 && !error) {
 +		off_t off = uio_offset(uio);
 +		if (off < 0 || (uint64_t)off >= psize) {
@@ -237,14 +254,19 @@ index fa4e532..b2f7880 100644
 +		}
 +		uint64_t blk = (uint64_t)off / UFS_BLOCK;
 +		uint32_t in = (uint32_t)((uint64_t)off % UFS_BLOCK);
-+		uint32_t nblk = (uint32_t)MIN((uint64_t)(BOUNCE_SIZE / UFS_BLOCK), sb_nblocks - blk);
++		uint32_t nblk = (uint32_t)MIN((uint64_t)(SB_CHUNK / UFS_BLOCK), sb_nblocks - blk);
 +		uint32_t n = (uint32_t)MIN((uint64_t)nblk * UFS_BLOCK - in, (uint64_t)uio_resid(uio));
++		lck_mtx_lock(&sweet_ufs_lock);
 +		error = ufs_read_blocks(sb_first + blk, nblk);
 +		if (!error) {
-+			error = uiomove((caddr_t)(su.dma + DMA_BOUNCE + in), (int)n, uio);
++			memcpy(tmp, (const void *)(su.dma + DMA_BOUNCE + in), n);
++		}
++		lck_mtx_unlock(&sweet_ufs_lock);
++		if (!error) {
++			error = uiomove((caddr_t)tmp, (int)n, uio);
 +		}
 +	}
-+	lck_mtx_unlock(&sweet_ufs_lock);
++	kfree_data(tmp, SB_CHUNK);
 +	return error;
 +}
 +
@@ -256,7 +278,10 @@ index fa4e532..b2f7880 100644
 +		return EROFS;
 +	}
 +	uint64_t psize = sb_nblocks * UFS_BLOCK;
-+	lck_mtx_lock(&sweet_ufs_lock);
++	uint8_t *tmp = kalloc_data(SB_CHUNK, Z_WAITOK);
++	if (tmp == NULL) {
++		return ENOMEM;
++	}
 +	while (uio_resid(uio) > 0 && !error) {
 +		off_t off = uio_offset(uio);
 +		if (off < 0 || (uint64_t)off >= psize) {
@@ -271,17 +296,16 @@ index fa4e532..b2f7880 100644
 +		uint64_t blk = (uint64_t)off / UFS_BLOCK;
 +		uint32_t in = (uint32_t)((uint64_t)off % UFS_BLOCK);
 +		uint64_t want = MIN((uint64_t)uio_resid(uio), psize - (uint64_t)off);
-+		uint32_t nblk = (uint32_t)MIN((uint64_t)(BOUNCE_SIZE / UFS_BLOCK), (in + want + UFS_BLOCK - 1) / UFS_BLOCK);
++		uint32_t nblk = (uint32_t)MIN((uint64_t)(SB_CHUNK / UFS_BLOCK), (in + want + UFS_BLOCK - 1) / UFS_BLOCK);
 +		nblk = (uint32_t)MIN((uint64_t)nblk, sb_nblocks - blk);
 +		uint32_t n = (uint32_t)MIN((uint64_t)nblk * UFS_BLOCK - in, want);
 +		uint8_t *bb = (uint8_t *)(su.dma + DMA_BOUNCE);
-+		/* read-modify-write: the blocks' other bytes stay as they are */
-+		error = ufs_read_blocks(sb_first + blk, nblk);
-+		if (!error) {
-+			error = uiomove((caddr_t)(bb + in), (int)n, uio);
++		error = uiomove((caddr_t)tmp, (int)n, uio);
++		if (error) {
++			break;
 +		}
-+		if (!error && off == 0) {
-+			if (n < 8 || memcmp(bb, "ANDROID!", 8) != 0) {
++		if (off == 0) {
++			if (n < 8 || memcmp(tmp, "ANDROID!", 8) != 0) {
 +				printf("SWEET BOOT: data for /dev/sweetboot_a is not a boot image: refused\n");
 +				error = EINVAL;
 +				break;
@@ -290,11 +314,16 @@ index fa4e532..b2f7880 100644
 +			printf("SWEET BOOT: writing a boot image to boot_a (0x%llx, %llu MiB)\n", sb_first,
 +			    sb_nblocks * UFS_BLOCK >> 20);
 +		}
++		/* read-modify-write: the blocks' other bytes stay as they are */
++		lck_mtx_lock(&sweet_ufs_lock);
++		error = ufs_read_blocks(sb_first + blk, nblk);
 +		if (!error) {
++			memcpy(bb + in, tmp, n);
 +			error = ufs_write_blocks_in(sb_first + blk, nblk, sb_first, sb_nblocks);
 +		}
++		lck_mtx_unlock(&sweet_ufs_lock);
 +	}
-+	lck_mtx_unlock(&sweet_ufs_lock);
++	kfree_data(tmp, SB_CHUNK);
 +	return error;
 +}
 +
