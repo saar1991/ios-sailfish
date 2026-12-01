@@ -1,0 +1,55 @@
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index 9b67e44..98a029a 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -346,6 +346,39 @@ readv_internal(struct proc *p, int fd, uio_t uio, int flags,
+ 	return error;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0264: driverkitd is killed by jetsam at boot (reason 7, per-process memory
++ * limit) inside read() under -[NSData initWithContentsOfFile:]: log the big
++ * reads it makes (path, file size, request), to find the file.
++ */
++static void
++sweet_read_trace(struct proc *p, int fd, user_size_t nbyte, off_t offset)
++{
++	static unsigned logged;
++	struct fileproc *fp = NULL;
++	vnode_t vp = NULL;
++	if (nbyte < 65536 || logged >= 40 || strcmp(p->p_comm, "driverkitd") != 0) {
++		return;
++	}
++	if (fp_getfvp(p, fd, &fp, &vp) != 0) {
++		return;
++	}
++	char path[160] = "?";
++	int len = sizeof(path);
++	off_t size = -1;
++	if (vnode_getwithref(vp) == 0) {
++		(void)vn_getpath(vp, path, &len);
++		(void)vnode_size(vp, &size, vfs_context_current());
++		vnode_put(vp);
++	}
++	fp_drop(p, fd, fp, 0);
++	logged++;
++	printf("SWEET READ: %s[%d] fd %d %llu bytes at %lld of %s (size %lld)\n", p->p_comm, proc_pid(p), fd,
++	    (unsigned long long)nbyte, (long long)offset, path, (long long)size);
++}
++#endif
++
+ static int
+ read_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+     off_t offset, int flags, user_ssize_t *retval)
+@@ -354,6 +387,10 @@ read_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+ 	uio_t uio;
+ 	int spacetype = IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_read_trace(p, fd, nbyte, offset);
++#endif
++
+ 	if (nbyte > INT_MAX) {
+ 		*retval = 0;
+ 		return EINVAL;
