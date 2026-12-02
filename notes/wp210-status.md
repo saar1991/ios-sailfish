@@ -1528,3 +1528,12 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
 - **Panel copy:** the scaled copy is split by rows over the presenter plus 3 helper threads (`sweetfb_blit=N`, 1..6, default 4). The present gate fMinAbs is now 1/4 of the period (was 3/4); each kick already waits for TE.
 - **Log:** memorystatus_update's per-spawn lines are no longer printed. `SWEET JETSAM:` appears only with `sweetjetsamlog=1`. Kills and errors still go to the console.
 - Recovery if USB is dead: Android/fastboot `fastboot flash boot_a wp210-boot-0266.img`.
+- **First 0267 attempt (2026-12-02 06:00):** no USB. The log (pulled from Android; header total 711270, seq 17) shows the phone actually ran **0266**: SWEET JETSAM lines are present, and there is no "scaled copy over". The image was most likely built from the old xnu-kernel.zip (a browser saves a second download as "xnu-kernel (1).zip").
+- **USB down cause:** on this boot LK left the USB IP in reset and the device side powered down (IPPC CTRL0 0x10411021, CTRL2 1, U2 0x4f, MAC reads 0). Up to 0267 the kernel then logged "device side powered down: not started" and gave up.
+- **0268** (xnu run 46807590551, includes 0267) powers the IP up the way Linux does:
+  - SW_RST off, DEV_PDN off, U2 port DIS/PDN/HOST_SEL cleared;
+  - wait for STS1 SYSPLL/REF/SYS125 and STS2 U2 MAC;
+  - DEV_SW_RST pulse;
+  - MISC_CTRL VBUS forced, POWER_MANAGEMENT 0x60a1 without SOFT_CONN, DEVICE_CONF 0, QFCR ~0;
+  - dump "after power-up:".
+- Check a kernel before building the image: `grep -a -c 'IP clocks' kernel.development.sweet` must be 1 or more.
