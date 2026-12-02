@@ -1551,3 +1551,13 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - Cause: the build steps given for 0257 onward used `wp210.adt` (cores in DT order) with `cpus=5`, instead of the big-first ADT (`mkadt.py --wp210 --bigfirst`) the earlier images had.
 - **Cost: the auto test (wp210auto=90) fell from 1644-1684 frames to 1048-1178 (-35%).** Mean first frame went from 257-266 ms to 287-296 ms.
 - **Fix, no kernel change:** `notes/adt/wp210-bigfirst.adt` (sha256 5ddd48bf…). It was made with `mkadt.py --wp210 --bigfirst`, with the random-seed copied from wp210.adt, so it differs from wp210.adt only in the CPU nodes: cpu0 0x0 A55, cpu1-4 0x400-0x700 A78, cpu5-7 A55. Use it as `ADT=` for every image.
+- **0268b result (big-first ADT, log 19db3e7f, 2026-12-02 06:41):**
+  - Cores: cpu0 A55, cpu1-3 A78, cpu4 prime (0xd05, 0xd41 ×4). Clocks 1999 / 3000 ×3 / 3100 MHz from 25 s on, holding.
+  - **Auto test 1598 frames** (A55-first 1048-1178; best big-first 1644-1684). Mean first frame 254 ms.
+  - Panel copy avg 2.4 ms; staged copy 0.41 ms (was 0.64 on the A55s).
+  - LAT2 over 130 probes (auto test plus manual swipes and Spotlight):
+    - touch→frame median 27.8 ms (down) / 35.4 ms (move);
+    - frame→panel median 13.3-13.9 ms;
+    - gestures median 20 frames/s while moving.
+  - Touch→frame did not change with the faster cores. It is not CPU-bound: likely iOS's two vsync-paced stages (app commit, then render server).
+  - DMA on, 0 errors. No crashes. Die 43 °C, charging at 1 A.
