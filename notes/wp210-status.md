@@ -1594,3 +1594,10 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - `SWEET PANEL` adds the TE wait average and the transfer avg/max.
   - `sweetfb_vlock` defaults to 0 (free). `SWEET VLOCK` lines still give the TE wait per 20 s.
 - Expected: the TE wait drops from ~7.5 to ~4 ms if the transfer (DSC) fits in the 8.3 ms scan. If it doesn't, tearing in the lower part of the screen.
+- **0270 result (log 4371862b, 08:29): 120 Hz works.**
+  - `SWEET FPS: 25 s panel set to 120 Hz: sent`. The 60 s probe shows TE_RDY 12 per 100 ms (every **8252 us**).
+  - Frame transfer is 7360 us (max 7381) against an 8252 us scan: it fits, with 0.9 ms to spare.
+  - TE wait avg 4.0-5.1 ms (was 6.7-8.2).
+  - **LAT2 frame→panel median 7.9 ms, mean 8.3** (0268b: 13.3 / 14.6; 0269: 13.0 / 12.9). Touch→panel median 34.8 ms. Touch→frame varies between sessions (18-32 ms median).
+  - Auto test 1579 frames. No crashes.
+  - Waits for a busy DSI went up (563 of 2888 kicks): a frame ready within 7.4 ms of the last start waits for that transfer.
