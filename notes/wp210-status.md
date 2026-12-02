@@ -1601,3 +1601,13 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - **LAT2 frame→panel median 7.9 ms, mean 8.3** (0268b: 13.3 / 14.6; 0269: 13.0 / 12.9). Touch→panel median 34.8 ms. Touch→frame varies between sessions (18-32 ms median).
   - Auto test 1579 frames. No crashes.
   - Waits for a busy DSI went up (563 of 2888 kicks): a frame ready within 7.4 ms of the last start waits for that transfer.
+- `wp210-boot-0270.img` is the everyday image (the user saw nothing wrong at 120 Hz).
+
+## 0271: vsync callbacks at 120 Hz, faster touch (2026-12-02, xnu run 46825840451)
+
+- **Touch:**
+  - The Goodix SPI is bit-banged. Each half clock waited `delay(1)`, which costs far more than 1 µs: a 26-byte report took 2.4-4 ms (`WP210 LAT touch read_us`), all of it before the touch reached iOS.
+  - Now a spin of `wp210tpns` ns per half clock (default 250) on the 24 MHz counter, with MISO sampled at the end of the high half. If "BERLIN" is not read within 3 tries, the driver falls back to `delay(1)`. Log: `WP210 TP: SPI half clock N ns: version read in X us`.
+  - The IRQ pin is checked every 1 ms (was 4 ms idle, 6 ms while down). With fingers down there is a fallback read 6 ms after the last one; when idle, a fallback every 20 ms (100 ms on the slow clock).
+  - `WP210 TP: N reports; reads on IRQ a, on the timer b` every 500 reports.
+- **Vsync:** boot-arg `sweetfb_vs120` (default 2) alternates 20 s at 120 Hz callbacks and 20 s at 60 Hz. LAT2 lines end in `[120]`/`[60]`, and every 20 s: `SWEET VS: N s <hz> Hz: callbacks, swaps`. The vlock code stays, off.
