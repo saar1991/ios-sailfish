@@ -1,0 +1,237 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d1b197a..a8ee7ba 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -125,6 +125,9 @@ uint64_t sweet_fb_stat_swaps, sweet_fb_stat_presents, sweet_fb_stat_present_abs;
+  * presenter finished copying it to the panel's buffer (it shows at the
+  * panel's next refresh, within 16.7 ms more).
+  */
++static int sweet_vl_mode(uint64_t now);
++static int sweet_vl_arg = -1;   /* 0269, below */
++
+ struct sweet_lat_probe {
+ 	volatile int armed;     /* 1 waiting for a swap, 2 for the present */
+ 	uint64_t t_ev, t_swap;
+@@ -171,12 +174,144 @@ sweet_lat_presented(uint64_t started, uint64_t now)
+ 			uint64_t s, q;
+ 			absolutetime_to_nanoseconds(p->t_swap - p->t_ev, &s);
+ 			absolutetime_to_nanoseconds(now - p->t_ev, &q);
+-			IOLog("WP210 LAT2 %s at %d,%d: frame +%llu.%llu ms, panel +%llu.%llu ms\n", p->what, p->x, p->y,
+-			    s / 1000000, (s / 100000) % 10, q / 1000000, (q / 100000) % 10);
++			IOLog("WP210 LAT2 %s at %d,%d: frame +%llu.%llu ms, panel +%llu.%llu ms [%s]\n", p->what, p->x, p->y,
++			    s / 1000000, (s / 100000) % 10, q / 1000000, (q / 100000) % 10,
++			    sweet_vl_arg < 0 ? "?" : sweet_vl_mode(now) ? "lock" : "free");
+ 			p->armed = 0;
+ 		}
+ 	}
+ }
++/*
++ * 0269: vsync callbacks phased on the panel's TE. The 60 Hz timer ran free
++ * (16.667 ms) against a panel TE of ~16.49 ms (SWEET TE), so where a frame
++ * finished relative to the next TE was random: frame -> panel median 13.3
++ * ms (log 19db3e7f), of it ~2.8 ms copying and the rest mostly the wait for
++ * TE. Locked, the callback that starts CA's frame comes delta after a TE,
++ * delta adapted from each present's TE wait w toward 2 ms (e = w - 2 ms,
++ * taken as w - 2 ms - P when the frame just missed a TE; delta += e * 0.15
++ * when early, * 0.5 when late or missed). TE times come from the presenter's
++ * waits (sweet_fbcon_te_seen_at), the period from their spacing.
++ * Boot-arg sweetfb_vlock: 0 free, 1 locked, 2 (default) 20 s locked, 20 s
++ * free, by uptime, to compare in one boot; LAT2 lines carry [lock]/[free],
++ * and each 20 s: SWEET VLOCK: <mode> ... presents, TE wait avg, missed.
++ */
++extern "C" uint64_t sweet_fbcon_te_seen_at, sweet_fbcon_te_last_wait;
++static uint64_t sweet_vl_P, sweet_vl_lastte;
++static int64_t sweet_vl_delta;
++static uint64_t sweet_vl_n[2], sweet_vl_wsum[2], sweet_vl_miss[2], sweet_vl_tight[2];
++
++static int
++sweet_vl_mode(uint64_t now)
++{
++	if (sweet_vl_arg < 0) {
++		int v = 2;
++		PE_parse_boot_argn("sweetfb_vlock", &v, sizeof(v));
++		sweet_vl_arg = v;
++		nanoseconds_to_absolutetime(16667000, &sweet_vl_P);
++		uint64_t d;
++		nanoseconds_to_absolutetime(5 * NSEC_PER_MSEC, &d);
++		sweet_vl_delta = (int64_t)d;
++	}
++	if (sweet_vl_arg != 2) {
++		return sweet_vl_arg != 0;
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(now, &ns);
++	return (ns / NSEC_PER_SEC / 20) % 2 == 0;
++}
++
++/* after a present: the TE it waited for (period estimate) and, locked, the phase update */
++static void
++sweet_vl_presented(uint64_t now)
++{
++	int mode = sweet_vl_mode(now);
++	uint64_t w = sweet_fbcon_te_last_wait, te = __atomic_load_n(&sweet_fbcon_te_seen_at, __ATOMIC_ACQUIRE);
++	if (w == 0 || te == 0) {
++		return;
++	}
++	w -= 1;
++	uint64_t P = sweet_vl_P;
++	if (te != sweet_vl_lastte) {
++		if (sweet_vl_lastte != 0 && te > sweet_vl_lastte) {
++			uint64_t dt = te - sweet_vl_lastte, n = (dt + P / 2) / P;
++			if (n >= 1 && n <= 60) {
++				uint64_t pn = dt / n;
++				if (pn > P - P / 20 && pn < P + P / 20) {
++					sweet_vl_P = P = (uint64_t)((int64_t)P + ((int64_t)pn - (int64_t)P) / 8);
++				}
++			}
++		}
++		sweet_vl_lastte = te;
++	}
++	uint64_t ms;
++	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &ms);
++	sweet_vl_n[mode]++;
++	sweet_vl_wsum[mode] += w;
++	if (w > P - 2 * ms) {
++		sweet_vl_miss[mode]++;
++	}
++	if (w < ms) {
++		sweet_vl_tight[mode]++;
++	}
++	if (!mode) {
++		return;
++	}
++	int64_t e = (int64_t)w - 2 * (int64_t)ms;
++	if (e > (int64_t)P / 2) {
++		e -= (int64_t)P;
++	}
++	int64_t step = e > 0 ? e * 15 / 100 : e / 2;
++	int64_t lim = 3 * (int64_t)ms;
++	step = step > lim ? lim : step < -lim ? -lim : step;
++	int64_t d = (sweet_vl_delta + step) % (int64_t)P;
++	sweet_vl_delta = d < 0 ? d + (int64_t)P : d;
++}
++
++/* when the next vsync callback is due, from now (the callback that just ran) */
++static uint64_t
++sweet_vl_next(uint64_t now, uint32_t free_us)
++{
++	uint64_t free_abs;
++	nanoseconds_to_absolutetime((uint64_t)free_us * 1000, &free_abs);
++	uint64_t te = __atomic_load_n(&sweet_fbcon_te_seen_at, __ATOMIC_ACQUIRE);
++	if (!sweet_vl_mode(now) || te == 0 || te > now) {
++		return free_abs;
++	}
++	uint64_t P = sweet_vl_P, lo = now + P / 2;
++	uint64_t next = te + (uint64_t)sweet_vl_delta;
++	if (next < lo) {
++		next += (lo - next + P - 1) / P * P;
++	}
++	return next - now;
++}
++
++static void
++sweet_vl_report(uint64_t now)
++{
++	static uint64_t last_seg = ~0ull;
++	uint64_t ns;
++	absolutetime_to_nanoseconds(now, &ns);
++	uint64_t seg = ns / NSEC_PER_SEC / 20;
++	if (seg == last_seg) {
++		return;
++	}
++	last_seg = seg;
++	uint64_t pn, dn;
++	absolutetime_to_nanoseconds(sweet_vl_P, &pn);
++	absolutetime_to_nanoseconds((uint64_t)sweet_vl_delta, &dn);
++	for (int m = 1; m >= 0; m--) {
++		if (sweet_vl_n[m] == 0) {
++			continue;
++		}
++		uint64_t wn;
++		absolutetime_to_nanoseconds(sweet_vl_wsum[m] / sweet_vl_n[m], &wn);
++		IOLog("SWEET VLOCK: %llu s %s: %llu presents, TE wait avg %llu us, %llu missed a TE, %llu under 1 ms; "
++		    "TE period %llu us, phase %llu us\n", ns / NSEC_PER_SEC, m ? "lock" : "free", sweet_vl_n[m], wn / 1000,
++		    sweet_vl_miss[m], sweet_vl_tight[m], pn / 1000, dn / 1000);
++		sweet_vl_n[m] = sweet_vl_wsum[m] = sweet_vl_miss[m] = sweet_vl_tight[m] = 0;
++	}
++}
++
+ /* 0221: swaps that waited for the presenter to finish reading a surface, presents copied first */
+ extern "C" uint64_t sweet_fb_stat_swap_waits, sweet_fb_stat_swap_wait_abs, sweet_fb_stat_swap_wait_max,
+     sweet_fb_stat_swap_wait_timeouts, sweet_fb_stat_staged, sweet_fb_stat_stage_abs, sweet_fb_stat_stage_max,
+@@ -1097,7 +1232,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+ 	IOLockUnlock(fb->fLock);
+-	sender->setTimeoutUS(sweet_fb_vsync_us);
++	sweet_vl_report(now);
++	/* 0269: on the panel's TE (sweet_vl_next), or every sweet_fb_vsync_us */
++	uint64_t abs = sweet_vl_next(now, sweet_fb_vsync_us), ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	sender->setTimeoutUS((uint32_t)MAX(ns / 1000, 1000ull));
+ }
+ 
+ void
+@@ -1236,6 +1375,7 @@ AppleCLCD::presentPending(void)
+ 	sweet_fb_stat_present_abs += t1 - t0;
+ 	sweet_fb_stat_presents++;
+ 	sweet_lat_presented(t0, t1);
++	sweet_vl_presented(t1);
+ }
+ 
+ /* 0221: the presenter no longer reads the swapped surface; a waiting swap goes on. */
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index e9c1186..4bc9468 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -1030,6 +1030,11 @@ sweet_fbcon_wait_idle(void)
+ #define FBCON_MTK_INTSTA        (0x0c / 4)
+ #define FBCON_MTK_TXRX          (0x18 / 4)
+ uint64_t sweet_fbcon_te_waits, sweet_fbcon_te_timeouts;
++/*
++ * 0269: when the last TE was seen (mach time, 0 never) and how long the
++ * waits for it took: SweetFramebuffer phases its vsync callbacks on it.
++ */
++uint64_t sweet_fbcon_te_seen_at, sweet_fbcon_te_wait_abs, sweet_fbcon_te_last_wait;
+ static uint32_t fbcon_mtk_te_flag;      /* INTSTA bit frames start on, 0 = none */
+ 
+ static void
+@@ -1226,16 +1231,22 @@ fbcon_mtk_wait_te(void)
+ 	if (flag == 0) {
+ 		return;
+ 	}
+-	uint64_t end = mach_absolute_time() + gPEClockFrequencyInfo.timebase_frequency_hz / 50;
++	uint64_t t0 = mach_absolute_time();
++	uint64_t end = t0 + gPEClockFrequencyInfo.timebase_frequency_hz / 50;
+ 	fbcon_mtk_te_clear(flag);
+ 	sweet_fbcon_te_waits++;
+ 	while (!(fbcon_mtk_dsi[FBCON_MTK_INTSTA] & flag)) {
+ 		if (mach_absolute_time() > end) {
+ 			sweet_fbcon_te_timeouts++;
++			sweet_fbcon_te_last_wait = 0;
+ 			return;
+ 		}
+ 		delay(20);
+ 	}
++	uint64_t t1 = mach_absolute_time();
++	sweet_fbcon_te_wait_abs += t1 - t0;
++	sweet_fbcon_te_last_wait = t1 - t0 + 1;
++	os_atomic_store(&sweet_fbcon_te_seen_at, t1, release);
+ }
+ 
+ static void
+@@ -1245,6 +1256,14 @@ fbcon_mtk_kick(bool force)
+ 	if (force) {
+ 		sweet_fbcon_wait_idle();
+ 		fbcon_mtk_wait_te();
++		/*
++		 * 0269: the panel's TE comes every ~16.49 ms (60.65 Hz, SWEET TE),
++		 * under the 1/60 s gap, so a frame started on one TE after the last
++		 * waited 1 ms more (delay below), off the TE. The TE paces it.
++		 */
++		if (fbcon_mtk_te_flag != 0 && sweet_fbcon_te_last_wait != 0) {
++			gap = gPEClockFrequencyInfo.timebase_frequency_hz / 80;
++		}
+ 	} else if (fbcon_mtk_busy()) {
+ 		return;         /* dropped, like a kick inside the 1/60 s window */
+ 	}
