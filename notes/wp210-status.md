@@ -1571,3 +1571,10 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - A TE-synced kick uses a 12.5 ms gap.
   - Boot-arg `sweetfb_vlock` (default 2) alternates 20 s locked and 20 s free by uptime. LAT2 lines end in `[lock]`/`[free]`. Every 20 s: `SWEET VLOCK: N s lock|free: presents, TE wait avg, missed a TE, under 1 ms; TE period, phase`.
 - Image: kernel 0269 + `wp210-bigfirst.adt` + args-fbbuf1.txt = `wp210-boot-0269.img`.
+- **0269 result (log b430ce11, 07:56): the lock does not help.**
+  - TE wait averaged 6.7-8.2 ms both locked and free, ~P/2, so uniformly random. Missed TEs ~10% in both.
+  - The adaptive phase wandered (13.1, 5.6, 0.8, 13.1, 7.6, 8.9, 0.0 ms): frame readiness is not tied to our vsync callbacks' phase.
+  - LAT2 frame→panel mean: locked 13.1/13.5 ms, free 12.4/12.4 ms.
+  - Auto test 1591 frames; gestures median 29 frames/s; no crashes; DMA 0 errors.
+  - Why this cannot be fixed on the panel side: on this command-mode panel a frame shows in the first scan after it is ready whether the transfer starts at TE or earlier, so the TE wait is the panel's own refresh wait. Only aligning when CA renders, or a faster refresh, would shorten it.
+  - Unknown: whether CA's render server follows our vsync ticks at all. A histogram of swap time minus last tick would tell.
