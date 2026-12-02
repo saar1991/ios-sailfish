@@ -1,0 +1,178 @@
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 07e517b..f3510fb 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -2236,10 +2236,14 @@ wp210_mhz_fast(void *arg, wait_result_t result)
+ 		}
+ 		/* the panel's transfers, every 30 s: waits for the DSI to finish a frame (0210) and for TE (0211) */
+ 		if (up % 30 < (up < 150 ? 1u : 5u)) {
++			extern uint64_t sweet_fbcon_xfer_n, sweet_fbcon_xfer_abs, sweet_fbcon_xfer_max, sweet_fbcon_te_wait_abs;
+ 			printf("SWEET PANEL: %llu s kicks %llu, waited for a busy DSI %llu times (%llu gave up after 25 ms), "
+-			    "for TE %llu times (%llu gave up after 20 ms)\n",
++			    "for TE %llu times (%llu gave up after 20 ms, avg %llu us); frame transfer avg %llu us max %llu us (%llu timed)\n",
+ 			    (unsigned long long)up, sweet_fbcon_stat_kicks, sweet_fbcon_stat_busy, sweet_fbcon_stat_busy_timeout,
+-			    sweet_fbcon_te_waits, sweet_fbcon_te_timeouts);
++			    sweet_fbcon_te_waits, sweet_fbcon_te_timeouts,
++			    sweet_fbcon_te_waits ? perf_ns(sweet_fbcon_te_wait_abs / sweet_fbcon_te_waits) / 1000 : 0ull,
++			    sweet_fbcon_xfer_n ? perf_ns(sweet_fbcon_xfer_abs / sweet_fbcon_xfer_n) / 1000 : 0ull,
++			    perf_ns(sweet_fbcon_xfer_max) / 1000, sweet_fbcon_xfer_n);
+ 			/* 0222: opens refused by sweetdeny (the Bluetooth audio HAL plug-in) */
+ 			extern uint64_t sweet_open_bundle_denials;
+ 			printf("SWEET DENY: %llu s %llu read opens refused (sweetdeny)\n", (unsigned long long)up,
+@@ -2293,6 +2297,22 @@ wp210_mhz_fast(void *arg, wait_result_t result)
+ 				    te[10] == 0 ? "no TE" : te[10] == (1u << 4) ? "EXT_TE_RDY" : "TE_RDY");
+ 			}
+ 		}
++		/*
++		 * 0270: the panel to 120 Hz at 25 s (boot-arg sweetfps: 120, 90,
++		 * 60, 0 = leave it as LK set it); the 60 s TE probe shows the period.
++		 */
++		static int fps_done;
++		if (up >= 25 && !fps_done) {
++			extern int sweet_fbcon_mtk_fps(uint32_t hz);
++			uint32_t fps = 120;
++			fps_done = 1;
++			PE_parse_boot_argn("sweetfps", &fps, sizeof(fps));
++			if (fps != 0) {
++				int r = sweet_fbcon_mtk_fps(fps);
++				printf("SWEET FPS: %llu s panel set to %u Hz: %s\n", (unsigned long long)up, fps,
++				    r == 1 ? "sent" : r == 0 ? "NOT finished" : "no DSI / unknown rate");
++			}
++		}
+ 		/* 0256: which LK buffer the display engines read, at 30 s and 100 s */
+ 		static int scan_n;
+ 		if ((up >= 30 && scan_n == 0) || (up >= 100 && scan_n == 1)) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a8ee7ba..0402b4e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -204,7 +204,7 @@ static int
+ sweet_vl_mode(uint64_t now)
+ {
+ 	if (sweet_vl_arg < 0) {
+-		int v = 2;
++		int v = 0;      /* 0270: free by default (0269: no gain locked, log b430ce11) */
+ 		PE_parse_boot_argn("sweetfb_vlock", &v, sizeof(v));
+ 		sweet_vl_arg = v;
+ 		nanoseconds_to_absolutetime(16667000, &sweet_vl_P);
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 4bc9468..89bcf61 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -1148,6 +1148,85 @@ sweet_fbcon_mtk_bl(uint32_t level)
+ 	return done;
+ }
+ 
++/*
++ * 0270: one DCS long write of 1-4 bytes through the command queue, between
++ * frames (as sweet_fbcon_mtk_bl). 1 sent, 0 not finished, -1 no MediaTek DSI.
++ */
++static int
++fbcon_mtk_dcs(const uint8_t *b, uint32_t n)
++{
++	volatile uint32_t *d = fbcon_mtk_dsi;
++	if (d == NULL || n == 0 || n > 4) {
++		return -1;
++	}
++	uint32_t w = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		w |= (uint32_t)b[i] << (8 * i);
++	}
++	sweet_fbcon_wait_idle();
++	while (!os_atomic_cmpxchg(&fbcon_kick_lock, 0u, 1u, acquire)) {
++		delay(200);
++	}
++	sweet_fbcon_wait_idle();
++	uint32_t q0 = d[0xd00 / 4], q1 = d[0xd04 / 4], con = d[0x60 / 4];
++	d[FBCON_MTK_INTSTA] = d[FBCON_MTK_INTSTA] & ~2u;
++	d[0xd00 / 4] = (n << 16) | (0x39u << 8) | 0x0au;
++	d[0xd04 / 4] = w;
++	d[0x60 / 4] = (con & ~0x3ffu) | 2u | (1u << 15);
++	__builtin_arm_dsb(DSB_SY);
++	d[0] = 0;
++	d[0] = 1;
++	__builtin_arm_dsb(DSB_SY);
++	int done = 0;
++	for (int i = 0; i < 400 && !done; i++) {
++		done = (d[FBCON_MTK_INTSTA] & 2u) != 0;
++		if (!done) {
++			delay(50);
++		}
++	}
++	d[0] = 0;
++	for (int i = 0; i < 400 && fbcon_mtk_busy(); i++) {
++		delay(50);
++	}
++	d[0xd00 / 4] = q0;
++	d[0xd04 / 4] = q1;
++	d[0x60 / 4] = con;
++	d[FBCON_MTK_INTSTA] = d[FBCON_MTK_INTSTA] & ~2u;
++	__builtin_arm_dsb(DSB_SY);
++	os_atomic_store(&fbcon_kick_lock, 0u, release);
++	return done;
++}
++
++/*
++ * 0270: the NT37705's refresh rate, as Android's panel driver switches it
++ * (panel-nt37705-fhdp2412-dsi-cmd-oled-dphy.ko mode_switch, disassembled):
++ * 120 Hz DCS 2F 00, 90 Hz 2F 01, 60 Hz 2F 30 then 6D 00 00 then 5A 01. The
++ * DSI link (pll_clk 450, DSC: 1080 bytes a line, PSCTRL) is the same in all
++ * modes. In command mode the panel refreshes from its own RAM at this rate
++ * and raises TE each time, so a frame ready at a random moment waits for
++ * the next TE half as long at 120 Hz. Returns 1 when all commands finished.
++ */
++int sweet_fbcon_mtk_fps(uint32_t hz);
++int
++sweet_fbcon_mtk_fps(uint32_t hz)
++{
++	static const uint8_t c120[] = {0x2f, 0x00}, c90[] = {0x2f, 0x01}, c60a[] = {0x2f, 0x30},
++	    c60b[] = {0x6d, 0x00, 0x00}, c60c[] = {0x5a, 0x01};
++	if (hz == 120) {
++		return fbcon_mtk_dcs(c120, 2);
++	}
++	if (hz == 90) {
++		return fbcon_mtk_dcs(c90, 2);
++	}
++	if (hz == 60) {
++		return fbcon_mtk_dcs(c60a, 2) == 1 && fbcon_mtk_dcs(c60b, 3) == 1 && fbcon_mtk_dcs(c60c, 2) == 1;
++	}
++	return -1;
++}
++
++/* 0270: how long the DSI takes to send a frame, sampled on kicks 200-263 (SWEET PANEL) */
++uint64_t sweet_fbcon_xfer_n, sweet_fbcon_xfer_abs, sweet_fbcon_xfer_max;
++
+ /* 0256: one line per engine: the addresses it reads and which LK buffer each falls in */
+ void sweet_fbcon_scan_report(void);
+ void
+@@ -1262,7 +1341,8 @@ fbcon_mtk_kick(bool force)
+ 		 * waited 1 ms more (delay below), off the TE. The TE paces it.
+ 		 */
+ 		if (fbcon_mtk_te_flag != 0 && sweet_fbcon_te_last_wait != 0) {
+-			gap = gPEClockFrequencyInfo.timebase_frequency_hz / 80;
++			/* 0270: 1/200 s: at 120 Hz consecutive TEs are 8.3 ms apart */
++			gap = gPEClockFrequencyInfo.timebase_frequency_hz / 200;
+ 		}
+ 	} else if (fbcon_mtk_busy()) {
+ 		return;         /* dropped, like a kick inside the 1/60 s window */
+@@ -1282,6 +1362,20 @@ fbcon_mtk_kick(bool force)
+ 				*fbcon_mtk_dsi = 1;
+ 				fbcon_mtk_last = now;
+ 				sweet_fbcon_stat_kicks++;
++				if (force && sweet_fbcon_stat_kicks >= 200 && sweet_fbcon_stat_kicks < 264) {
++					/* 0270: time this transfer (the caller is the presenter) */
++					uint64_t x0 = mach_absolute_time();
++					delay(50);
++					while (fbcon_mtk_busy() && mach_absolute_time() - x0 < gap * 4) {
++						delay(20);
++					}
++					uint64_t x = mach_absolute_time() - x0;
++					sweet_fbcon_xfer_n++;
++					sweet_fbcon_xfer_abs += x;
++					if (x > sweet_fbcon_xfer_max) {
++						sweet_fbcon_xfer_max = x;
++					}
++				}
+ 				os_atomic_store(&fbcon_kick_lock, 0u, release);
+ 				return;
+ 			}
