@@ -1561,3 +1561,13 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
     - gestures median 20 frames/s while moving.
   - Touch→frame did not change with the faster cores. It is not CPU-bound: likely iOS's two vsync-paced stages (app commit, then render server).
   - DMA on, 0 errors. No crashes. Die 43 °C, charging at 1 A.
+
+## 0269: vsync on the panel TE (2026-12-02, xnu run 46812188343)
+
+- **Before:** the vsync callbacks CA starts frames on came from a free 16.667 ms timer, while the panel TE runs every ~16.49 ms (60.65 Hz). Where a frame got ready relative to the next TE was random. Frame→panel had a median of 13.3 ms, of which ~2.8 ms is copying and the rest is mostly the TE wait. Also, kicks used a 1/60 s minimum gap, longer than the TE period, so a frame on consecutive TEs started 1 ms late, off the TE.
+- **0269:**
+  - The presenter's TE waits record the TE time and the wait (`sweet_fbcon_te_seen_at`, `_last_wait`). The TE period is estimated from their spacing.
+  - Locked, the vsync callback comes `delta` after a TE. `delta` adapts so each present's TE wait w is ~2 ms: e = w − 2 ms, wrapped by −P when a TE was just missed; delta += 0.15·e when early, 0.5·e when late or missed (±3 ms a step).
+  - A TE-synced kick uses a 12.5 ms gap.
+  - Boot-arg `sweetfb_vlock` (default 2) alternates 20 s locked and 20 s free by uptime. LAT2 lines end in `[lock]`/`[free]`. Every 20 s: `SWEET VLOCK: N s lock|free: presents, TE wait avg, missed a TE, under 1 ms; TE period, phase`.
+- Image: kernel 0269 + `wp210-bigfirst.adt` + args-fbbuf1.txt = `wp210-boot-0269.img`.
