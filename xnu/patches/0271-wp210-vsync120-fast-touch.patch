@@ -1,0 +1,207 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 17048f9..74e617c 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -887,6 +887,29 @@ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ #define WP210_TP_W       1080
+ #define WP210_TP_H       1920
+ 
++/*
++ * 0271: each half clock waited delay(1), which costs far more than 1 us: a
++ * 26-byte report took 2.4-4 ms (WP210 LAT touch read_us, log 4371862b),
++ * all of it before the touch reaches iOS. Now a spin on the 24 MHz counter
++ * of wp210_bb_ns per half clock (boot-arg wp210tpns, default 250: about
++ * 1 MHz with the register accesses). If the chip does not answer at that
++ * speed at start-up (no "BERLIN"), back to delay(1) (wp210_bb_ns = 0).
++ */
++static uint32_t wp210_bb_ns = 250;
++static uint64_t wp210_bb_abs;
++
++static inline void
++wp210_bb_half(void)
++{
++	if (wp210_bb_ns == 0) {
++		delay(1);
++		return;
++	}
++	uint64_t t = mach_absolute_time() + wp210_bb_abs;
++	while (mach_absolute_time() < t) {
++	}
++}
++
+ static void
+ wp210_bb(const uint8_t *tx, uint8_t *rx, uint32_t len)
+ {
+@@ -898,10 +921,10 @@ wp210_bb(const uint8_t *tx, uint8_t *rx, uint32_t len)
+ 		for (int bit = 7; bit >= 0; --bit) {
+ 			v = ((out >> bit) & 1u) ? (v | WP210_BB_MOSI) : (v & ~WP210_BB_MOSI);
+ 			wp210_wr(wp210_gpio, WP210_BB_DOUT, v);
+-			delay(1);
++			wp210_bb_half();
+ 			wp210_wr(wp210_gpio, WP210_BB_DOUT, v | WP210_BB_CLK);
++			wp210_bb_half();
+ 			in = (uint8_t)(((uint32_t)in << 1) | ((keys_rd(wp210_gpio, WP210_BB_DIN) & WP210_BB_MISO) ? 1u : 0u));
+-			delay(1);
+ 			wp210_wr(wp210_gpio, WP210_BB_DOUT, v);
+ 		}
+ 		rx[i] = in;
+@@ -979,7 +1002,7 @@ wp210_touch_thread(void *arg, wait_result_t result)
+ 	uint8_t buf[8 + 10 * 8 + 2];
+ 	int lastx[10], lasty[10];
+ 	uint32_t down = 0, addr, logged = 0, reports = 0;
+-	unsigned idle = 0;
++	unsigned idle = 0, tp_by_irq = 0, tp_by_timer = 0;
+ 	(void)arg;
+ 	(void)result;
+ 	memset(lastx, 0, sizeof(lastx));
+@@ -1006,12 +1029,22 @@ wp210_touch_thread(void *arg, wait_result_t result)
+ 	wp210_gpio_out(WP210_TP_RST, 1);
+ 	wp210_wait_ms(200);
+ 
++	(void)PE_parse_boot_argn("wp210tpns", &wp210_bb_ns, sizeof(wp210_bb_ns));
++	nanoseconds_to_absolutetime(wp210_bb_ns, &wp210_bb_abs);
+ 	for (int tries = 0;; ++tries) {
++		uint64_t r0 = mach_absolute_time(), rns;
+ 		wp210_gt_read(0x10014u, buf, 22);
++		absolutetime_to_nanoseconds(mach_absolute_time() - r0, &rns);
+ 		if (memcmp(buf, "BERLIN", 6) == 0) {
++			printf("WP210 TP: SPI half clock %u ns (0 = delay(1)): version read in %llu us\n", wp210_bb_ns,
++			    rns / 1000);
+ 			break;
+ 		}
+-		if (tries == 5) {
++		if (tries == 2 && wp210_bb_ns != 0) {
++			wp210_tp_hex("no answer at the fast clock, version", 0x10014u, buf, 22);
++			wp210_bb_ns = 0;        /* 0271: the old speed */
++		}
++		if (tries == 7) {
+ 			wp210_tp_hex("no answer, version", 0x10014u, buf, 22);
+ 			return;
+ 		}
+@@ -1039,13 +1072,23 @@ wp210_touch_thread(void *arg, wait_result_t result)
+ 	printf("WP210 TP: touch polling started\n");
+ 
+ 	for (;;) {
+-		wp210_wait_ms(down ? 6u : 4u);
+-		/* Read when the chip signals (IRQ low), while fingers are down,
+-		 * and every 100 ms regardless in case a pulse was missed. */
+-		if (wp210_pin(WP210_TP_IRQ) && !down && ++idle < 25) {
++		/*
++		 * 0271: the IRQ pin every 1 ms (was 4 ms idle, 6 ms with fingers
++		 * down): read when the chip signals (IRQ low), with fingers down
++		 * also 6 ms after the last read regardless, and every 100 ms in
++		 * case a pulse was missed.
++		 */
++		wp210_wait_ms(1u);
++		int irq = !wp210_pin(WP210_TP_IRQ);
++		if (!irq && ++idle < (down ? 6u : wp210_bb_ns ? 20u : 100u)) {
+ 			continue;
+ 		}
+ 		idle = 0;
++		if (irq) {
++			tp_by_irq++;
++		} else {
++			tp_by_timer++;
++		}
+ 		uint64_t tread = wp210_lat_us();
+ 		wp210_gt_read(addr, buf, 18);
+ 		uint64_t tread_done = wp210_lat_us();
+@@ -1097,8 +1140,8 @@ wp210_touch_thread(void *arg, wait_result_t result)
+ 			    (unsigned long long)(wp210_lat_us() - tread), seen);
+ 		}
+ 		wp210_gt_write8(addr, 0);
+-		if ((++reports % 2000u) == 0) {
+-			printf("WP210 TP: %u reports\n", reports);
++		if ((++reports % 500u) == 0) {
++			printf("WP210 TP: %u reports; reads on IRQ %u, on the timer %u\n", reports, tp_by_irq, tp_by_timer);
+ 		}
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0402b4e..542774a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -126,6 +126,7 @@ uint64_t sweet_fb_stat_swaps, sweet_fb_stat_presents, sweet_fb_stat_present_abs;
+  * panel's next refresh, within 16.7 ms more).
+  */
+ static int sweet_vl_mode(uint64_t now);
++static int sweet_vs_mode(uint64_t now);
+ static int sweet_vl_arg = -1;   /* 0269, below */
+ 
+ struct sweet_lat_probe {
+@@ -176,7 +177,7 @@ sweet_lat_presented(uint64_t started, uint64_t now)
+ 			absolutetime_to_nanoseconds(now - p->t_ev, &q);
+ 			IOLog("WP210 LAT2 %s at %d,%d: frame +%llu.%llu ms, panel +%llu.%llu ms [%s]\n", p->what, p->x, p->y,
+ 			    s / 1000000, (s / 100000) % 10, q / 1000000, (q / 100000) % 10,
+-			    sweet_vl_arg < 0 ? "?" : sweet_vl_mode(now) ? "lock" : "free");
++			    sweet_vs_mode(now) ? "120" : "60");
+ 			p->armed = 0;
+ 		}
+ 	}
+@@ -285,6 +286,53 @@ sweet_vl_next(uint64_t now, uint32_t free_us)
+ 	return next - now;
+ }
+ 
++/*
++ * 0271: vsync callbacks at 120 Hz. The panel refreshes at 120 Hz since 0270
++ * but CA was still told 60 times a second when to start a frame. Boot-arg
++ * sweetfb_vs120: 0 = 60 Hz, 1 = 120 Hz, 2 (default) = 20 s at 120 Hz and
++ * 20 s at 60 Hz by uptime, to compare in one boot: LAT2 lines end in
++ * [120]/[60], and per 20 s: SWEET VS: N s <hz> Hz: callbacks, swaps.
++ */
++static int sweet_vs_arg = -1;
++static uint64_t sweet_vs_ticks;
++
++static int
++sweet_vs_mode(uint64_t now)
++{
++	if (sweet_vs_arg < 0) {
++		int v = 2;
++		PE_parse_boot_argn("sweetfb_vs120", &v, sizeof(v));
++		sweet_vs_arg = v;
++	}
++	if (sweet_vs_arg != 2) {
++		return sweet_vs_arg != 0;
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(now, &ns);
++	return (ns / NSEC_PER_SEC / 20) % 2 == 0;
++}
++
++static void
++sweet_vs_report(uint64_t now)
++{
++	static uint64_t last_seg = ~0ull, swaps0, ticks0;
++	uint64_t ns;
++	absolutetime_to_nanoseconds(now, &ns);
++	uint64_t seg = ns / NSEC_PER_SEC / 20;
++	if (seg == last_seg) {
++		return;
++	}
++	if (last_seg != ~0ull) {
++		uint64_t sw = sweet_fb_stat_swaps;
++		IOLog("SWEET VS: %llu s %s Hz: %llu callbacks, %llu swaps\n", ns / NSEC_PER_SEC,
++		    (last_seg % 2 == 0 && sweet_vs_arg == 2) || sweet_vs_arg == 1 ? "120" : "60",
++		    sweet_vs_ticks - ticks0, sw - swaps0);
++		swaps0 = sw;
++		ticks0 = sweet_vs_ticks;
++	}
++	last_seg = seg;
++}
++
+ static void
+ sweet_vl_report(uint64_t now)
+ {
+@@ -1233,8 +1281,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	sweet_vl_report(now);
+-	/* 0269: on the panel's TE (sweet_vl_next), or every sweet_fb_vsync_us */
+-	uint64_t abs = sweet_vl_next(now, sweet_fb_vsync_us), ns;
++	sweet_vs_report(now);
++	sweet_vs_ticks++;
++	/* 0269: on the panel's TE (sweet_vl_next), or every sweet_fb_vsync_us; 0271: 120 Hz (sweet_vs_mode) */
++	uint64_t abs = sweet_vl_next(now, sweet_vs_mode(now) ? sweet_fb_vsync_us / 2 : sweet_fb_vsync_us), ns;
+ 	absolutetime_to_nanoseconds(abs, &ns);
+ 	sender->setTimeoutUS((uint32_t)MAX(ns / 1000, 1000ull));
+ }
