@@ -1578,3 +1578,19 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - Auto test 1591 frames; gestures median 29 frames/s; no crashes; DMA 0 errors.
   - Why this cannot be fixed on the panel side: on this command-mode panel a frame shows in the first scan after it is ready whether the transfer starts at TE or earlier, so the TE wait is the panel's own refresh wait. Only aligning when CA renders, or a faster refresh, would shorten it.
   - Unknown: whether CA's render server follows our vsync ticks at all. A histogram of swap time minus last tick would tell.
+
+## 0270: panel at 120 Hz (2026-12-02, xnu run 46821290600)
+
+- **Android's panel driver** (`panel-nt37705-fhdp2412-dsi-cmd-oled-dphy.ko`, `mode_switch` disassembled) switches the refresh rate with:
+  - 120 Hz: **DCS 2F 00**
+  - 90 Hz: 2F 01
+  - 60 Hz: 2F 30, then 6D 00 00, then 5A 01
+  - The three `ext_params` differ in nothing we use: `pll_clk` is 450 in all of them.
+  - The link carries DSC: PSCTRL word count 0x438 = 1080 bytes a line, so ~2.6 MB a frame.
+- **0270:**
+  - At 25 s the perf thread sends the 120 Hz command (`sweetfps`: 120 default, 90, 60, 0 = leave it). Log: `SWEET FPS:`. The 60 s `SWEET TE` probe shows the new period.
+  - The TE-paced kick gap is now 1/200 s.
+  - Kicks 200-263 time the DSI transfer.
+  - `SWEET PANEL` adds the TE wait average and the transfer avg/max.
+  - `sweetfb_vlock` defaults to 0 (free). `SWEET VLOCK` lines still give the TE wait per 20 s.
+- Expected: the TE wait drops from ~7.5 to ~4 ms if the transfer (DSC) fits in the 8.3 ms scan. If it doesn't, tearing in the lower part of the screen.
