@@ -1,0 +1,47 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index a1ac03e..17048f9 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -2609,9 +2609,39 @@ wp210_usb_thread(void *arg, wait_result_t result)
+ 	if (!run) {
+ 		return;
+ 	}
+-	if (UIR(0x08) & 1u) {
+-		printf("SWEET USB: wp210 device side powered down (IPPC CTRL2 %#x): not started\n", UIR(0x08));
+-		return;
++	if (UIR(0x00) & 1u || UIR(0x08) & 1u) {
++		/*
++		 * 0268: some boots LK leaves the whole USB IP in reset and the
++		 * device side powered down (IPPC CTRL0 0x10411021, CTRL2 1, U2
++		 * port 0x4f, MAC reads 0; 0267 log 2026-12-02 after an iOS
++		 * reboot), not enumerated as on the other boots. Power it up as
++		 * Linux does (ssusb_ip_sw_reset, mtu3_device_enable,
++		 * ssusb_check_clocks, mtu3_device_reset, mtu3_regs_init), then the
++		 * MAC registers LK set on the boots that worked (log 6ea5b1fe):
++		 * MISC_CTRL VBUS forced on, POWER_MANAGEMENT without SOFT_CONN.
++		 */
++		printf("SWEET USB: wp210 device side powered down (IPPC CTRL0 %#x CTRL2 %#x U2 %#x): powering it up\n",
++		    UIR(0x00), UIR(0x08), UIR(0x50));
++		UIR(0x00) &= ~1u;                       /* SSUSB_IP_SW_RST off */
++		delay(10);
++		UIR(0x08) &= ~1u;                       /* SSUSB_IP_DEV_PDN off */
++		UIR(0x50) &= ~7u;                       /* U2 port 0: not DIS, not PDN, not HOST_SEL */
++		const uint32_t sts1 = (1u << 0) | (1u << 8) | (1u << 10);  /* SYSPLL_STABLE, REF_RST_B, SYS125_RST_B */
++		int w;
++		for (w = 0; w < 200 && ((UIR(0x10) & sts1) != sts1 || !(UIR(0x14) & 1u)); w++) {
++			delay(100);
++		}
++		printf("SWEET USB: wp210 IP clocks %s after %d00 us: STS1 %#x STS2 %#x\n",
++		    w < 200 ? "stable" : "NOT stable", w, UIR(0x10), UIR(0x14));
++		UIR(0x98) |= 1u;                        /* SSUSB_DEV_SW_RST */
++		delay(10);
++		UIR(0x98) &= ~1u;
++		delay(10);
++		UMR(0xc84) |= 3u;                       /* MISC_CTRL: VBUS_FRC_EN | VBUS_ON, as LK had it */
++		UMR(U_POWER_MGMT) = 0x60a1u & ~SOFT_CONN;
++		UMR(U_DEVICE_CONF) = 0;
++		UMR(U_QFCR) = ~0u;
++		wp210_usb_dump("after power-up:");
+ 	}
+ 	/*
+ 	 * 0259: with 0258 the pull-up went on and the host saw nothing at all
