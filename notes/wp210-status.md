@@ -1537,3 +1537,10 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - MISC_CTRL VBUS forced, POWER_MANAGEMENT 0x60a1 without SOFT_CONN, DEVICE_CONF 0, QFCR ~0;
   - dump "after power-up:".
 - Check a kernel before building the image: `grep -a -c 'IP clocks' kernel.development.sweet` must be 1 or more.
+- **0268 result (log 465336c7, 2026-12-02 06:26):**
+  - USB came up. On this boot LK had left USB on, so the new power-up path was not exercised.
+  - **DMA works:** "DMA on", 0 errors, no fallback; 4008 NTBs / 15.7 MB in, 5080 NTBs (11034 frames) / 8.4 MB out.
+  - scp of a 7.3 MB file: PC→phone **10.2 MB/s**, phone→PC **22.5 MB/s** (PIO was 5–6).
+  - **Panel copy** with 4 threads: avg **2.6 ms** (was 9.0).
+  - LAT2 frame→panel: avg **12.5 ms**, median 13.7, max 17.4 (0265: avg 18.5, median 18.0, max 28.0). Touch→panel median 40.7 ms (was 50.3). Touch→frame is unchanged at ~29.5 ms (app/render side).
+  - Log: no per-spawn memorystatus or SWEET JETSAM lines; only EXC_RESOURCE and memorystatus errors (9 lines). No crashes.
