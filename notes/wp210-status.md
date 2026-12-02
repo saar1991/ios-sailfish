@@ -1544,3 +1544,10 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - **Panel copy** with 4 threads: avg **2.6 ms** (was 9.0).
   - LAT2 frame→panel: avg **12.5 ms**, median 13.7, max 17.4 (0265: avg 18.5, median 18.0, max 28.0). Touch→panel median 40.7 ms (was 50.3). Touch→frame is unchanged at ~29.5 ms (app/render side).
   - Log: no per-spawn memorystatus or SWEET JETSAM lines; only EXC_RESOURCE and memorystatus errors (9 lines). No crashes.
+
+## CPU layout regression since 0257 (found 2026-12-02)
+
+- **From 0257 (log eec647b9, 2026-11-23 08:31) every boot ran on 4 A55s + 1 A78.** The `SWEET PERF: cpuN midr` lines read 0xd05 ×4, 0xd41. Before that it was 1 A55 + 4 A78s (0xd05, 0xd41 ×4).
+  - Cause: the build steps given for 0257 onward used `wp210.adt` (cores in DT order) with `cpus=5`, instead of the big-first ADT (`mkadt.py --wp210 --bigfirst`) the earlier images had.
+- **Cost: the auto test (wp210auto=90) fell from 1644-1684 frames to 1048-1178 (-35%).** Mean first frame went from 257-266 ms to 287-296 ms.
+- **Fix, no kernel change:** `notes/adt/wp210-bigfirst.adt` (sha256 5ddd48bf…). It was made with `mkadt.py --wp210 --bigfirst`, with the random-seed copied from wp210.adt, so it differs from wp210.adt only in the CPU nodes: cpu0 0x0 A55, cpu1-4 0x400-0x700 A78, cpu5-7 A55. Use it as `ADT=` for every image.
