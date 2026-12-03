@@ -1751,3 +1751,25 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - Mode 0 at boot and for `slot` in /dev/sweetctl: log only. `slot 1` / `slot 2` force.
   - Each write: read-modify-write of block 0 only, bounded to misc (`ufs_write_blocks_in`), SYNCHRONIZE CACHE, read back and compare.
   - Log: `SWEET SLOT: ... -> ... (written and read back)`.
+
+## 0277: Wi-Fi stage B, `wifi 2` (2026-12-03, xnu run 47202224003)
+
+- `wifi 2` = Android's whole first conninfra power-on for Wi-Fi (consys_hw_pwr_on with on_radio = WIFI), in its order. Stage A steps 1-7, then:
+  - **A-die, inside the RF-SPI semaphore:**
+    - PART1: SPI 0x64 = 0x7700, 0xbc = 0x21; 0x1804200c &= ~0x80ff; 0x18040018 = 0x50305a00.
+    - Efuse: EFUSE_CTRL 0x108 trigger, wait bit 30, valid = bit 29; RDATA 0x130-0x13c to sysram 0x18053804-10; thermal trims from word 1 (0x34 [15:12] ← [6:3] if bit 7; 0x38 [25:23] ← [2:0] if bit 7; 0x38 [27:26] ← [14:13] if bit 15).
+    - PART2: 21 SPI writes; the two VCONST_BG writes only for E2 (0x8a01).
+  - **wt_slp sleep mode 1:** 0x18003004 [4:0] = 6, plus the BG ADDR/ON/OFF table.
+  - **AFE patch:** 0x18041040/44/100/24-34.
+  - **WBG calibration:** pads high-Z over SPI 0x70; RC cal (DIG_EN_01 bit 0, 60 us); TX cal (DIG_EN_03 BPLL/WPLL up, DIG_EN_01 bits 21/20/19 for 800 us); TX_03 values; SPI 0x70 = 5.
+  - **26 MHz PLL:** AFE 0xf4, 0x4, 0xc.
+  - **Radio status:** sysram 0x18053834 bit 3 under semaphore 23.
+  - **Low power:**
+    - A-die WF XO buffer on (SPI 0xb04 = 0xfe000000, 0xb08 = 0xe0000000, with the top clock on/off around it).
+    - srclken-rc CENTRAL_CFG1 (0x1c00d004 bit 0) picks the RC or the legacy oscillator branch.
+    - RGU on/off pacing, EMI_CTL_0, bus DCM, bus access protector, bus timeouts, debug ctrl, bus PLL dividers, RF-SPI clock, sleep counter, coex clocks, bus clock to HW.
+    - Command batch: 509 words from the source, the rest 0, into sysram 0x18050000, fetch start 0x18050200.
+    - PWRCTRL0 bits 6 and 0 (HW sleep control).
+  - **PMIC:** VANT18, VCN33_1, VCN33_2 software-on at the voltages found (1.8/3.3/3.3 V). Not done: the RC hand-off and the RT6160 buck-boost raise (I2C 0x75, Android sets 3.65 V while on, 3.45 V off).
+  - **Check:** WAKEPU_TOP 0x180601a0 = 1, IP version, PWRCTRL1 0x18001210 bit 16 (command batch restore done), radio status read while awake, release.
+- `wifi 1` = stage A only. Either command once per boot (EALREADY after).
