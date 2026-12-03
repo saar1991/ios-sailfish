@@ -1724,3 +1724,30 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   7. A-die: GPIO 173 to GPIO mode (low = 26 MHz), top clock (0x18003120 bit 0, wait bit 1 = 0), reset released (0x18001010 bit 0), semaphore 12 (read 0x18072030, release 0x18072230), SPI TOP read of 0x2c (0x18042050 = 0xb02c, trigger 0x54, data 0x58, busy STA bit 5); GPIO 173 back to function 1.
   - Log lines start `SWEET WIFI:`; success = `stage A done`.
 - **`iolog NAME[,NAME]`:** sets the IOKit trace names at run time with a fresh 400-line budget (`SWEET IOLOG:` line).
+- **0275 boot fell back to Android (2026-12-03 22:10):** the A/B tries had run out, not a 0275 fault.
+  - misc + 2048 (`bootloader_control`, magic BCAB, CRC OK): slot a priority 0, tries 0; slot b priority 15, tries 1, successful.
+  - The log pulled from Android ends with the 0274 boot (RTC 20:08 UTC): 0275 never started.
+  - The last `fastboot set_active a` was the Dec 2 06:00 USB recovery. After it, 7 iOS boots (0268-0274) each took a try, because iOS never marks a boot successful.
+  - Fixed with `fastboot set_active a` (boot_a already held the verified 0275).
+  - misc command field holds a stale "bootonce-bootloader" (left alone).
+- **0275 result (log 0ad1a512, RTC 20:24 UTC): Wi-Fi stage A worked first time.**
+  - Before: SPM key 0x1 (no 0x0b16, so it was written), CONN_PWR_CON 0x12, all bus-protection EN 0, GPIO mode20 0x1100 / mode21 0, CLK_CFG_20 0x1020101, DCXO 0x7f4 = 0x2 (bit 0 clear = 26 MHz).
+  - LDOs before: VRFIO18 off/vsel 0xc (1.8 V), VCN13 off/4 (1.3 V), VANT18 off/0xc (1.8 V), VCN33_1/2 off/0xd (3.3 V). After: VRFIO18 on/0xb (1.7 V), VCN13 on/4.
+  - CONN on at once (PWR_CON 0xc000000d). Bus protection: RDY c50 0xfbf81080 → 0xfbf80080 (bit 12 off); c9c bit 0 off. CONN2AP RDY bits (c4c bit 8, c9c bit 1) stay 1 (ignored, as scpsys does).
+  - **CONN_INFRA IP version 0x02050100** (0 retries). EMI remap 0x8e50, D-die efuse 0x10000.
+  - **A-die id 0x66378a01 = MT6637 E2** (26 MHz, SPI STA 0, semaphore taken).
+- **mediaserverd IOKit trace (log 17d9c8bc, `iolog mediaserverd` + `kill -9` of pid 27), 19 lines:**
+  - IOServiceFirstPublish **IOAudio2Device** (the audio device class: IOAudio2Family, closed source) and **AppleAOPAudioController**.
+  - Paths **IODeviceTree:/product** and **/product/audio**: none (our ADT has no /product).
+  - IONameMatch **vibrator**: none. IONameMatch bluetooth: none.
+  - Also: AppleEFINVRAM / IODTNVRAM none; USB audio-class interface match; IOUserAudioDriverUserClient; AppleKeyStore open OK; IOPMPowerSource = SweetBattery; IOPMrootDomain open OK; ApplePPM none.
+  - **So iOS audio needs an IOAudio2Device-compatible service:** its user-client methods and shared ring/timestamp layout, plus probably /product/audio properties. That means reverse-engineering IOAudio2Family (kernelcache) and the HAL side (dyld cache).
+
+## 0276: A/B slot bookkeeping (2026-12-03, xnu run 47198393932)
+
+- `sweet_slot_update(mode)` (sweet_ufs.c): GPT "misc" on LUN 2, block 0; `bootloader_control` at +2048. Nothing changes unless magic 0x42414342, version 1, nb_slot 2 and CRC-32 (bitwise, checked against the real dump) are right.
+  - Mode 1, on close of /dev/sweetboot_a after a validated write: slot a priority 15, tries 7, not successful; b lowered to 14 if at 15 (= update_engine's unbootable + set_active).
+  - Mode 2, 90 s after boot (tsleep thread): slot a successful, tries 7.
+  - Mode 0 at boot and for `slot` in /dev/sweetctl: log only. `slot 1` / `slot 2` force.
+  - Each write: read-modify-write of block 0 only, bounded to misc (`ufs_write_blocks_in`), SYNCHRONIZE CACHE, read back and compare.
+  - Log: `SWEET SLOT: ... -> ... (written and read back)`.
