@@ -1799,3 +1799,35 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - VANT18 / VCN33_1 / VCN33_2 on (0xc / 0xd / 0xd).
   - **Wake-up check:** IP version OK, PWRCTRL1 0x10002 (bit 16 = command batch restore done), radio status 0x8 (Wi-Fi). `stage B done`.
 - 0278 (stage C) built: run 47206357378.
+- **0278 result (log 3be28c14, RTC 23:51 local): Wi-Fi stage C worked.**
+  - wfsys on: PWR_STATES 0xfd09f6f0 (reset released), WF_SLP_STATUS protect off; WFDMA sleep protect 0x3a07 off; WFSYS IP version 0x2040100.
+  - MCU ROM image copied to EMI + 0x380000: first word 0x23d047, reads back.
+  - **WM MCU at the ROM idle loop (0x1d1e) after 74 ms.**
+
+## 0279: Wi-Fi stage D, `wifi 4` (2026-12-04, xnu run 47215509489)
+
+Research (gen4m soc7_0, AXI HIF, Makefile flags for soc7_0: HE160, CONNINFRA, DYN_MEMORY_MAP=1, POWER_ON_DOWNLOAD_EMI_ROM_PATCH=1, PRE_ON_PHY_ACTION=1, TRI_TX_RING=0):
+- **RAM code** `WIFI_RAM_CODE_soc7_0_1b_1.bin` tailer (TAILER_COMMON_FORMAT_T, 36 bytes, last; 40-byte TAILER_REGION_FORMAT_T per region before it): chip 18, ECO 0, 6 regions, format 2 flag 1, built 20240715113841.
+  - 0: 0x00904000, 4880 bytes, features 0 (remap window). 1: 0x02201c00, 192 bytes, 0. 2: 0x00404000, 31904 bytes, 0 (MCU sysram).
+  - 3: 0xf04ad400, 781616 bytes, EMI. 4: 0xf05f2400, 193840 bytes, EMI. 5: addr 0, 283904 bytes, NOT_DL|EMI (skipped).
+  - No RAM-entry flag, so the start command has override 0.
+- **Download path (wlanConnacFormatDownload, DYN_MEMORY_MAP):** EMI regions copied to EMI + (addr & 0xffffff); the rest written through AP2WF remap 1 (0x18400120 = address, data at 0x18500000, bus2chip 0x7c500000) with no DMA; then INIT_CMD_ID_DYN_MEM_MAP_FW_FINISH (0x41) {override, address} and its INIT event.
+  - The PDA FWDL ring and PDA_CONFG bit 31 are only used for encrypted regions.
+  - downloadPatch NULL. Power-on download = MCU ROM EMI only.
+- **wlanDownloadFW extras:** LOG_TIME_SYNC (chip-config init command, optional, skipped); phyAction = wlanPhyAction (calibration request + NVRAM ePA/eLNA + connfem TLVs, magic 0x556789AA; **skipped in the first try**); coexpccifon = 0x10001bf0 = BITS(16,18).
+- **Driver own:** LPCTL 0x18060010: write BIT(1) (HOST_CLR_OWN), poll BIT(2) (OWNER_STATE_SYNC) = 0, ~2 s timeout. asicConnac2xCapInit (AXI): 0x18060018 = 1, MCU2HOST SW int mask 0x180241f4 = 0xffff.
+- **WFDMA host DMA0** 0x18024000: INT_STA +0x200, GLO_CFG +0x208, RST_DTX +0x20c, INT_ENA_SET/CLR +0x228/+0x22c, RST_DRX +0x280, RX_PRI_SEL +0x298, TX ring n +0x300+0x10n, RX ring n +0x500+0x10n, TX ext +0x600+4n, RX ext +0x680+4n, PDA_CONFG +0x80c.
+  - Rings: TX 0/1/2 (data), 15 (command), 16 (FWDL); RX 0 (band0 data), 1 (band1 data), 2 (events, sw ring 1), 3 (TX done).
+  - Android sizes: TX 1024, RX0 1024, RX1 128, RX buffer 3840. We use TX 128, RX 32, RX buffer 3840 in 4 KiB slots.
+  - Init order: control off (bits 0/2/15/21/27/28), wait idle, reset indexes, interrupt mask off; rings (base, CPU index 0 or size-1, count, ext 4); manual prefetch (chain off; ext = 4 + n*0x400000 over RX 0-7, TX 0-2, 15-16, 8-10, 14; RX_PRI_SEL |= 0xf0; reset indexes); control on (burst 3, bits 6/12/15/21/28/30); DMA on (bits 0/2/10/26).
+  - Descriptors: W0 pointer, W1 SDLen1[13:0] LS1 14 burst 15 SDLen0[29:16] LS0 30 DMADONE 31, W2 pointer 1 (RX: high address bits), W3 (TX: ext addresses).
+  - Commands are one segment (LS0, DMADONE 0), CPU index +1. Events: next entry DMADONE, length in SDLen0, then reset and CPU index = entry.
+- **Packets:** TXD DW0 = length | 2 << 23 (command), DW1 = 1 << 16 (header format command), Q_IDX and PQ_ID 0.
+  - INIT: bytes 32 u2TxByteCount = len - 32, 36 CID, 37 0xa0, 39 seq, payload at 64.
+  - Firmware command (CONNAC2X_WIFI_CMD): 32 u2Length, 36 CID, 37 0xa0, 38 set/query, 39 seq, 41 ext CID, 42 S2D index, payload at 64.
+  - Events: 24-byte RXD. INIT_WIFI_EVENT (EID at +4, seq +5) + {status, CID}. WIFI_EVENT (EID +4, seq +5, 12-byte header). RXD DW0 bits 31:16 & 0x380f = 0x3800 for events.
+- **Ready:** 0x180600f0 bits 1:0 = 3 (WIFI_FUNC_NO_CR4_READY_BITS), 5 s in Android.
+- **NIC capability:** CMD_ID_GET_NIC_CAPABILITY_V2 0x8a (query), event 0xec: u16 count, then {u32 tag, u32 length, body}. Tag 7 = MAC address, 6 = SW version (u16 version, u16 build, branch[4], date[16]), 5 = HW version, 0x14 = A-die.
+- **DMA memory:** the Wi-Fi shared-dma-pool 0xbb000000 (first 2 MiB used), mapped uncached with ml_io_map; 32-bit accesses only. EMI MPU region 18 (AP + CONN only) is a restriction Android adds; it is not configured here.
+
+Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` keeps WAKEPU_WF set). Checkpoints (log flush + 400 ms) before driver own, WFDMA init, the RAM code writes, the start command, the ready wait and the NIC query. Diagnostics on failure: WFDMA registers (all RX indexes), MCU PC/LP samples (0x18023610/0x18023608), monitor, ready word, LPCTL. The remap window granularity is cross-checked through region 2, which is in MCU sysram, via the static map 0x18480000.
