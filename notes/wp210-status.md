@@ -1773,3 +1773,21 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - **PMIC:** VANT18, VCN33_1, VCN33_2 software-on at the voltages found (1.8/3.3/3.3 V). Not done: the RC hand-off and the RT6160 buck-boost raise (I2C 0x75, Android sets 3.65 V while on, 3.45 V off).
   - **Check:** WAKEPU_TOP 0x180601a0 = 1, IP version, PWRCTRL1 0x18001210 bit 16 (command batch restore done), radio status read while awake, release.
 - `wifi 1` = stage A only. Either command once per boot (EALREADY after).
+- **0276 result (log eeec3484, RTC 21:04 UTC): the slot fix works.**
+  - At boot: `misc block 0x8: last booted "_b"; a: priority 7, tries 5; b: priority 6, tries 1, successful`. LK's fastboot set_active uses priorities 7/6, not AOSP's 15/14, and it doesn't update slot_suffix.
+  - At 90 s: `good boot: ... -> a: priority 7, tries 7, successful ... (written and read back)`. The manual `slot` command shows the same.
+  - A benign `SWEET UFS: command 0x00 failed ... status 0x2` (TEST UNIT READY, unit attention) appears at boot.
+
+## 0278: Wi-Fi stage C, `wifi 3` (2026-12-03, xnu run 47206357378)
+
+- Stage B, then gen4m soc7_0 `wf_pwr_on_consys_mcu` (masks from include/chips/coda/soc7_0):
+  1. WAKEPU_WF 0x180601a4 = 1, IP version + PWRCTRL1 bit 16.
+  2. PTA clocks 0x18012064 = 0x01010101, 0x18012074 = 0x101.
+  3. WM CPU reset 0x18000120 bit 0 = 0; WF sleep protect 0x18001440 bit 0 = 0.
+  4. wfsys_top_on 0x18000010 = 0x5746 << 16 | bit 7.
+  5. Wait 0x18060a10 bit 30, 0x18001444 bits 31/29 = 0, 0x184c300c bits 23/21 = 0, WFSYS IP version 0x184b0010 = 0x02040100.
+  6. Bus hang 0x184f0440 ([7:0] = 3, bits 31/28); remap 0x18400120 = 0x810f0000; debug_ctrl_ao 0x18500000 (cken, timeout clear pulse, thres 0x04f5, en bits 4/3/2), 0x1850000c bit 8.
+  7. **MCU ROM EMI image** `soc7_0_ram_wmmcu_1b_1_hdr.bin` (482264 bytes, sha256 2e335cdf…, date 20240715113752a, ALPS, hw/sw 0x108a, patch addr 0xf0380000): read by the kernel from /var/mobile/wifi/ (vnode_open + vn_rdwr); 48-byte header; image to EMI + 0x380000 (EMI mapped 0x8e500000/0x7e0000, aligned 32-bit stores); date code to EMI + 0x4954e0.
+  8. Monitor flag 0x18060b00 bit 0, 0x18060b04 [4:0] = 0xc; WM CPU released; wait up to 1 s for 0x18060b10 == 0x1d1e (ROM idle loop); ROM code index 0x184c1604 logged; WAKEPU_WF released.
+- `conninfra.cfg` on vendor: `co_clock_flag=1` (26 MHz co-clock, consistent).
+- Firmware staged for the user: `soc7_0_ram_wmmcu_1b_1_hdr.bin`. Later: `WIFI_RAM_CODE_soc7_0_1b_1.bin` (1296716 bytes, sha256 cbb95fa8…). mt6895 `kalSetEmiMpuProtection` is a no-op; `kalSetDrvEmiMpuProtection` (EMI MPU region 18 for the Wi-Fi DMA pool 0xbb000000) will matter for WFDMA.
