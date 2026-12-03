@@ -1662,3 +1662,22 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - CONNAC "soc7_0" connsys. Modules: conninfra.ko, connfem.ko, wmt_chrdev_wifi_connac2.ko, wlan_drv_gen4m_6895.ko.
   - /vendor/firmware: WIFI_RAM_CODE_soc7_0_1b_1.bin / _1c_1.bin, soc7_0_ram_wmmcu_1b/1c_1_hdr.bin, soc7_0_ram_mcu_*_hdr.bin, BT soc7_0_ram_bt_*, conninfra.cfg.
   - super-vendor_a.img is ext4 and readable with debugfs.
+- **0273 result (log c86444f3, 2026-12-03 20:56):**
+  - `vib 500` buzzes; `torch 1` / `torch 0` switch the flashlight. The user confirmed both.
+  - The boot buzz ran at ~5 s (VIBR enable 1, vsel 9) but was not noticed: too early and too short. Now 300 ms at 30 s (0274).
+
+## 0274: speaker test tone (2026-12-03, xnu run 47181887894)
+
+- **Sources:**
+  - OnePlusOSS/android_kernel_5.10_oneplus_mt6895, sparse clone at /home/claude/oneplusoss/…: sound/soc/mediatek/mt6895, drivers/clk/mediatek/clk-mt6895*.c, drivers/soc/mediatek/mtk-scpsys-mt6895.c.
+  - awinic-driver/aw883xx (vendor driver).
+  - The ACF from super-vendor_a.img (debugfs: /firmware/aw883xx_acf.bin) holds 3 DDEs: monitor, profile 0 multibin, profile 10 multibin. Profile 0's register section is 46 regs ending SYSCTRL 0x4644 (DSPBY = 1: **DSP bypassed**, I2SEN, IPLL from BCK). I2SCTRL 0x04e8: Philips I2S, 32-bit, 64 fs, left channel, 48 kHz.
+- **Chain:**
+  - AFE memif DL1 (16-bit stereo 48 kHz) → AFE_CONN0 bit 5 / CONN1 bit 6 → I2S3 (AFE_I2S_CON3: I2S4_* fields; 48 kHz = rate index 10, FMT I2S, WLEN 32) on GPIO 21/22/24 mode 1 → AW88394 (I2C6 0x11281000 @0x35, reset GPIO 70, chip id read at runtime).
+  - Power: SPM 0x1c001000, ADSP_INFRA ctl 0xe1c (bus prot: VLP 0x1c00c000 clr 0x218, INFRA_AO clr 0xc58 bit 8), AUDIO ctl 0xe14 (SRAM pdn bit 8, ack 12). Status = PWR_CON bits 31:30.
+  - Clocks: audio_sel CLK_CFG_8[25:24] pdn 31 upd1 bit 4; aud_intbus CFG_9[1:0] pdn 7 upd1 bit 5; adsp_sel CFG_15 pdn 15 upd1 bit 30. HD mode only: aud_2 CFG_15[0] = APLL2 (upd1 29), aud_engen2 CFG_13[17:16] = 2 (APLL2/4, upd1 23), audio_h CFG_16[17:16] = 3 (upd2 4).
+  - APLL2: apmixed 0x1000c000 CON0 0x33c / CON1 0x340 (pd [26:24], PCW_CHG bit 31) / CON2 0x344 pcw / CON4 0x34c pwr; tuner 0x044, AP_PLL_CON3 bit 5.
+  - AFE gates: AUDIO_TOP_CON0 bit 2 afe, 9 24M, 18 APLL2 tuner; CON2 bits 9/10 I2S BCLKs.
+  - SMC MTK_SIP_AUDIO_CONTROL 0xC2000517 ops 7 (DOMAIN_SIDEBANDS) and 1 (DRAM_REQUEST).
+- **Interface:** `echo "tone 1 1500" > /dev/sweetctl` (1 = normal I2S clock, 2 = APLL2 low-jitter). Log checkpoints (sweet_log_kick + 400 ms) come before the power-domain and first-AFE steps, in case the bus hangs.
+- **Wi-Fi sources:** Rohail33/Realking_xiaomi_xaga (Redmi K50i, MT6895) and MT6895-Mainline/linux carry gen4m with chips/soc7_0.
