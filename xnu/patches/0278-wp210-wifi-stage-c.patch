@@ -1,0 +1,253 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 0213b45..827aa44 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -25,6 +25,10 @@
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <kern/kalloc.h>
++#include <sys/vnode.h>
++#include <sys/fcntl.h>
++#include <sys/uio.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -2886,11 +2890,214 @@ wf_conninfra_on(int full)
+ 	return 0;
+ }
+ 
++/*
++ * 0278: Wi-Fi stage C, "wifi 3": stage B, then the Wi-Fi MCU power-on of the
++ * gen4m driver (chips/soc7_0/soc7_0.c wf_pwr_on_consys_mcu, register masks
++ * from include/chips/coda/soc7_0): conn_infra kept awake for Wi-Fi
++ * (0x180601a4), PTA clocks, WM CPU held in reset, conn_infra <-> wfsys sleep
++ * protection off, wfsys_top_on (key 0x5746), wait for the WF reset, the bus
++ * protections and the WFSYS IP version 0x02040100, bus-hang and debug_ctrl_ao
++ * timeouts; the MCU ROM image (soc7_0_ram_wmmcu_1b_1_hdr.bin from the phone's
++ * /vendor/firmware: 48-byte ROM_EMI_HEADER, then the image for connsys
++ * address u4PatchAddr, 0xf0380000 = EMI + 0x380000) copied into the connsys
++ * EMI with its date code at 0xf04954e0; monitor flag on; WM CPU released;
++ * wait (1 s) for the ROM's "idle loop" word 0x1d1e at 0x18060b10. The image
++ * is read from /var/mobile/wifi/ (scp it there first).
++ */
++#define WF_SYS_PA      0x18400000u
++#define WF_SYS_SIZE    0x200000u
++#define WF_EMI_SIZE    0x7e0000u
++#define WF_ROM_PATH    "/private/var/mobile/wifi/soc7_0_ram_wmmcu_1b_1_hdr.bin"
++#define WF_ROM_MAX     (1u << 20)
++
++static vm_offset_t wf_sys, wf_emi;
++
++static inline uint32_t
++wf_srd(uint32_t pa)
++{
++	return keys_rd(wf_sys, pa - WF_SYS_PA);
++}
++
++static inline void
++wf_swr(uint32_t pa, uint32_t v)
++{
++	wp210_wr(wf_sys, pa - WF_SYS_PA, v);
++}
++
++/* read a whole file (at most max bytes) into a new kalloc_data buffer */
++static int
++wf_file_read(const char *path, uint8_t **bufp, uint32_t *lenp, uint32_t max)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	int resid = 0;
++	int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	uint8_t *buf = kalloc_data(max, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		(void)vnode_close(vp, FREAD, ctx);
++		return ENOMEM;
++	}
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)max, 0, UIO_SYSSPACE, IO_NODELOCKED,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	(void)vnode_close(vp, FREAD, ctx);
++	if (error == 0 && resid == 0) {
++		error = EFBIG;                          /* filled the buffer: too big */
++	}
++	if (error) {
++		kfree_data(buf, max);
++		return error;
++	}
++	*bufp = buf;
++	*lenp = max - (uint32_t)resid;
++	return 0;
++}
++
++/* copy into the connsys EMI (device memory: aligned 32-bit stores only) */
++static void
++wf_emi_copy(uint32_t off, const uint8_t *src, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i += 4) {
++		uint32_t w = 0;
++		memcpy(&w, src + i, MIN(4u, len - i));
++		*(volatile uint32_t *)(wf_emi + off + i) = w;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static int
++wf_mcu_on(void)
++{
++	uint8_t *rom = NULL;
++	uint32_t romlen = 0, v;
++	int i, error;
++	if (wf_sys == 0) {
++		wf_sys = ml_io_map(WF_SYS_PA, WF_SYS_SIZE);
++	}
++	if (wf_emi == 0) {
++		wf_emi = ml_io_map(WF_EMI_PA, WF_EMI_SIZE);
++	}
++	if (wf_sys == 0 || wf_emi == 0) {
++		printf("SWEET WIFI: mapping wfsys/EMI failed\n");
++		return -1;
++	}
++	error = wf_file_read(WF_ROM_PATH, &rom, &romlen, WF_ROM_MAX);
++	if (error) {
++		printf("SWEET WIFI: cannot read %s (error %d): scp soc7_0_ram_wmmcu_1b_1_hdr.bin to /var/mobile/wifi/\n",
++		    WF_ROM_PATH, error);
++		return -1;
++	}
++	uint32_t paddr = 0;
++	if (romlen > 48) {
++		memcpy(&paddr, rom + 24, 4);
++	}
++	uint32_t off = paddr & 0xffffffu, plen = romlen > 48 ? romlen - 48 : 0;
++	printf("SWEET WIFI: MCU ROM image %u bytes, date %.15s, platform %.4s, for %#x (EMI + %#x, %u bytes)\n",
++	    romlen, (const char *)rom, (const char *)rom + 16, paddr, off, plen);
++	if ((paddr & 0xff000000u) != 0xf0000000u || plen == 0 || off + plen > WF_EMI_SIZE || 0x4954e0u + 16u > WF_EMI_SIZE) {
++		printf("SWEET WIFI: MCU ROM image header not usable\n");
++		kfree_data(rom, WF_ROM_MAX);
++		return -1;
++	}
++
++	/* wake conn_infra for Wi-Fi and check it */
++	wf_checkpoint("Wi-Fi MCU power-on");
++	wf_set(0x180601a4, 1u);
++	delay(200);
++	for (i = 0; i < 11; i++) {
++		v = wf_rd(0x18011000);
++		if (v == WF_CONN_HW_VER) {
++			break;
++		}
++		delay(1000);
++	}
++	if (v != WF_CONN_HW_VER || wf_poll(wf_conn, 0x1210, 16, 1, 10, 500) != 0) {
++		printf("SWEET WIFI: conn_infra wake-up for Wi-Fi failed (IP version %#x, PWRCTRL1 %#x)\n", v,
++		    wf_rd(0x18001210));
++		kfree_data(rom, WF_ROM_MAX);
++		return -1;
++	}
++	wf_wr(0x18012064, 0x01010101u);                         /* PTA / UART PTA clocks */
++	wf_wr(0x18012074, 0x00000101u);                         /* BSI, FDD coex clocks */
++	wf_clr(0x18000120, 1u);                                 /* WM CPU reset asserted */
++	wf_clr(0x18001440, 1u);                                 /* conn_infra <-> wfsys sleep protect off */
++	wf_upd(0x18000010, 0xffff0080u, 0x57460000u | 0x80u);   /* wfsys_top_on */
++	int r1 = wf_poll(wf_conn, 0x60a10, 30, 1, 10, 500);     /* wfsys hreset released */
++	int r2 = -1;
++	for (i = 0; i <= 100; i++) {
++		if ((wf_rd(0x18001444) & 0xa0000000u) == 0) {
++			r2 = 0;
++			break;
++		}
++		delay(500);
++	}
++	printf("SWEET WIFI: wfsys on: PWR_STATES %#x (%s), WF_SLP_STATUS %#x (%s)\n", wf_rd(0x18060a10),
++	    r1 ? "reset NOT released" : "reset released", wf_rd(0x18001444), r2 ? "protect STILL ON" : "protect off");
++	if (r1 || r2) {
++		kfree_data(rom, WF_ROM_MAX);
++		return -1;
++	}
++	int r3 = wf_poll(wf_sys, 0xc300c, 23, 0, 100, 500), r4 = wf_poll(wf_sys, 0xc300c, 21, 0, 100, 500);
++	for (i = 0; i < 11; i++) {
++		v = wf_srd(0x184b0010);
++		if (v == 0x02040100u) {
++			break;
++		}
++		delay(500);
++	}
++	printf("SWEET WIFI: WFDMA sleep protect %#x (%s), WFSYS IP version %#x (expect 0x2040100)\n", wf_srd(0x184c300c),
++	    (r3 || r4) ? "STILL ON" : "off", v);
++	if (r3 || r4 || v != 0x02040100u) {
++		kfree_data(rom, WF_ROM_MAX);
++		return -1;
++	}
++	v = wf_srd(0x184f0440);                                 /* bus hang: limit 3, debug on */
++	wf_swr(0x184f0440, (v & ~0xffu) | 0x3u);
++	wf_swr(0x184f0440, wf_srd(0x184f0440) | 0x90000000u);
++	wf_swr(0x18400120, 0x810f0000u);                        /* remap window: debug_ctrl_ao */
++	wf_swr(0x18500000, wf_srd(0x18500000) | 0x8u);          /* debug clock */
++	wf_swr(0x18500000, wf_srd(0x18500000) | 0x200u);        /* timeout clear pulse */
++	wf_swr(0x18500000, wf_srd(0x18500000) & ~0x200u);
++	wf_swr(0x18500000, (wf_srd(0x18500000) & ~0xffff0000u) | 0x04f50000u);
++	wf_swr(0x1850000c, wf_srd(0x1850000c) | 0x100u);        /* mask wfdma+umac busy */
++	wf_swr(0x18500000, wf_srd(0x18500000) | 0x1cu);        /* timeouts on */
++
++	/* MCU ROM image into EMI, date code next to it */
++	wf_emi_copy(off, rom + 48, plen);
++	wf_emi_copy(0x4954e0u, rom, 16);
++	uint32_t chk = 0;
++	memcpy(&chk, rom + 48, 4);
++	printf("SWEET WIFI: MCU ROM copied to EMI + %#x: first word %#x (EMI reads %#x)\n", off, chk,
++	    *(volatile uint32_t *)(wf_emi + off));
++	kfree_data(rom, WF_ROM_MAX);
++
++	wf_set(0x18060b00, 1u);                                 /* monitor flag from HIF */
++	wf_upd(0x18060b04, 0x1fu, 0xcu);
++	wf_set(0x18000120, 1u);                                 /* WM CPU released */
++	for (i = 0; i <= 1000; i++) {
++		v = wf_rd(0x18060b10);
++		if (v == 0x1d1eu) {
++			break;
++		}
++		delay(1000);
++	}
++	printf("SWEET WIFI: WM MCU after %d ms: monitor %#x (%s), ROM code index %#x\n", i, v,
++	    v == 0x1d1eu ? "ROM idle loop reached" : "NOT reached", wf_srd(0x184c1604));
++	wf_clr(0x180601a4, 1u);                                 /* conn_infra wake-up released */
++	if (v != 0x1d1eu) {
++		return -1;
++	}
++	printf("SWEET WIFI: stage C done: the Wi-Fi MCU runs its ROM (next: firmware download over WFDMA)\n");
++	return 0;
++}
++
+ static void
+ wf_thread(void *arg, __unused wait_result_t wr)
+ {
+ 	uint32_t stage = (uint32_t)(uintptr_t)arg;
+-	if (wf_conninfra_on(stage >= 2) == 0) {
++	if (wf_conninfra_on(stage >= 2) == 0 && (stage < 3 || wf_mcu_on() == 0)) {
+ 		wf_up = (int)stage;
+ 	} else {
+ 		wf_up = -1;
+@@ -2906,7 +3113,7 @@ wp210_wifi(uint32_t stage)
+ 	if (wp210_gpio == 0 || wp210_pmif == 0) {
+ 		return ENXIO;
+ 	}
+-	if (stage < 1 || stage > 2) {
++	if (stage < 1 || stage > 3) {
+ 		return EINVAL;
+ 	}
+ 	if (wf_busy) {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 3971905..17ba12c 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1706,7 +1706,7 @@ sweet_ctl_write(struct uio *uio)
+ 		return sweet_slot_update(arg <= 2 ? (int)arg : 0);
+ 	}
+ 	if (wl == 4 && strncmp(p, "wifi", 4) == 0) {
+-		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on */
++		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU */
+ 		return wp210_wifi(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
