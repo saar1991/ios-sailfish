@@ -1,0 +1,438 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 18b8c2c..6cbfdee 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -2170,6 +2170,371 @@ wp210_tone(uint32_t mode, uint32_t ms)
+ 	return 0;
+ }
+ 
++/*
++ * 0275: Wi-Fi, stage A ("wifi 1" in /dev/sweetctl; nothing runs unless asked):
++ * power up the MT6895 connectivity subsystem (CONN_INFRA) the way Android
++ * does and read its two chip ids. Sources, all MT6895:
++ *  - XagaForge/android_kernel_xiaomi_mt6895, drivers/misc/mediatek/connectivity/
++ *    conninfra: platform/consys_hw.c (consys_hw_pwr_on order), platform/mt6895/
++ *    mt6895_pmic.c, mt6895_pos.c, mt6895_pos_gen.c and the register headers;
++ *  - OnePlus mtk-scpsys-mt6895.c + mtk-scpsys.c: the CONN power domain (Android's
++ *    conninfra.ko is built with MTK_CONNINFRA_CLOCK_BUFFER_API_AVAILABLE, so it
++ *    turns CONN on through pm_runtime = scpsys, not its own SPM sequence);
++ *  - the WP210 device tree (consys@18000000: emi-addr 0x8e500000, the LK
++ *    "consys_emi_reserved" no-map region, outside XNU's RAM at 0x1c0000000+);
++ *  - the WP210's own mt6363-/mt6368-regulator.ko: LDO registers and voltage
++ *    tables checked against the binaries (same layout as VIBR, proven in 0273).
++ * Steps:
++ *  1. PMIC MT6363 (SPMI 4): VRFIO18 at 1.7 V on (normal mode); VCN13 on at the
++ *     voltage found (Android asks for 1.35 V, which the VCN13 table lacks, so
++ *     its request fails and the voltage stays put; same here, logged).
++ *  2. Pins GPIO 165-175 to function 1 (the D-die <-> A-die link), driving 001,
++ *     pull-ups (consys_set_if_pinmux_mt6895_gen).
++ *  3. SPM CONN domain (0x1c001e04) on: PWR_ON, PWR_ON_2ND, wait bits 31:30,
++ *     clock on, isolation off, reset released; bus protection released (scpsys
++ *     table, last to first, through the CLR registers).
++ *  4. AP2CONN bus clock: topckgen CLK_CFG_20 = 1.
++ *  5. CONN_INFRA IP version at 0x18011000: expect 0x02050100 (log flushed first).
++ *  6. EMI remap, sysram cleared, D-die settings, RF-SPI master (wt_slp) settings.
++ *  7. A-die MT6637: CONN_WF_CTRL2 (GPIO 173) to GPIO mode (low = 26 MHz, high =
++ *     52 MHz, from the MT6685 DCXO 0x7f4 bit 0), top clock on, reset released,
++ *     RF-SPI semaphore 12, chip id at A-die address 0x2c: expect 0x6637xxxx.
++ * The domain stays on afterwards (a reboot turns it off).
++ */
++#define WF_INFRA_PA    0x10001000u
++#define WF_IOCFG_RT    0x11c30000u
++#define WF_IOCFG_RTT   0x11ea0000u
++#define WF_IOCFG_TR    0x11eb0000u
++#define WF_SPM_PA      0x1c001000u
++#define WF_CONN_PA     0x18000000u
++#define WF_CONN_SIZE   0x80000u
++#define WF_EMI_PA      0x8e500000u
++#define WF_CONN_HW_VER 0x02050100u
++
++static vm_offset_t wf_ifr, wf_rt, wf_rtt, wf_tr, wf_spm, wf_conn;
++static int wf_busy, wf_up;
++
++/* CONN registers by their physical address (0x18000000-0x1807ffff) */
++static inline uint32_t
++wf_rd(uint32_t pa)
++{
++	return keys_rd(wf_conn, pa - WF_CONN_PA);
++}
++
++static inline void
++wf_wr(uint32_t pa, uint32_t v)
++{
++	wp210_wr(wf_conn, pa - WF_CONN_PA, v);
++}
++
++static inline void
++wf_upd(uint32_t pa, uint32_t mask, uint32_t v)
++{
++	wf_wr(pa, (wf_rd(pa) & ~mask) | (v & mask));
++}
++
++/* wait for bit `bit` of base+off to read `want`: up to n polls, us apart */
++static int
++wf_poll(vm_offset_t base, uint32_t off, int bit, uint32_t want, int n, int us)
++{
++	for (int i = 0; i <= n; i++) {
++		if (((keys_rd(base, off) >> bit) & 1u) == want) {
++			return 0;
++		}
++		delay(us);
++	}
++	return -1;
++}
++
++static void
++wf_checkpoint(const char *what)
++{
++	printf("SWEET WIFI: next: %s\n", what);
++	sweet_log_kick();
++	delay(400000);
++}
++
++static int
++wf_map(void)
++{
++	if (wf_conn != 0) {
++		return 0;
++	}
++	wf_ifr = ml_io_map(WF_INFRA_PA, 0x1000);
++	wf_rt = ml_io_map(WF_IOCFG_RT, 0x1000);
++	wf_rtt = ml_io_map(WF_IOCFG_RTT, 0x1000);
++	wf_tr = ml_io_map(WF_IOCFG_TR, 0x1000);
++	wf_spm = ml_io_map(WF_SPM_PA, 0x1000);
++	if (wp210_topck == 0) {
++		wp210_topck = ml_io_map(WP210_TOPCK_PA, 0x1000);
++	}
++	vm_offset_t c = ml_io_map(WF_CONN_PA, WF_CONN_SIZE);
++	if (!wf_ifr || !wf_rt || !wf_rtt || !wf_tr || !wf_spm || !wp210_topck || !c || !wp210_gpio || !wp210_pmif) {
++		printf("SWEET WIFI: mapping failed\n");
++		return -1;
++	}
++	wf_conn = c;
++	return 0;
++}
++
++/* MT6363/MT6368 LDO: enable register bit 0 = on, bit 1 = low-power mode; voltage select = low nibble */
++static void
++wf_ldo_log(const char *name, uint32_t sid, uint32_t en, uint32_t vsel)
++{
++	uint32_t e = 0xffu, v = 0xffu;
++	(void)wp210_pmic_rd(sid, en, &e);
++	(void)wp210_pmic_rd(sid, vsel, &v);
++	printf("SWEET WIFI: %s (SPMI %u): enable %#x = %#x, voltage select %#x = %#x\n", name, sid, en, e, vsel, v);
++}
++
++static int
++wf_ldo_on(const char *name, uint32_t sid, uint32_t en, uint32_t vsel, int sel)
++{
++	uint32_t v = 0;
++	if (sel >= 0) {
++		if (wp210_pmic_rd(sid, vsel, &v) != 0) {
++			return -1;
++		}
++		if ((v & 0xfu) != (uint32_t)sel && wp210_pmic_wr(sid, vsel, (v & ~0xfu) | (uint32_t)sel) != 0) {
++			return -1;
++		}
++	}
++	if (wp210_pmic_rd(sid, en, &v) != 0) {
++		return -1;
++	}
++	if (wp210_pmic_wr(sid, en, (v & ~2u) | 1u) != 0) {     /* normal mode, on */
++		return -1;
++	}
++	delay(300);                                             /* enable ramp 180 us (DT) */
++	wf_ldo_log(name, sid, en, vsel);
++	return 0;
++}
++
++/* RF-SPI read, TOP subsystem (spi_op_array[SYS_SPI_TOP]): busy = STA bit 5, address register
++ * 0x50 = 0xb000 | addr, trigger by writing 0 to 0x54, data at 0x58. Caller holds semaphore 12. */
++static int
++wf_spi_top_rd(uint32_t addr, uint32_t *val)
++{
++	if (wf_poll(wf_conn, 0x42000, 5, 0, 100, 50) != 0) {
++		return -1;
++	}
++	wf_wr(0x18042050, 0xb000u | addr);
++	wf_wr(0x18042054, 0);
++	delay(1);
++	if (wf_poll(wf_conn, 0x42000, 5, 0, 100, 50) != 0) {
++		return -2;
++	}
++	*val = wf_rd(0x18042058);
++	return 0;
++}
++
++static void
++wf_stage_a(void)
++{
++	uint32_t v, ck = 0xffu;
++	int i;
++	if (wf_map() != 0) {
++		return;
++	}
++	(void)wp210_pmic_rd(9, 0x7f4, &ck);
++	printf("SWEET WIFI: stage A; SPM key %#x CONN_PWR_CON %#x; bus protection en/rdy c40 %#x/%#x c50 %#x/%#x c90 %#x/%#x; "
++	    "GPIO mode20 %#x mode21 %#x dir5 %#x dout5 %#x; CLK_CFG_20 %#x; MT6685 DCXO 0x7f4 %#x\n",
++	    keys_rd(wf_spm, 0x0), keys_rd(wf_spm, 0xe04),
++	    keys_rd(wf_ifr, 0xc40), keys_rd(wf_ifr, 0xc4c), keys_rd(wf_ifr, 0xc50), keys_rd(wf_ifr, 0xc5c),
++	    keys_rd(wf_ifr, 0xc90), keys_rd(wf_ifr, 0xc9c),
++	    keys_rd(wp210_gpio, 0x440), keys_rd(wp210_gpio, 0x450), keys_rd(wp210_gpio, 0x50), keys_rd(wp210_gpio, 0x150),
++	    keys_rd(wp210_topck, 0x150), ck);
++	wf_ldo_log("VRFIO18", 4, 0x1bcd, 0x1f2c);
++	wf_ldo_log("VCN13", 4, 0x1d07, 0x1b3f);
++	wf_ldo_log("VANT18", 5, 0x1c23, 0x1e09);
++	wf_ldo_log("VCN33_1", 5, 0x1cc0, 0x1db1);
++	wf_ldo_log("VCN33_2", 5, 0x1cce, 0x1db5);
++
++	/* 1. PMIC: VRFIO18 1.7 V (table 0.6-2.1 V in 0.1 V steps: 11), VCN13 as found */
++	if (wf_ldo_on("VRFIO18", 4, 0x1bcd, 0x1f2c, 11) != 0 || wf_ldo_on("VCN13", 4, 0x1d07, 0x1b3f, -1) != 0) {
++		printf("SWEET WIFI: PMIC write failed\n");
++		return;
++	}
++
++	/* 2. pins */
++	lck_mtx_lock(&wp210_gpio_lock);
++	au_upd(wp210_gpio, 0x440, 0x77700000u, 0x11100000u);    /* GPIO 165-167: function 1 */
++	au_upd(wp210_gpio, 0x450, 0x77777777u, 0x11111111u);    /* GPIO 168-175: function 1 */
++	lck_mtx_unlock(&wp210_gpio_lock);
++	au_upd(wf_rt, 0x20, 0xe00000u, 0x200000u);              /* driving 001 */
++	au_upd(wf_rtt, 0x0, 0x38u, 0x8u);
++	au_upd(wf_tr, 0x10, 0xe00u, 0x200u);
++	au_upd(wf_tr, 0x0, 0x3ffc0u, 0x9240u);
++	au_upd(wf_rtt, 0x50, 1u << 2, 1u << 2);                 /* pull-ups */
++	au_upd(wf_rt, 0xa0, 1u << 16, 1u << 16);
++
++	/* 3. CONN power domain */
++	wf_checkpoint("CONN power domain");
++	v = keys_rd(wf_spm, 0x0);
++	if ((v >> 16) != 0x0b16u || !(v & 1u)) {
++		wp210_wr(wf_spm, 0x0, (v & ~0xffff0001u) | 0x0b160001u);  /* SPM register key */
++	}
++	v = keys_rd(wf_spm, 0xe04);
++	if ((v & 0xc0000000u) == 0xc0000000u && (v & 1u) && !(v & 0x12u)) {
++		printf("SWEET WIFI: CONN power domain already on (%#x)\n", v);
++	} else {
++		v |= 1u << 2;                                   /* PWR_ON */
++		wp210_wr(wf_spm, 0xe04, v);
++		v |= 1u << 3;                                   /* PWR_ON_2ND */
++		wp210_wr(wf_spm, 0xe04, v);
++		for (i = 0; i < 10000 && (keys_rd(wf_spm, 0xe04) & 0xc0000000u) != 0xc0000000u; i++) {
++			delay(10);
++		}
++		if (i == 10000) {
++			printf("SWEET WIFI: CONN power ack timeout, PWR_CON %#x\n", keys_rd(wf_spm, 0xe04));
++			return;
++		}
++		v &= ~(1u << 4);                                /* bus clock on */
++		wp210_wr(wf_spm, 0xe04, v);
++		v &= ~(1u << 1);                                /* isolation off */
++		wp210_wr(wf_spm, 0xe04, v);
++		v |= 1u << 0;                                   /* reset released */
++		wp210_wr(wf_spm, 0xe04, v);
++		delay(500);
++		printf("SWEET WIFI: CONN power domain on after %d us: PWR_CON %#x\n", i * 10, keys_rd(wf_spm, 0xe04));
++	}
++	wp210_wr(wf_ifr, 0xc48, 1u << 8);                       /* INFRASYS0_CONN (CONN2AP AXI RX) */
++	wp210_wr(wf_ifr, 0xc98, 1u << 0);                       /* MCU0_CONN_2ND (AP2CONN AHB RX) */
++	wp210_wr(wf_ifr, 0xc58, 1u << 12);                      /* INFRASYS1_CONN (AP2CONN AHB TX) */
++	wp210_wr(wf_ifr, 0xc98, 1u << 1);                       /* MCU0_CONN (CONN2AP AXI TX) */
++	int rx = wf_poll(wf_ifr, 0xc9c, 0, 0, 100, 500), tx = wf_poll(wf_ifr, 0xc5c, 12, 0, 100, 500);
++	delay(5000);
++	printf("SWEET WIFI: bus protection released (AP2CONN RX %s, TX %s): en/rdy c40 %#x/%#x c50 %#x/%#x c90 %#x/%#x\n",
++	    rx ? "STILL ON" : "off", tx ? "STILL ON" : "off",
++	    keys_rd(wf_ifr, 0xc40), keys_rd(wf_ifr, 0xc4c), keys_rd(wf_ifr, 0xc50), keys_rd(wf_ifr, 0xc5c),
++	    keys_rd(wf_ifr, 0xc90), keys_rd(wf_ifr, 0xc9c));
++
++	/* 4. AP2CONN bus clock */
++	wp210_wr(wp210_topck, 0x158, 0xfu);
++	wp210_wr(wp210_topck, 0x154, 0x1u);
++	wp210_wr(wp210_topck, 0x00c, 1u << 18);
++	delay(10);
++
++	/* 5. CONN_INFRA IP version */
++	wf_checkpoint("first CONN register read (IP version at 0x18011000)");
++	v = 0;
++	for (i = 0; i < 11; i++) {
++		v = wf_rd(0x18011000);
++		if (v == WF_CONN_HW_VER) {
++			break;
++		}
++		delay(1000);
++	}
++	printf("SWEET WIFI: CONN_INFRA IP version %#x (expect %#x, %d retries)\n", v, WF_CONN_HW_VER, i);
++	if (v != WF_CONN_HW_VER) {
++		return;
++	}
++
++	/* 6. EMI remap, sysram, D-die, RF-SPI master */
++	wf_upd(0x1804b354, 0xfffffu, WF_EMI_PA >> 16);          /* MCU EMI base (addr >> 16) */
++	wf_upd(0x1804b364, 0xfffffu, 0x1000u);                  /* WF peripheral */
++	wf_upd(0x1804b368, 0xfffffu, 0x1e00u);                  /* BT peripheral */
++	wf_upd(0x1804b36c, 0xfffffu, 0x1000u);                  /* GPS peripheral */
++	wf_upd(0x1804b370, 0xfffffu, 0x1c60u);                  /* SCPSYS SRAM */
++	for (uint32_t o = 0; o < 20u * 1024u; o += 4) {
++		wf_wr(0x18050000 + o, 0);                       /* conn_infra sysram */
++	}
++	wf_wr(0x1804b070, 0x04000000u);                         /* CONN2AP EMI path start */
++	wf_wr(0x1804b074, 0x43ffffffu);                         /* end */
++	uint32_t efuse = wf_rd(0x18011020);
++	wf_wr(0x18053820, efuse);                               /* sysram SW CR: D-die efuse */
++	wf_wr(0x18000050, 0x0);                                 /* sysram: no HW power-down */
++	wf_wr(0x18000054, 0x3);                                 /* sysram: HW sleep */
++	wf_wr(0x18000070, 0x0);                                 /* co-ext memory: no HW power-down */
++	wf_wr(0x18000074, 0x1);                                 /* co-ext memory: HW sleep */
++	static const uint32_t wt[][3] = {
++		{0x70, 0xfff0fffu, 0xaf40a04u}, {0x74, 0xfff0fffu, 0xa00090u}, {0x78, 0xfff0fffu, 0x9c008cu},
++		{0x7c, 0xfffu, 0xa08u}, {0x80, 0xfffu, 0x94u}, {0x84, 0xfffu, 0xa00u},
++		{0x88, 0xfff0fffu, 0xafc0a0cu}, {0x8c, 0xfffu, 0xf0u}, {0x90, 0xfffu, 0xf4u},
++		{0x94, 0xfffu, 0xfcu}, {0x98, 0xfffu, 0xf8u},
++	};
++	for (i = 0; i < (int)(sizeof(wt) / sizeof(wt[0])); i++) {
++		wf_upd(0x18003000 + wt[i][0], wt[i][1], wt[i][2]);
++	}
++	printf("SWEET WIFI: EMI remap %#x, D-die efuse %#x, wt_slp 0x70 %#x\n", wf_rd(0x1804b354), efuse, wf_rd(0x18003070));
++
++	/* 7. A-die */
++	int mhz52 = (ck != 0xffu) && (ck & 1u);
++	wf_wr(0x1805383c, mhz52 ? 2u : 1u);                     /* sysram SW CR: clock type */
++	lck_mtx_lock(&wp210_gpio_lock);
++	au_upd(wp210_gpio, 0x450, 0x700000u, 0);                /* GPIO 173 (CONN_WF_CTRL2) to GPIO */
++	au_upd(wp210_gpio, 0x150, 1u << 13, mhz52 ? (1u << 13) : 0u);
++	au_upd(wp210_gpio, 0x050, 1u << 13, 1u << 13);          /* output */
++	lck_mtx_unlock(&wp210_gpio_lock);
++	wf_upd(0x18003120, 1u, 1u);                             /* A-die top clock */
++	if (wf_poll(wf_conn, 0x3120, 1, 0, 100, 5) != 0) {
++		printf("SWEET WIFI: A-die top clock not ready (%#x)\n", wf_rd(0x18003120));
++	}
++	wf_upd(0x18001010, 1u, 1u);                             /* A-die reset released */
++	int got = 0;
++	for (i = 0; i < 1000 && !got; i++) {
++		got = (wf_rd(0x18072000 + 12 * 4) & 1u) != 0;   /* take RF-SPI semaphore (read) */
++		if (!got) {
++			delay(1);
++		}
++	}
++	uint32_t adie = 0;
++	int r = got ? wf_spi_top_rd(0x2c, &adie) : -3;
++	if (got) {
++		wf_wr(0x18072200 + 12 * 4, 1);                  /* release */
++	}
++	lck_mtx_lock(&wp210_gpio_lock);
++	au_upd(wp210_gpio, 0x450, 0x700000u, 0x100000u);        /* GPIO 173 back to the link */
++	lck_mtx_unlock(&wp210_gpio_lock);
++	if (r == 0) {
++		wf_wr(0x18053800, adie);                        /* sysram SW CR: A-die chip id */
++	}
++	printf("SWEET WIFI: A-die chip id %#x (%s; expect 0x6637xxxx), %s clock, SPI STA %#x, semaphore %s\n",
++	    adie, r == 0 ? "read" : r == -1 ? "SPI busy before" : r == -2 ? "SPI busy after" : "no semaphore",
++	    mhz52 ? "52 MHz" : "26 MHz", wf_rd(0x18042000), got ? "taken" : "NOT taken");
++	if (r == 0 && (adie & 0xffff0000u) == 0x66370000u) {
++		wf_up = 1;
++		printf("SWEET WIFI: stage A done: CONN_INFRA and the MT6637 A-die answer\n");
++	}
++}
++
++static void
++wf_thread(void *arg, __unused wait_result_t wr)
++{
++	uint32_t stage = (uint32_t)(uintptr_t)arg;
++	if (stage == 1) {
++		wf_stage_a();
++	}
++	wf_busy = 0;
++}
++
++int wp210_wifi(uint32_t stage);
++int
++wp210_wifi(uint32_t stage)
++{
++	thread_t t;
++	if (wp210_gpio == 0 || wp210_pmif == 0) {
++		return ENXIO;
++	}
++	if (stage != 1) {
++		return EINVAL;
++	}
++	if (wf_busy) {
++		return EBUSY;
++	}
++	if (wf_up) {
++		printf("SWEET WIFI: stage A already done this boot\n");
++		return 0;
++	}
++	wf_busy = 1;
++	if (kernel_thread_start(wf_thread, (void *)(uintptr_t)stage, &t) != KERN_SUCCESS) {
++		wf_busy = 0;
++		return ENOMEM;
++	}
++	thread_deallocate(t);
++	return 0;
++}
++
+ static const uint8_t mt6375_bank_addr[6] = {0x4e, 0x34, 0x1a, 0x4a, 0x64, 0x3f};
+ 
+ static int
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e10e3aa..c144e9a 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1511,6 +1511,8 @@ sweet_dev_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ extern int wp210_vibrate(uint32_t ms);
+ extern int wp210_torch(int on);
+ extern int wp210_tone(uint32_t mode, uint32_t ms);
++extern int wp210_wifi(uint32_t stage);
++extern void sweet_iolog_set(const char *names);
+ 
+ static int
+ sweet_ctl_write(struct uio *uio)
+@@ -1557,6 +1559,23 @@ sweet_ctl_write(struct uio *uio)
+ 		}
+ 		return wp210_tone(arg, ms);
+ 	}
++	if (wl == 4 && strncmp(p, "wifi", 4) == 0) {
++		/* "wifi 1" (0275): stage A, CONN_INFRA power-up and chip ids */
++		return wp210_wifi(arg);
++	}
++	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
++		/* "iolog NAME[,NAME]" (0275): trace these processes' IOKit lookups */
++		char *e = a;
++		while (*e && *e != ' ' && *e != '\n' && *e != '\r') {
++			e++;
++		}
++		*e = 0;
++		if (*a == 0) {
++			return EINVAL;
++		}
++		sweet_iolog_set(a);
++		return 0;
++	}
+ 	printf("SWEET CTL: unknown command \"%s\"\n", cmd);
+ 	return EINVAL;
+ }
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..a24c955 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2652,6 +2652,20 @@ sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char
+ 	IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
+ 	OSSafeReleaseNULL(ser);
+ }
++
++/*
++ * 0275: change the traced process names at run time ("iolog NAME[,NAME]" in
++ * /dev/sweetctl), with a fresh 400-line budget; the boot-arg is full.
++ */
++extern "C" void sweet_iolog_set(const char *names);
++void
++sweet_iolog_set(const char *names)
++{
++	strlcpy(sweet_iolog_names, names, sizeof(sweet_iolog_names));
++	sweet_iolog_parsed = 1;
++	sweet_iolog_lines = 0;
++	IOLog("SWEET IOLOG: tracing \"%s\" (400 lines)\n", sweet_iolog_names);
++}
+ #endif
+ 
+ kern_return_t
