@@ -1,0 +1,654 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index af25028..18b8c2c 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -1261,14 +1261,9 @@ wp210_touch_thread(void *arg, wait_result_t result)
+ 	wp210_gt_write8(addr, 0);
+ 	wp210_eint_setup();
+ 	printf("WP210 TP: touch polling started\n");
+-	{
+-		/* 0273: one short buzz when touch is up: the vibration motor works (wp210vib=0: none) */
+-		int vib = 1;
+-		(void)PE_parse_boot_argn("wp210vib", &vib, sizeof(vib));
+-		if (vib) {
+-			(void)wp210_vibrate(150);
+-		}
+-	}
++	/* 0274: one 300 ms buzz at 30 s uptime (0273's 150 ms one at touch start, ~5 s, went unnoticed); wp210vib=0: none */
++	int boot_buzz = 1;
++	(void)PE_parse_boot_argn("wp210vib", &boot_buzz, sizeof(boot_buzz));
+ 
+ 	for (;;) {
+ 		/*
+@@ -1278,6 +1273,14 @@ wp210_touch_thread(void *arg, wait_result_t result)
+ 		 * case a pulse was missed.
+ 		 */
+ 		wp210_wait_ms(1u);
++		if (boot_buzz && (polls & 1023u) == 0) {
++			uint64_t up_ns;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &up_ns);
++			if (up_ns >= 30 * NSEC_PER_SEC) {
++				boot_buzz = 0;
++				(void)wp210_vibrate(300);
++			}
++		}
+ 		int eint = wp210_eint_hit();
+ 		int irq = eint ? 2 : !wp210_pin(WP210_TP_IRQ);
+ 		polls++;
+@@ -1610,48 +1613,51 @@ wp210_i2c_init(void)
+ 	return 1;
+ }
+ 
++/* 0274: the same transfer on any MT6983-style I2C controller (I2C5 battery, I2C6 speaker amp) */
++#define I2CRD(off)     (*(volatile uint16_t *)(bus + (off)))
++#define I2CWR(off, v)  do { *(volatile uint16_t *)(bus + (off)) = (uint16_t)(v); __asm__ volatile ("dsb sy" ::: "memory"); } while (0)
+ /* One transfer: write wn bytes, then (rn > 0) a repeated start and read rn bytes. FIFO: at most 16 each. */
+ static int
+-wp210_i2c_xfer(uint8_t addr7, const uint8_t *w, int wn, uint8_t *r, int rn)
++wp210_i2c_xfer_at(vm_offset_t bus, uint8_t addr7, const uint8_t *w, int wn, uint8_t *r, int rn)
+ {
+ 	if (wn < 1 || wn > 16 || rn < 0 || rn > 16) {
+ 		return -1;
+ 	}
+ 	lck_mtx_lock(&wp210_i2c_lock);
+-	uint16_t ctl = wp210_i2c_rd(I2C_CONTROL) &
++	uint16_t ctl = I2CRD(I2C_CONTROL) &
+ 	    (uint16_t)~(I2C_CTL_DIRCHG | I2C_CTL_RS | I2C_CTL_DMA | I2C_CTL_DMAACK | I2C_CTL_ASYNC);
+ 	ctl |= I2C_CTL_CLKEXT | I2C_CTL_ACKDET;
+ 	if (rn > 0) {
+ 		ctl |= I2C_CTL_DIRCHG | I2C_CTL_RS;
+ 	}
+ 	const uint16_t all = I2C_ST_RS | I2C_ST_CONFERR | I2C_ST_HSNACK | I2C_ST_ACKERR | I2C_ST_ARB | I2C_ST_COMP;
+-	wp210_i2c_wr(I2C_CONTROL, ctl);
+-	wp210_i2c_wr(I2C_SLAVE_ADDR1, (uint16_t)(addr7 << 1));
+-	wp210_i2c_wr(I2C_INTR_STAT, all);
+-	wp210_i2c_wr(I2C_FIFO_ADDR_CLR, 1);
+-	wp210_i2c_wr(I2C_INTR_MASK, 0);
+-	wp210_i2c_wr(I2C_TRANSFER_LEN, (uint16_t)wn);
++	I2CWR(I2C_CONTROL, ctl);
++	I2CWR(I2C_SLAVE_ADDR1, (uint16_t)(addr7 << 1));
++	I2CWR(I2C_INTR_STAT, all);
++	I2CWR(I2C_FIFO_ADDR_CLR, 1);
++	I2CWR(I2C_INTR_MASK, 0);
++	I2CWR(I2C_TRANSFER_LEN, (uint16_t)wn);
+ 	if (rn > 0) {
+-		wp210_i2c_wr(I2C_TRANSFER_LEN_AUX, (uint16_t)rn);
+-		wp210_i2c_wr(I2C_TRANSAC_LEN, 2);
++		I2CWR(I2C_TRANSFER_LEN_AUX, (uint16_t)rn);
++		I2CWR(I2C_TRANSAC_LEN, 2);
+ 	} else {
+-		wp210_i2c_wr(I2C_TRANSAC_LEN, 1);
++		I2CWR(I2C_TRANSAC_LEN, 1);
+ 	}
+ 	for (int i = 0; i < wn; i++) {
+-		*(volatile uint8_t *)(wp210_i2c + I2C_DATA_PORT) = w[i];
++		*(volatile uint8_t *)(bus + I2C_DATA_PORT) = w[i];
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	wp210_i2c_wr(I2C_START, 0x0001 | 0x4000);       /* TRANSAC_START | RS_MUL_TRIG (auto restart) */
++	I2CWR(I2C_START, 0x0001 | 0x4000);       /* TRANSAC_START | RS_MUL_TRIG (auto restart) */
+ 	uint16_t st = 0;
+ 	int i;
+ 	for (i = 0; i < 2000; i++) {
+-		st = wp210_i2c_rd(I2C_INTR_STAT);
++		st = I2CRD(I2C_INTR_STAT);
+ 		if (st & (I2C_ST_COMP | I2C_ST_ACKERR | I2C_ST_HSNACK | I2C_ST_ARB)) {
+ 			break;
+ 		}
+ 		delay(5);
+ 	}
+-	wp210_i2c_wr(I2C_INTR_STAT, all);
++	I2CWR(I2C_INTR_STAT, all);
+ 	int ret = 0;
+ 	if (i == 2000) {
+ 		ret = -2;
+@@ -1659,23 +1665,511 @@ wp210_i2c_xfer(uint8_t addr7, const uint8_t *w, int wn, uint8_t *r, int rn)
+ 		ret = -3;
+ 	} else {
+ 		for (int k = 0; k < rn; k++) {
+-			r[k] = *(volatile uint8_t *)(wp210_i2c + I2C_DATA_PORT);
++			r[k] = *(volatile uint8_t *)(bus + I2C_DATA_PORT);
+ 		}
+ 	}
+ 	if (ret != 0) {
+-		wp210_i2c_wr(I2C_FIFO_ADDR_CLR, 1);
++		I2CWR(I2C_FIFO_ADDR_CLR, 1);
+ 	}
+ 	lck_mtx_unlock(&wp210_i2c_lock);
+ 	if (ret != 0) {
+ 		static int logged;
+ 		if (logged++ < 8) {
+-			printf("SWEET BATTERY: wp210 I2C %#x reg %#x: %s (stat %#x, debug %#x)\n", addr7, w[0],
+-			    ret == -2 ? "timeout" : "no ack / arbitration", st, wp210_i2c_rd(I2C_DEBUGSTAT));
++			printf("SWEET I2C: %#lx dev %#x reg %#x: %s (stat %#x, debug %#x)\n", (unsigned long)bus, addr7, w[0],
++			    ret == -2 ? "timeout" : "no ack / arbitration", st, I2CRD(I2C_DEBUGSTAT));
+ 		}
+ 	}
+ 	return ret;
+ }
+ 
++#undef I2CRD
++#undef I2CWR
++
++static int
++wp210_i2c_xfer(uint8_t addr7, const uint8_t *w, int wn, uint8_t *r, int rn)
++{
++	return wp210_i2c_xfer_at(wp210_i2c, addr7, w, wn, r, rn);
++}
++
++/*
++ * 0274: a test tone on the loudspeaker, started from /dev/sweetctl
++ * ("tone N": N = 1 normal I2S clock, 2 low-jitter clock from APLL2).
++ * Everything is taken from Android's drivers for this phone (OnePlus' public
++ * MT6895 kernel: sound/soc/mediatek/mt6895, drivers/clk/mediatek/clk-mt6895*,
++ * drivers/soc/mediatek/mtk-scpsys-mt6895.c; Awinic's aw883xx driver; the
++ * WP210 device trees) and nothing runs unless asked:
++ *  1. power domains ADSP_INFRA (SPM 0x1c001000 + 0xe1c, bus protection in
++ *     VLP 0x1c00c000 and INFRA_AO 0x10001000) and AUDIO (+0xe14, SRAM bit 8),
++ *     after their basic clocks adsp_sel and aud_intbus_sel are ungated;
++ *  2. topckgen muxes audio_sel / aud_intbus_sel (26 MHz), and for N = 2
++ *     APLL2 at 196.608 MHz (apmixed 0x1000c000), aud_2_sel = APLL2,
++ *     aud_engen2_sel = APLL2/4, audio_h_sel = APLL2;
++ *  3. the AFE (0x1e100000): clock gates in AUDIO_TOP_CON0/2, all outputs
++ *     24-bit, memif DL1 (16-bit stereo 48 kHz, a 1 kHz sine at -20 dBFS in a
++ *     contiguous buffer) connected to I2S3 (AFE_CONN0 bit 5, AFE_CONN1 bit 6),
++ *     AFE_I2S_CON3: I2S, 32-bit, 48 kHz (+ HD for N = 2), pins GPIO 21/22/24
++ *     mode 1 (dtbo aud_gpio_i2s3_on); AFE on, DL1 on;
++ *  4. the AW88394 amp on I2C6 (0x11281000) at 0x35, reset GPIO 70: soft reset,
++ *     the "Music" profile's registers from /vendor/firmware/aw883xx_acf.bin
++ *     (DSP bypassed there: SYSCTRL 0x4644), then power up as aw883xx_device
++ *     start: PWDN 0, PLL lock check (SYSST), AMPPD 0, HMUTE 0;
++ *  5. after the time asked (default 1500 ms) everything back off but the
++ *     power domains. Each step is logged (SWEET AUDIO).
++ */
++#define AU_SPM_PA      0x1c001000u
++#define AU_APMIX_PA    0x1000c000u
++#define AU_IFRAO_PA    0x10001000u
++#define AU_VLPBUS_PA   0x1c00c000u
++#define AU_AFE_PA      0x1e100000u
++#define AU_I2C6_PA     0x11281000u
++#define AU_AMP_RST_GPIO 70u
++
++static vm_offset_t au_spm, au_apmix, au_ifr, au_vlp, au_afe, au_i2c6, au_topck;
++static vm_offset_t au_buf_va;
++static uint64_t au_buf_pa;
++static uint32_t au_buf_len;
++static uint8_t au_amp_addr = 0x35;
++static int au_busy;
++
++static inline uint32_t
++au_rd(vm_offset_t b, uint32_t off)
++{
++	return keys_rd(b, off);
++}
++
++static inline void
++au_wr(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	wp210_wr(b, off, v);
++}
++
++static inline void
++au_upd(vm_offset_t b, uint32_t off, uint32_t mask, uint32_t v)
++{
++	wp210_wr(b, off, (keys_rd(b, off) & ~mask) | (v & mask));
++}
++
++/* topckgen MUX_GATE_CLR_SET_UPD: parent, ungate, update bit (clk-mt6895.c) */
++static void
++au_mux(uint32_t cfg, uint32_t shift, uint32_t width, uint32_t val, int pdn, uint32_t upd, uint32_t upd_bit)
++{
++	uint32_t m = ((1u << width) - 1u) << shift;
++	au_wr(au_topck, cfg + 8, m | (pdn >= 0 ? (1u << pdn) : 0u));   /* CLR */
++	au_wr(au_topck, cfg + 4, val << shift);                           /* SET */
++	au_wr(au_topck, upd, 1u << upd_bit);
++	delay(5);
++}
++
++static int
++au_map(void)
++{
++	if (au_afe != 0) {
++		return 0;
++	}
++	au_spm = ml_io_map(AU_SPM_PA, 0x1000);
++	au_apmix = ml_io_map(AU_APMIX_PA, 0x1000);
++	au_ifr = ml_io_map(AU_IFRAO_PA, 0x1000);
++	au_vlp = ml_io_map(AU_VLPBUS_PA, 0x1000);
++	au_i2c6 = ml_io_map(AU_I2C6_PA, 0x1000);
++	au_topck = wp210_topck ? wp210_topck : ml_io_map(WP210_TOPCK_PA, 0x1000);
++	if (wp210_impc == 0) {
++		wp210_impc = ml_io_map(WP210_IMPC_PA, 0x1000);
++	}
++	vm_offset_t afe = ml_io_map(AU_AFE_PA, 0x2000);
++	if (!au_spm || !au_apmix || !au_ifr || !au_vlp || !au_i2c6 || !au_topck || !wp210_impc || !afe) {
++		printf("SWEET AUDIO: mapping failed\n");
++		return -1;
++	}
++	au_afe = afe;
++	return 0;
++}
++
++/* scpsys_power_on for a MTK_SCPD_IS_PWR_CON_ON domain (status = PWR_CON bits 31:30) */
++static int
++au_pd_on(uint32_t ctl, int sram_bit, int sram_ack, const char *name)
++{
++	uint32_t v = au_rd(au_spm, ctl);
++	if ((v & 0xc0000000u) == 0xc0000000u && (v & 1u) && !(v & 2u)) {
++		printf("SWEET AUDIO: power domain %s already on (%#x)\n", name, v);
++		return 0;
++	}
++	v |= 1u << 2;                   /* PWR_ON */
++	au_wr(au_spm, ctl, v);
++	v |= 1u << 3;                   /* PWR_ON_2ND */
++	au_wr(au_spm, ctl, v);
++	int i;
++	for (i = 0; i < 1000 && (au_rd(au_spm, ctl) & 0xc0000000u) != 0xc0000000u; i++) {
++		delay(10);
++	}
++	if (i == 1000) {
++		printf("SWEET AUDIO: power domain %s: no power ack (%#x)\n", name, au_rd(au_spm, ctl));
++		return -1;
++	}
++	v &= ~(1u << 4);                /* PWR_CLK_DIS */
++	au_wr(au_spm, ctl, v);
++	v &= ~(1u << 1);                /* PWR_ISO */
++	au_wr(au_spm, ctl, v);
++	v |= 1u << 0;                   /* PWR_RST_B */
++	au_wr(au_spm, ctl, v);
++	if (sram_bit >= 0) {
++		v &= ~(1u << sram_bit);
++		au_wr(au_spm, ctl, v);
++		for (i = 0; i < 1000 && (au_rd(au_spm, ctl) & (1u << sram_ack)); i++) {
++			delay(10);
++		}
++		if (i == 1000) {
++			printf("SWEET AUDIO: power domain %s: SRAM ack stuck (%#x)\n", name, au_rd(au_spm, ctl));
++			return -1;
++		}
++	}
++	printf("SWEET AUDIO: power domain %s on (%#x)\n", name, au_rd(au_spm, ctl));
++	return 0;
++}
++
++/* APLL2 196.608 MHz: postdiv 8, pcw = 196608000 * 8 * 2^24 / 26 MHz (clk-pll.c, 8 integer bits) */
++static int
++au_apll2_on(void)
++{
++	uint32_t con0 = au_rd(au_apmix, 0x33c);
++	uint64_t pcw = ((uint64_t)196608000u * 8u << 24) / 26000000u;
++	if (con0 & 1u) {
++		printf("SWEET AUDIO: APLL2 already on: con0 %#x con1 %#x con2 %#x\n", con0,
++		    au_rd(au_apmix, 0x340), au_rd(au_apmix, 0x344));
++		return 0;
++	}
++	au_upd(au_apmix, 0x34c, 1u, 1u);                /* CON4: PWR_ON */
++	delay(1);
++	au_upd(au_apmix, 0x34c, 2u, 0u);                /* ISO off */
++	delay(1);
++	au_upd(au_apmix, 0x340, 7u << 24, 3u << 24);    /* CON1: postdiv 8 */
++	au_wr(au_apmix, 0x344, (uint32_t)pcw);          /* CON2: pcw */
++	au_upd(au_apmix, 0x340, 1u << 31, 1u << 31);    /* PCW_CHG */
++	au_wr(au_apmix, 0x044, (uint32_t)pcw + 1u);     /* APLL2_TUNER_CON0 */
++	au_upd(au_apmix, 0x00c, 1u << 5, 1u << 5);      /* AP_PLL_CON3: tuner enable */
++	au_upd(au_apmix, 0x33c, 1u, 1u);                /* CON0: enable */
++	delay(20);
++	printf("SWEET AUDIO: APLL2 on: pcw %#llx con0 %#x con1 %#x con2 %#x con4 %#x\n", pcw,
++	    au_rd(au_apmix, 0x33c), au_rd(au_apmix, 0x340), au_rd(au_apmix, 0x344), au_rd(au_apmix, 0x34c));
++	return 0;
++}
++
++static int
++au_amp_wr(uint8_t reg, uint16_t v)
++{
++	uint8_t b[3] = {reg, (uint8_t)(v >> 8), (uint8_t)v};
++	return wp210_i2c_xfer_at(au_i2c6, au_amp_addr, b, 3, NULL, 0);
++}
++
++static int
++au_amp_rd(uint8_t reg, uint16_t *v)
++{
++	uint8_t b[2];
++	int r = wp210_i2c_xfer_at(au_i2c6, au_amp_addr, &reg, 1, b, 2);
++	if (r == 0) {
++		*v = (uint16_t)((b[0] << 8) | b[1]);
++	}
++	return r;
++}
++
++/* aw883xx_acf.bin, profile 0 ("Music"), register section: AW88394, DSP bypassed (SYSCTRL 0x4644) */
++static const uint16_t au_amp_profile[][2] = {
++	{0x03, 0xffff}, {0x05, 0x0609}, {0x06, 0x04e8}, {0x07, 0x0103}, {0x08, 0x0060}, {0x09, 0x7c8a},
++	{0x0a, 0x12c8}, {0x0b, 0x2590}, {0x0c, 0x1c64}, {0x0d, 0x001b}, {0x0e, 0x4a07}, {0x0f, 0x5080},
++	{0x10, 0xabab}, {0x11, 0x2f00}, {0x12, 0x2101}, {0x13, 0x900b}, {0x38, 0x0020}, {0x43, 0x0000},
++	{0x44, 0x0000}, {0x47, 0x00a0}, {0x50, 0xff40}, {0x51, 0x40e8}, {0x52, 0x5f08}, {0x53, 0x0002},
++	{0x54, 0xb002}, {0x55, 0x14d0}, {0x56, 0x1129}, {0x57, 0x1884}, {0x58, 0x20ff}, {0x59, 0x2c39},
++	{0x60, 0x0f0d}, {0x61, 0x692f}, {0x62, 0x8850}, {0x63, 0x4029}, {0x64, 0xc78f}, {0x65, 0x801a},
++	{0x66, 0x15ac}, {0x67, 0x460c}, {0x68, 0xc989}, {0x69, 0x3541}, {0x6a, 0x4db8}, {0x6b, 0xd6f9},
++	{0x6c, 0x7ace}, {0x6d, 0xec7c}, {0x6e, 0x000c},
++};
++#define AU_SYSCTRL_PROFILE 0x4644u
++
++static int
++au_amp_setup(void)
++{
++	uint16_t id = 0;
++	uint32_t cg = *(volatile uint32_t *)(wp210_impc + 0xe00);
++	if (cg & 2u) {                  /* I2C6 clock gate (imp_iic_wrap bit 1) */
++		*(volatile uint32_t *)(wp210_impc + 0xe04) = 2u;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		delay(10);
++	}
++	printf("SWEET AUDIO: I2C6 cg %#x->%#x control %#x timing %#x ltiming %#x clkdiv %#x\n", cg,
++	    *(volatile uint32_t *)(wp210_impc + 0xe00), *(volatile uint16_t *)(au_i2c6 + I2C_CONTROL),
++	    *(volatile uint16_t *)(au_i2c6 + I2C_TIMING), *(volatile uint16_t *)(au_i2c6 + I2C_LTIMING),
++	    *(volatile uint16_t *)(au_i2c6 + I2C_CLOCK_DIV));
++	if (*(volatile uint16_t *)(au_i2c6 + I2C_TIMING) == 0 && wp210_i2c_init() == 1) {
++		/* not set up by LK: I2C5's timing (same clock) */
++		static const uint32_t offs[] = {I2C_TIMING, I2C_LTIMING, I2C_CLOCK_DIV, I2C_HS, I2C_EXT_CONF, I2C_IO_CONFIG};
++		for (unsigned k = 0; k < sizeof(offs) / sizeof(offs[0]); k++) {
++			*(volatile uint16_t *)(au_i2c6 + offs[k]) = *(volatile uint16_t *)(wp210_i2c + offs[k]);
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		printf("SWEET AUDIO: I2C6 timing copied from I2C5: %#x\n", *(volatile uint16_t *)(au_i2c6 + I2C_TIMING));
++	}
++	/* hardware reset (aw883xx_hw_reset): low 1 ms, high, 2 ms */
++	lck_mtx_lock(&wp210_gpio_lock);
++	wp210_gpio_mode(AU_AMP_RST_GPIO, 0);
++	wp210_gpio_out(AU_AMP_RST_GPIO, 0);
++	lck_mtx_unlock(&wp210_gpio_lock);
++	delay(2000);
++	lck_mtx_lock(&wp210_gpio_lock);
++	wp210_gpio_out(AU_AMP_RST_GPIO, 1);
++	lck_mtx_unlock(&wp210_gpio_lock);
++	delay(3000);
++	if (au_amp_rd(0x00, &id) != 0) {
++		au_amp_addr = au_amp_addr == 0x35 ? 0x34 : 0x35;
++		if (au_amp_rd(0x00, &id) != 0) {
++			printf("SWEET AUDIO: no answer from the amp at 0x34/0x35 on I2C6\n");
++			return -1;
++		}
++	}
++	printf("SWEET AUDIO: amp at %#x, chip id %#x\n", au_amp_addr, id);
++	(void)au_amp_wr(0x00, 0x55aa);  /* soft reset */
++	delay(3000);
++	for (unsigned k = 0; k < sizeof(au_amp_profile) / sizeof(au_amp_profile[0]); k++) {
++		if (au_amp_wr((uint8_t)au_amp_profile[k][0], au_amp_profile[k][1]) != 0) {
++			printf("SWEET AUDIO: amp write %#x failed\n", au_amp_profile[k][0]);
++			return -1;
++		}
++	}
++	/* SYSCTRL: the profile's, still powered down and muted (PWDN, AMPPD, HMUTE) */
++	(void)au_amp_wr(0x04, AU_SYSCTRL_PROFILE | 0x0103u);
++	return 0;
++}
++
++static int
++au_amp_start(void)
++{
++	uint16_t st = 0;
++	int i;
++	(void)au_amp_wr(0x04, AU_SYSCTRL_PROFILE | 0x0102u);    /* PWDN 0 */
++	delay(2000);
++	for (i = 0; i < 20; i++) {
++		(void)au_amp_rd(0x01, &st);
++		if ((st & 0x0011u) == 0x0011u) {                /* SYSST: PLLS (bit 0) and CLKS (bit 4) */
++			break;
++		}
++		delay(1000);
++	}
++	printf("SWEET AUDIO: amp SYSST %#x after power-up (%s)\n", st, i < 20 ? "PLL locked" : "NO PLL LOCK");
++	if (i == 20) {
++		return -1;
++	}
++	(void)au_amp_wr(0x04, AU_SYSCTRL_PROFILE | 0x0100u);    /* AMPPD 0 */
++	delay(2000);
++	(void)au_amp_rd(0x01, &st);
++	(void)au_amp_wr(0x04, AU_SYSCTRL_PROFILE);              /* HMUTE 0 */
++	uint16_t s4 = 0, s5 = 0, s6 = 0;
++	(void)au_amp_rd(0x04, &s4);
++	(void)au_amp_rd(0x05, &s5);
++	(void)au_amp_rd(0x06, &s6);
++	printf("SWEET AUDIO: amp on: SYSST %#x SYSCTRL %#x SYSCTRL2 %#x I2SCTRL %#x\n", st, s4, s5, s6);
++	return 0;
++}
++
++static void
++au_amp_stop(void)
++{
++	(void)au_amp_wr(0x04, AU_SYSCTRL_PROFILE | 0x0100u);    /* HMUTE */
++	delay(1000);
++	(void)au_amp_wr(0x04, AU_SYSCTRL_PROFILE | 0x0103u);    /* AMPPD, PWDN */
++}
++
++/* 1 kHz at 48 kHz: 48 frames a period; 340 periods (0.34 s), looped by the memif */
++static int
++au_buf_make(void)
++{
++	if (au_buf_va != 0) {
++		return 0;
++	}
++	uint32_t frames = 48u * 340u;
++	au_buf_len = frames * 4u;
++	vm_offset_t va = 0;
++	if (kmem_alloc_contig(kernel_map, &va, round_page(au_buf_len), PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return -1;
++	}
++	/* sin(2 pi k / 48), k = 0..47, scaled to 3277 (-20 dBFS) */
++	static const int16_t sine[48] = {
++		0, 428, 848, 1253, 1638, 1996, 2317, 2600, 2838, 3027, 3165, 3249,
++		3277, 3249, 3165, 3027, 2838, 2600, 2317, 1996, 1638, 1253, 848, 428,
++		0, -428, -848, -1253, -1638, -1996, -2317, -2600, -2838, -3027, -3165, -3249,
++		-3277, -3249, -3165, -3027, -2838, -2600, -2317, -1996, -1638, -1253, -848, -428,
++	};
++	int16_t *p = (int16_t *)va;
++	for (uint32_t f = 0; f < frames; f++) {
++		p[2 * f] = sine[f % 48];
++		p[2 * f + 1] = sine[f % 48];
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
++	if (pn == 0) {
++		return -1;
++	}
++	au_buf_pa = ptoa_64(pn);
++	flush_dcache64((addr64_t)au_buf_pa, round_page(au_buf_len), TRUE);
++	au_buf_va = va;
++	return 0;
++}
++
++static void
++au_smc_audio(uint64_t op)
++{
++	register uint64_t x0 __asm__("x0") = 0xC2000517ull;     /* MTK_SIP_AUDIO_CONTROL */
++	register uint64_t x1 __asm__("x1") = op;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "memory");
++	printf("SWEET AUDIO: SMC audio op %llu: %#llx\n", op, x0);
++}
++
++/* before a step that could hang the bus: get the log to the disk first */
++extern void sweet_log_kick(void);
++static void
++au_checkpoint(const char *what)
++{
++	printf("SWEET AUDIO: next: %s\n", what);
++	sweet_log_kick();
++	delay(400000);
++}
++
++static void
++au_dump(const char *when)
++{
++	printf("SWEET AUDIO: %s: TOP_CON0 %#x CON1 %#x CON2 %#x CON3 %#x DAC_CON0 %#x I2S_CON3 %#x CONN0 %#x CONN1 %#x "
++	    "DL1_CON0 %#x BASE %#x CUR %#x END %#x AGENT %#x HD_ENGEN %#x\n", when,
++	    au_rd(au_afe, 0x0), au_rd(au_afe, 0x4), au_rd(au_afe, 0x8), au_rd(au_afe, 0xc), au_rd(au_afe, 0x10),
++	    au_rd(au_afe, 0x40), au_rd(au_afe, 0x20), au_rd(au_afe, 0x24), au_rd(au_afe, 0x4c), au_rd(au_afe, 0x54),
++	    au_rd(au_afe, 0x5c), au_rd(au_afe, 0x64), au_rd(au_afe, 0x1b00), au_rd(au_afe, 0xdd0));
++}
++
++static void
++au_tone(uint32_t mode, uint32_t ms)
++{
++	int hd = mode == 2;
++	if (au_map() != 0 || au_buf_make() != 0) {
++		return;
++	}
++	printf("SWEET AUDIO: tone %u ms, %s clock; SPM adsp_infra %#x audio %#x; CLK_CFG_8 %#x 9 %#x 13 %#x 15 %#x 16 %#x\n",
++	    ms, hd ? "low-jitter (APLL2)" : "normal", au_rd(au_spm, 0xe1c), au_rd(au_spm, 0xe14),
++	    au_rd(au_topck, 0x90), au_rd(au_topck, 0xa0), au_rd(au_topck, 0xe0), au_rd(au_topck, 0x100),
++	    au_rd(au_topck, 0x110));
++	/* 1. basic clocks of the domains, then the domains */
++	au_wr(au_topck, 0x108, 1u << 15);                       /* adsp_sel: ungate (parent kept) */
++	au_wr(au_topck, 0x008, 1u << 30);
++	au_mux(0xa0, 0, 2, 0, 7, 0x008, 5);                     /* aud_intbus_sel = 26 MHz */
++	au_mux(0x90, 24, 2, 0, 31, 0x008, 4);                   /* audio_sel = 26 MHz */
++	au_checkpoint("power domain adsp_infra");
++	if (au_pd_on(0xe1c, -1, -1, "adsp_infra") != 0) {
++		return;
++	}
++	/* bus protection off, last step first (scpsys_bus_protect_disable): VLP 2nd, INFRA, VLP */
++	au_wr(au_vlp, 0x218, (1u << 20) | (1u << 21) | (1u << 25) | (1u << 31));
++	au_wr(au_ifr, 0xc58, 1u << 8);
++	au_wr(au_vlp, 0x218, (1u << 18) | (1u << 19) | (1u << 22) | (0x1fu << 26));
++	delay(10);
++	printf("SWEET AUDIO: bus protection: VLP en %#x sta %#x, INFRA en %#x sta %#x\n", au_rd(au_vlp, 0x210),
++	    au_rd(au_vlp, 0x220), au_rd(au_ifr, 0xc50), au_rd(au_ifr, 0xc5c));
++	au_checkpoint("power domain audio");
++	if (au_pd_on(0xe14, 8, 12, "audio") != 0) {
++		return;
++	}
++	/* 2. clocks */
++	if (hd) {
++		au_apll2_on();
++		au_mux(0x100, 0, 1, 1, 7, 0x008, 29);           /* aud_2_sel = APLL2 */
++		au_mux(0xe0, 16, 2, 2, 23, 0x008, 23);          /* aud_engen2_sel = APLL2 / 4 */
++		au_mux(0x110, 16, 2, 3, 23, 0x00c, 4);          /* audio_h_sel = APLL2 */
++	}
++	au_smc_audio(7);                                        /* DOMAIN_SIDEBANDS */
++	au_smc_audio(1);                                        /* DRAM_REQUEST */
++	/* 3. the AFE */
++	au_checkpoint("first AFE register read");
++	au_dump("AFE as found");
++	au_upd(au_afe, 0x0, (1u << 2) | (1u << 29), 1u << 29);  /* AUDIO_TOP_CON0: afe clock on, bit 29 as resume */
++	au_upd(au_afe, 0x8, (1u << 9) | (1u << 10), 0);         /* AUDIO_TOP_CON2: I2S3/I2S4 BCLK on */
++	if (hd) {
++		au_upd(au_afe, 0x0, (1u << 9) | (1u << 18), 0);         /* 24M, APLL2 tuner */
++		au_upd(au_afe, 0x3f4, 0xfff7u, 0x374u);                  /* AFE_APLL2_TUNER_CFG */
++		au_upd(au_afe, 0x3f4, 1u, 1u);
++		au_upd(au_afe, 0xdd0, 2u, 2u);                           /* AFE_HD_ENGEN_ENABLE: 24M on */
++	}
++	au_wr(au_afe, 0x48, 0xffffffffu);                       /* AFE_CONN_24BIT */
++	au_wr(au_afe, 0x994, 0xffffffffu);                      /* AFE_CONN_24BIT_1 */
++	/* DL1: 48 kHz (10), stereo, 16-bit, normal mode, pbuf/minlen 256 bytes (3) */
++	au_upd(au_afe, 0x1b00, 1u << 4, 0);                     /* DL1 off */
++	au_wr(au_afe, 0x54, (uint32_t)au_buf_pa);
++	au_wr(au_afe, 0x50, (uint32_t)(au_buf_pa >> 32));
++	au_wr(au_afe, 0x64, (uint32_t)(au_buf_pa + au_buf_len - 1));
++	au_wr(au_afe, 0x60, (uint32_t)((au_buf_pa + au_buf_len - 1) >> 32));
++	au_upd(au_afe, 0x4c, (0xfu << 24) | (0xfu << 20) | (3u << 12) | (1u << 8) | (1u << 5) | (1u << 4) | 3u,
++	    (10u << 24) | (3u << 20) | (3u << 12) | (1u << 5));
++	au_upd(au_afe, 0x20, 1u << 5, 1u << 5);                 /* I2S3 CH1 <- DL1 CH1 */
++	au_upd(au_afe, 0x24, 1u << 6, 1u << 6);                 /* I2S3 CH2 <- DL1 CH2 */
++	/* I2S3 pins */
++	lck_mtx_lock(&wp210_gpio_lock);
++	wp210_gpio_mode(21, 1);
++	wp210_gpio_mode(22, 1);
++	wp210_gpio_mode(24, 1);
++	lck_mtx_unlock(&wp210_gpio_lock);
++	au_upd(au_afe, 0x40, 0xffffeffeu | (1u << 12),
++	    (10u << 8) | (1u << 3) | (1u << 1) | (hd ? (1u << 12) : 0u));
++	au_upd(au_afe, 0x10, 1u, 1u);                           /* AFE_DAC_CON0: AFE on */
++	au_upd(au_afe, 0x40, 1u, 1u);                           /* I2S3 on */
++	au_checkpoint("AFE on");
++	au_upd(au_afe, 0x1b00, 1u << 4, 1u << 4);               /* DL1 on */
++	delay(5000);
++	uint32_t cur0 = au_rd(au_afe, 0x5c);
++	delay(10000);
++	au_dump("AFE running");
++	printf("SWEET AUDIO: DL1 position %#x -> %#x in 10 ms (buffer %#llx + %#x)\n", cur0, au_rd(au_afe, 0x5c),
++	    au_buf_pa, au_buf_len);
++	/* 4. the amp */
++	if (au_amp_setup() == 0 && au_amp_start() == 0) {
++		delay(ms * 1000u);
++		au_amp_stop();
++		printf("SWEET AUDIO: tone done\n");
++	}
++	/* 5. off */
++	au_upd(au_afe, 0x1b00, 1u << 4, 0);
++	au_upd(au_afe, 0x40, 1u, 0);
++	au_dump("AFE stopped");
++}
++
++static void
++au_thread(void *arg, __unused wait_result_t wr)
++{
++	uint32_t a = (uint32_t)(uintptr_t)arg;
++	au_tone(a & 0xff, a >> 8);
++	au_busy = 0;
++}
++
++int wp210_tone(uint32_t mode, uint32_t ms);
++int
++wp210_tone(uint32_t mode, uint32_t ms)
++{
++	thread_t t;
++	if (wp210_gpio == 0) {
++		return ENXIO;
++	}
++	if (au_busy) {
++		return EBUSY;
++	}
++	if (mode < 1 || mode > 2) {
++		mode = 1;
++	}
++	if (ms == 0 || ms > 10000) {
++		ms = 1500;
++	}
++	au_busy = 1;
++	if (kernel_thread_start(au_thread, (void *)(uintptr_t)(mode | (ms << 8)), &t) != KERN_SUCCESS) {
++		au_busy = 0;
++		return ENOMEM;
++	}
++	thread_deallocate(t);
++	return 0;
++}
++
+ static const uint8_t mt6375_bank_addr[6] = {0x4e, 0x34, 0x1a, 0x4a, 0x64, 0x3f};
+ 
+ static int
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e9dc831..e10e3aa 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1506,9 +1506,11 @@ sweet_dev_read(dev_t dev, struct uio *uio, __unused int ioflag)
+  * 0273: /dev/sweetctl (root, write only): one command per write, e.g.
+  *   echo "vib 300" > /dev/sweetctl     vibrate 300 ms (max 5000, 0 stops)
+  *   echo "torch 1" > /dev/sweetctl     flashlight on (0 off)
++ *   echo "tone 1 1500" > /dev/sweetctl 1 kHz on the loudspeaker for 1.5 s (0274; 2 = APLL clock)
+  */
+ extern int wp210_vibrate(uint32_t ms);
+ extern int wp210_torch(int on);
++extern int wp210_tone(uint32_t mode, uint32_t ms);
+ 
+ static int
+ sweet_ctl_write(struct uio *uio)
+@@ -1544,6 +1546,17 @@ sweet_ctl_write(struct uio *uio)
+ 	if (wl == 5 && strncmp(p, "torch", 5) == 0) {
+ 		return wp210_torch(arg != 0);
+ 	}
++	if (wl == 4 && strncmp(p, "tone", 4) == 0) {
++		/* "tone N [ms]" (0274): N 1 normal I2S clock, 2 low-jitter (APLL2) */
++		uint32_t ms = 0;
++		while (*a == ' ') {
++			a++;
++		}
++		while (*a >= '0' && *a <= '9') {
++			ms = ms * 10 + (uint32_t)(*a++ - '0');
++		}
++		return wp210_tone(arg, ms);
++	}
+ 	printf("SWEET CTL: unknown command \"%s\"\n", cmd);
+ 	return EINVAL;
+ }
