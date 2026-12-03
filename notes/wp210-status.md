@@ -1629,3 +1629,10 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - If nothing latched while masked after 5000 polls, it unmasks, but only if the GIC has INTID 291 disabled (logged).
   - Counts reports found by EINT, pin or timer every 500 reports. Boot-arg `wp210eint=0` = pin only.
   - Vsync callbacks back to 60 Hz (`sweetfb_vs120` default 0).
+- **0272 result (log b8d0efde, 2026-12-03 20:12): the EINT latch works once unmasked.**
+  - As left: mask 0xffffffff, sens 0xffffffff, dom 0; GIC INTID 291 disabled.
+  - It never latched while masked (2 reports), so after 5000 polls it was unmasked: mask now 0x7fffffff.
+  - **Of 2500 reports, 2495 were found by EINT**, 4 by the pin, 1 by the timer. The Goodix report counter in byte 1 is consecutive, so no reports are missed.
+  - ~20500 fallback timer reads found nothing: the idle 20 ms fallback is wasted (~2.7% of an A55). It can go back to 100 ms once EINT works.
+  - Touch read 0.52-0.59 ms. No crashes.
+  - Wanted: needing the unmask means STA latches only when unmasked; the next kernel can unmask right away.
