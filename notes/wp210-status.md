@@ -1791,3 +1791,11 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   8. Monitor flag 0x18060b00 bit 0, 0x18060b04 [4:0] = 0xc; WM CPU released; wait up to 1 s for 0x18060b10 == 0x1d1e (ROM idle loop); ROM code index 0x184c1604 logged; WAKEPU_WF released.
 - `conninfra.cfg` on vendor: `co_clock_flag=1` (26 MHz co-clock, consistent).
 - Firmware staged for the user: `soc7_0_ram_wmmcu_1b_1_hdr.bin`. Later: `WIFI_RAM_CODE_soc7_0_1b_1.bin` (1296716 bytes, sha256 cbb95fa8…). mt6895 `kalSetEmiMpuProtection` is a no-op; `kalSetDrvEmiMpuProtection` (EMI MPU region 18 for the Wi-Fi DMA pool 0xbb000000) will matter for WFDMA.
+- **0277 result (log bee6f799, RTC 21:32 UTC): Wi-Fi stage B worked end to end.**
+  - Slot at boot: a priority 15, tries 6 (the install hook set 15/7, one boot used). The log was pulled at 85 s, before the 90 s good-boot mark.
+  - CONN domain **already on** (0xc000000d) from 0275's `wifi 1`: warm reboots keep the SPM state. The LDOs had been reset to off.
+  - IP version OK; A-die 0x66378a01; **efuse valid** (ctrl 0x2000003b): 0x9c000000 0x00ba00c4 0x0000d8f1 0x6e6e7b7b.
+  - WBG calibration and low-power settings went through: **srclken-rc on, so the RC oscillator branch**; command batch 512 words (509 + 3 zero padding); RF-SPI errors 0.
+  - VANT18 / VCN33_1 / VCN33_2 on (0xc / 0xd / 0xd).
+  - **Wake-up check:** IP version OK, PWRCTRL1 0x10002 (bit 16 = command batch restore done), radio status 0x8 (Wi-Fi). `stage B done`.
+- 0278 (stage C) built: run 47206357378.
