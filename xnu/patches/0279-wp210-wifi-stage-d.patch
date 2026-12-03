@@ -1,0 +1,656 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 827aa44..3523096 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -2968,7 +2968,7 @@ wf_emi_copy(uint32_t off, const uint8_t *src, uint32_t len)
+ }
+ 
+ static int
+-wf_mcu_on(void)
++wf_mcu_on(int keep_awake)
+ {
+ 	uint8_t *rom = NULL;
+ 	uint32_t romlen = 0, v;
+@@ -3085,7 +3085,9 @@ wf_mcu_on(void)
+ 	}
+ 	printf("SWEET WIFI: WM MCU after %d ms: monitor %#x (%s), ROM code index %#x\n", i, v,
+ 	    v == 0x1d1eu ? "ROM idle loop reached" : "NOT reached", wf_srd(0x184c1604));
+-	wf_clr(0x180601a4, 1u);                                 /* conn_infra wake-up released */
++	if (!keep_awake || v != 0x1d1eu) {
++		wf_clr(0x180601a4, 1u);                         /* conn_infra wake-up released */
++	}
+ 	if (v != 0x1d1eu) {
+ 		return -1;
+ 	}
+@@ -3093,11 +3095,608 @@ wf_mcu_on(void)
+ 	return 0;
+ }
+ 
++/*
++ * Wi-Fi stage D ('wifi 4', 0279): the Wi-Fi firmware, the way gen4m soc7_0
++ * does it on the AXI bus (wlanAdapterStart -> wlanDownloadFW ->
++ * wlanConnacFormatDownload with the dynamic memory map):
++ *  1. conn_infra kept awake (WAKEPU_WF), "driver own" (conn_host_csr LPCTL
++ *     0x18060010: write CLR_OWN, wait for OWNER_STATE_SYNC, bit 2, to clear),
++ *     asicConnac2xCapInit's two writes;
++ *  2. WFDMA host DMA0 (0x18024000) as halWpdmaInitRing with the soc7_0 hooks:
++ *     TX rings 0/1/2 (data), 15 (commands), 16 (FWDL); RX rings 0/1 (data),
++ *     2 (events), 3 (TX done); manual prefetch; DMA on. Descriptors and
++ *     buffers live in the Wi-Fi reserved memory (Android's shared-dma-pool
++ *     at 0xbb000000, below the 0xc0000000 WFDMA limit and outside XNU's RAM),
++ *     mapped uncached. Polled, no interrupts;
++ *  3. PCCIF clear (soc7_0_ConnacPccifon); the RAM code
++ *     WIFI_RAM_CODE_soc7_0_1b_1.bin from /var/mobile/wifi: its tailer lists
++ *     the regions; EMI regions are copied into the connsys EMI, the others
++ *     written through the AP2WF remap window (0x18400120 = target address,
++ *     data at 0x18500000: downloadImgByDynMemMap); then
++ *     INIT_CMD_ID_DYN_MEM_MAP_FW_FINISH (0x41) on TX ring 15 and its result
++ *     event on RX ring 2;
++ *  4. the firmware's ready bits (0x180600f0 bits 1:0);
++ *  5. CMD_ID_GET_NIC_CAPABILITY_V2 (0x8a): every tag is logged; the MAC
++ *     address (tag 7), firmware version (tag 6) and chip (tag 5) decoded.
++ * Android also sends a PHY action (a calibration request with the NVRAM
++ * ePA/eLNA data) before the download; this first try leaves it out.
++ */
++#define WF_RAM_PATH    "/private/var/mobile/wifi/WIFI_RAM_CODE_soc7_0_1b_1.bin"
++#define WF_RAM_MAX     (2u << 20)
++#define WF_POOL_PA     0xbb000000u
++#define WF_POOL_SIZE   0x200000u
++#define WF_TXN         128u                                 /* entries per TX ring */
++#define WF_RXN         32u                                  /* entries per RX ring */
++#define WF_RXBUF       4096u                                /* RX buffer stride */
++#define WF_RXLEN       3840u                                /* RX buffer size given to the DMA */
++#define WF_CMDBUF      2048u
++#define WF_NCMDBUF     16u
++#define WF_TXD_OFF(i)  (0x1000u * (i))                      /* i = 0..4: TX rings 0, 1, 2, 15, 16 */
++#define WF_RXD_OFF(r)  (0x5000u + 0x1000u * (r))            /* RX rings 0..3 */
++#define WF_CMD_OFF     0x10000u                             /* command buffers */
++#define WF_RXB_OFF     0x100000u                            /* RX buffers */
++#define WF_RXB(r, n)   (WF_RXB_OFF + ((r) * WF_RXN + (n)) * WF_RXBUF)
++#define WF_USED        (WF_RXB_OFF + 4u * WF_RXN * WF_RXBUF)
++#define WF_CMD_RING    15u
++#define WF_CMD_SLOT    3u                                   /* index of TX ring 15 in wf_txhw */
++#define WF_EVT_RING    2u
++
++#define WFDMA             0x18024000u
++#define WFDMA_INT_STA     (WFDMA + 0x200u)
++#define WFDMA_GLO_CFG     (WFDMA + 0x208u)
++#define WFDMA_RST_DTX     (WFDMA + 0x20cu)
++#define WFDMA_INT_ENA_CLR (WFDMA + 0x22cu)
++#define WFDMA_RST_DRX     (WFDMA + 0x280u)
++#define WFDMA_RX_PRI_SEL  (WFDMA + 0x298u)
++#define WFDMA_TX(n)       (WFDMA + 0x300u + 0x10u * (n))   /* +0 base, +4 count, +8 CPU index, +c DMA index */
++#define WFDMA_RX(n)       (WFDMA + 0x500u + 0x10u * (n))
++#define WFDMA_TX_EXT(n)   (WFDMA + 0x600u + 4u * (n))
++#define WFDMA_RX_EXT(n)   (WFDMA + 0x680u + 4u * (n))
++
++static vm_offset_t wf_pool;
++static uint8_t wf_seq;
++static const uint8_t wf_txhw[5] = {0, 1, 2, 15, 16};
++
++static inline uint32_t
++wf_prd(uint32_t off)
++{
++	return keys_rd(wf_pool, off);
++}
++
++static inline void
++wf_pwr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(wf_pool + off) = v;
++}
++
++static void
++wf_dma_regs(const char *when)
++{
++	printf("SWEET WIFI: WFDMA %s: GLO_CFG %#x INT_STA %#x; TX15 base %#x count %#x cpu %u dma %u; "
++	    "RX cpu/dma 0: %u/%u 1: %u/%u 2: %u/%u 3: %u/%u (RX2 base %#x count %#x)\n",
++	    when, wf_rd(WFDMA_GLO_CFG), wf_rd(WFDMA_INT_STA), wf_rd(WFDMA_TX(15)), wf_rd(WFDMA_TX(15) + 4),
++	    wf_rd(WFDMA_TX(15) + 8), wf_rd(WFDMA_TX(15) + 12),
++	    wf_rd(WFDMA_RX(0) + 8), wf_rd(WFDMA_RX(0) + 12), wf_rd(WFDMA_RX(1) + 8), wf_rd(WFDMA_RX(1) + 12),
++	    wf_rd(WFDMA_RX(2) + 8), wf_rd(WFDMA_RX(2) + 12), wf_rd(WFDMA_RX(3) + 8), wf_rd(WFDMA_RX(3) + 12),
++	    wf_rd(WFDMA_RX(2)), wf_rd(WFDMA_RX(2) + 4));
++}
++
++/* Wi-Fi MCU program counter samples and the state words, for when something stalls */
++static void
++wf_mcu_state(const char *when)
++{
++	uint32_t pc[3], lp[3];
++	for (int i = 0; i < 3; i++) {
++		pc[i] = wf_rd(0x18023610);
++		lp[i] = wf_rd(0x18023608);
++		delay(50);
++	}
++	printf("SWEET WIFI: MCU %s: PC %#x %#x %#x, LP %#x %#x %#x; monitor %#x, ready word %#x, LPCTL %#x\n",
++	    when, pc[0], pc[1], pc[2], lp[0], lp[1], lp[2], wf_rd(0x18060b10), wf_rd(0x180600f0), wf_rd(0x18060010));
++}
++
++static void
++wf_hexdump(const char *what, const uint8_t *p, uint32_t len)
++{
++	uint32_t w[16] = {0};
++	memcpy(w, p, MIN(len, (uint32_t)sizeof(w)));
++	printf("SWEET WIFI: %s, %u bytes: %08x %08x %08x %08x %08x %08x %08x %08x  %08x %08x %08x %08x %08x %08x %08x %08x\n",
++	    what, len, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
++}
++
++static int
++wf_dma_init(void)
++{
++	uint32_t i, n, g, v;
++	for (i = 0; i < WF_USED; i += 4) {
++		wf_pwr(i, 0);
++	}
++	for (i = 0; i < 5; i++) {
++		for (n = 0; n < WF_TXN; n++) {
++			wf_pwr(WF_TXD_OFF(i) + 16u * n + 4u, 0x80000000u);     /* DMADONE: free */
++		}
++	}
++	for (i = 0; i < 4; i++) {
++		for (n = 0; n < WF_RXN; n++) {
++			wf_pwr(WF_RXD_OFF(i) + 16u * n, WF_POOL_PA + WF_RXB(i, n));
++			wf_pwr(WF_RXD_OFF(i) + 16u * n + 4u, WF_RXLEN << 16);
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (wf_prd(WF_RXD_OFF(2)) != WF_POOL_PA + WF_RXB(2, 0) || wf_prd(WF_TXD_OFF(3) + 4u) != 0x80000000u) {
++		printf("SWEET WIFI: the Wi-Fi reserved memory at %#x does not read back\n", WF_POOL_PA);
++		return -1;
++	}
++	wf_dma_regs("before init");
++
++	/* asicConnac2xWfdmaControl(off): DMA, chain, omit-info bits off; wait idle; reset indexes */
++	g = wf_rd(WFDMA_GLO_CFG);
++	g &= ~((1u << 0) | (1u << 2) | (1u << 15) | (1u << 21) | (1u << 27) | (1u << 28));
++	wf_wr(WFDMA_GLO_CFG, g);
++	for (i = 0; i < 100 && (wf_rd(WFDMA_GLO_CFG) & 0xau) != 0; i++) {
++		delay(1000);
++	}
++	if (i == 100) {
++		printf("SWEET WIFI: WFDMA stays busy: GLO_CFG %#x\n", wf_rd(WFDMA_GLO_CFG));
++	}
++	wf_wr(WFDMA_RST_DTX, 0xffffffffu);
++	wf_wr(WFDMA_RST_DRX, 0xffffffffu);
++	wf_wr(WFDMA_INT_ENA_CLR, 0x2c00007fu);                   /* soc7_0configWfDmaIntMask(off) */
++
++	/* rings: base, CPU index, count, prefetch (halWpdmaInitTxRing / RxRing) */
++	for (i = 0; i < 5; i++) {
++		uint32_t r = WFDMA_TX(wf_txhw[i]);
++		wf_wr(r, WF_POOL_PA + WF_TXD_OFF(i));
++		wf_wr(r + 8, 0);
++		wf_wr(r + 4, WF_TXN);
++		wf_wr(WFDMA_TX_EXT(wf_txhw[i]), 4);
++	}
++	for (i = 0; i < 4; i++) {
++		uint32_t r = WFDMA_RX(i);
++		wf_wr(r, WF_POOL_PA + WF_RXD_OFF(i));
++		wf_wr(r + 8, WF_RXN - 1);
++		wf_wr(r + 4, WF_RXN);
++		wf_wr(WFDMA_RX_EXT(i), 4);
++	}
++
++	/* soc7_0asicConnac2xWfdmaManualPrefetch */
++	wf_clr(WFDMA_GLO_CFG, 1u << 15);
++	v = 4;
++	for (i = 0; i < 8; i++, v += 0x400000u) {
++		wf_wr(WFDMA_RX_EXT(i), v);
++	}
++	for (i = 0; i < 3; i++, v += 0x400000u) {
++		wf_wr(WFDMA_TX_EXT(i), v);
++	}
++	for (i = 15; i <= 16; i++, v += 0x400000u) {
++		wf_wr(WFDMA_TX_EXT(i), v);
++	}
++	for (i = 8; i <= 10; i++, v += 0x400000u) {
++		wf_wr(WFDMA_TX_EXT(i), v);
++	}
++	wf_wr(WFDMA_TX_EXT(14), v);
++	wf_set(WFDMA_RX_PRI_SEL, 0xf0u);
++	wf_wr(WFDMA_RST_DTX, 0xffffffffu);
++	wf_wr(WFDMA_RST_DRX, 0xffffffffu);
++
++	/* asicConnac2xWfdmaControl(on): burst 3, TX write-back, little endian, no clock gating, omit TX info,
++	 * base pointer chain, omit RX info pfet2; then DMA on (+ dummy reg, 36-bit addresses) */
++	g = wf_rd(WFDMA_GLO_CFG);
++	g = (g & ~(3u << 4)) | (3u << 4) | (1u << 6) | (1u << 12) | (1u << 15) | (1u << 21) | (1u << 28) | (1u << 30);
++	wf_wr(WFDMA_GLO_CFG, g);
++	wf_wr(WFDMA_GLO_CFG, wf_rd(WFDMA_GLO_CFG) | (1u << 0) | (1u << 2) | (1u << 10) | (1u << 26));
++	for (i = 0; i < 4; i++) {
++		if (wf_rd(WFDMA_RX(i) + 8) != WF_RXN - 1) {
++			printf("SWEET WIFI: RX ring %u CPU index reads %u after the reset: set again\n", i, wf_rd(WFDMA_RX(i) + 8));
++			wf_wr(WFDMA_RX(i) + 8, WF_RXN - 1);
++		}
++	}
++	wf_dma_regs("after init");
++	return 0;
++}
++
++/* put a command (len bytes, a multiple of 4) on TX ring 15 and wait for the DMA to take it */
++static int
++wf_cmd_send(const uint8_t *pkt, uint32_t len)
++{
++	uint32_t r = WFDMA_TX(WF_CMD_RING), c = wf_rd(r + 8), i;
++	if (c >= WF_TXN || len > WF_CMDBUF || (len & 3u) != 0) {
++		printf("SWEET WIFI: command ring index %u / length %u not usable\n", c, len);
++		return -1;
++	}
++	uint32_t b = WF_CMD_OFF + (c % WF_NCMDBUF) * WF_CMDBUF, d = WF_TXD_OFF(WF_CMD_SLOT) + 16u * c;
++	for (i = 0; i < len; i += 4) {
++		uint32_t w;
++		memcpy(&w, pkt + i, 4);
++		wf_pwr(b + i, w);
++	}
++	wf_pwr(d, WF_POOL_PA + b);
++	wf_pwr(d + 8, 0);
++	wf_pwr(d + 12, 0);
++	wf_pwr(d + 4, (len << 16) | (1u << 30));                 /* SDLen0, LastSec0, DMADONE 0 */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint32_t nc = (c + 1) % WF_TXN;
++	wf_wr(r + 8, nc);
++	for (i = 0; i < 1000 && wf_rd(r + 12) != nc; i++) {
++		delay(100);
++	}
++	uint32_t didx = wf_rd(r + 12), dw1 = wf_prd(d + 4);
++	printf("SWEET WIFI: command %u bytes on TX15: cpu %u -> %u, dma %u, descriptor %#x%s\n", len, c, nc, didx, dw1,
++	    didx == nc ? "" : ": NOT TAKEN by the DMA");
++	if (didx != nc) {
++		wf_dma_regs("command stuck");
++		return -1;
++	}
++	return 0;
++}
++
++/* next packet on the event ring within ms: up to max bytes into buf; its length, or -1 */
++static int
++wf_evt_recv(uint8_t *buf, uint32_t max, int ms)
++{
++	uint32_t r = WFDMA_RX(WF_EVT_RING);
++	for (int t = 0; t <= ms; t++) {
++		uint32_t c = wf_rd(r + 8), n = (c + 1) % WF_RXN, d = WF_RXD_OFF(WF_EVT_RING) + 16u * n;
++		uint32_t w1 = wf_prd(d + 4);
++		if (w1 & 0x80000000u) {
++			uint32_t len = (w1 >> 16) & 0x3fffu, b = WF_RXB(WF_EVT_RING, n);
++			__asm__ volatile ("dmb sy" ::: "memory");
++			memset(buf, 0, max);
++			for (uint32_t i = 0; i < len && i < max; i += 4) {
++				uint32_t w = wf_prd(b + i);
++				memcpy(buf + i, &w, MIN(4u, max - i));
++			}
++			if ((w1 & (1u << 30)) == 0) {
++				printf("SWEET WIFI: event ring entry %u without the last-section bit (%#x)\n", n, w1);
++			}
++			wf_pwr(d, WF_POOL_PA + b);
++			wf_pwr(d + 8, 0);
++			wf_pwr(d + 4, WF_RXLEN << 16);
++			__asm__ volatile ("dsb sy" ::: "memory");
++			wf_wr(r + 8, n);
++			return (int)len;
++		}
++		delay(1000);
++	}
++	return -1;
++}
++
++/* INIT command (ROM): TXD (32 bytes) + INIT_HIF_TX_HEADER (32 bytes) + payload */
++static int
++wf_send_init_cmd(uint8_t cid, const uint32_t *payload, uint32_t pwords, uint8_t *seqp)
++{
++	uint8_t pkt[128];
++	uint32_t len = 64u + 4u * pwords, v;
++	uint16_t h = (uint16_t)(len - 32u);
++	if (len > sizeof(pkt)) {
++		return -1;
++	}
++	memset(pkt, 0, sizeof(pkt));
++	v = len | (2u << 23);                                     /* TXD DW0: bytes, packet format 2 (command) */
++	memcpy(pkt, &v, 4);
++	v = 1u << 16;                                             /* TXD DW1: header format 1 (command) */
++	memcpy(pkt + 4, &v, 4);
++	memcpy(pkt + 32, &h, 2);
++	pkt[36] = cid;
++	pkt[37] = 0xa0;
++	pkt[39] = *seqp = ++wf_seq;
++	memcpy(pkt + 64, payload, 4u * pwords);
++	return wf_cmd_send(pkt, len);
++}
++
++/* firmware command (CONNAC2X_WIFI_CMD): TXD (32 bytes) + 32-byte header + payload */
++static int
++wf_send_cmd(uint8_t cid, uint8_t set, const uint8_t *payload, uint32_t plen, uint8_t *seqp)
++{
++	uint8_t pkt[256];
++	uint32_t len = 64u + ((plen + 3u) & ~3u), v;
++	uint16_t h = (uint16_t)(len - 32u);
++	if (len > sizeof(pkt)) {
++		return -1;
++	}
++	memset(pkt, 0, sizeof(pkt));
++	v = len | (2u << 23);
++	memcpy(pkt, &v, 4);
++	v = 1u << 16;
++	memcpy(pkt + 4, &v, 4);
++	memcpy(pkt + 32, &h, 2);                                  /* u2Length */
++	pkt[36] = cid;
++	pkt[37] = 0xa0;                                           /* CMD_PACKET_TYPE_ID */
++	pkt[38] = set;
++	pkt[39] = *seqp = ++wf_seq;
++	if (plen) {
++		memcpy(pkt + 64, payload, plen);
++	}
++	return wf_cmd_send(pkt, len);
++}
++
++static void
++wf_nic_cap(const uint8_t *evt, uint32_t n)
++{
++	const uint8_t *e = evt + 24 + 12;                         /* RXD, WIFI_EVENT header */
++	uint32_t total = n > 36 ? n - 36 : 0, off = 4, k;
++	uint16_t cnt = 0;
++	if (total < 4) {
++		printf("SWEET WIFI: NIC capability event too short (%u bytes)\n", n);
++		return;
++	}
++	memcpy(&cnt, e, 2);
++	printf("SWEET WIFI: NIC capability: %u tags\n", cnt);
++	for (k = 0; k < cnt && off + 8 <= total; k++) {
++		uint32_t tag, blen, w0 = 0, w1 = 0;
++		memcpy(&tag, e + off, 4);
++		memcpy(&blen, e + off + 4, 4);
++		const uint8_t *b = e + off + 8;
++		if (blen > total - off - 8) {
++			printf("SWEET WIFI: tag %#x length %u runs past the event\n", tag, blen);
++			break;
++		}
++		memcpy(&w0, b, MIN(blen, 4u));
++		if (blen > 4) {
++			memcpy(&w1, b + 4, MIN(blen - 4, 4u));
++		}
++		if (tag == 7 && blen >= 6) {
++			printf("SWEET WIFI: MAC ADDRESS %02x:%02x:%02x:%02x:%02x:%02x\n", b[0], b[1], b[2], b[3], b[4], b[5]);
++		} else if (tag == 6 && blen >= 24) {
++			uint16_t ver, build;
++			memcpy(&ver, b, 2);
++			memcpy(&build, b + 2, 2);
++			printf("SWEET WIFI: firmware version %#x build %u branch %.4s date %.16s\n", ver, build,
++			    (const char *)b + 4, (const char *)b + 8);
++		} else if (tag == 5 && blen >= 4) {
++			uint16_t pid;
++			memcpy(&pid, b, 2);
++			printf("SWEET WIFI: chip %#x ECO %u (tag 5: %#x %#x)\n", pid, b[2], w0, w1);
++		} else {
++			printf("SWEET WIFI: tag %#x, %u bytes: %#x %#x\n", tag, blen, w0, w1);
++		}
++		off += 8 + blen;
++	}
++}
++
++static int
++wf_fw_on(void)
++{
++	uint8_t *fw = NULL, *evt = NULL, seq = 0;
++	uint32_t fwlen = 0, v, i, ram_entry = 0;
++	uint32_t raddr[8], rlen[8], rpos[8];
++	uint8_t rfeat[8];
++	int error, n, result, rc = -1;
++	char ver[11], date[16];
++	const uint8_t *ct, *rt;
++	uint32_t pos, start[2], nreg;
++
++	if (wf_pool == 0) {
++		wf_pool = ml_io_map(WF_POOL_PA, WF_POOL_SIZE);
++	}
++	evt = kalloc_data(WF_RXLEN, Z_WAITOK | Z_ZERO);
++	if (wf_pool == 0 || evt == NULL || wf_sys == 0 || wf_emi == 0) {
++		printf("SWEET WIFI: Wi-Fi reserved memory mapping failed\n");
++		goto out;
++	}
++	error = wf_file_read(WF_RAM_PATH, &fw, &fwlen, WF_RAM_MAX);
++	if (error) {
++		printf("SWEET WIFI: cannot read %s (error %d): scp WIFI_RAM_CODE_soc7_0_1b_1.bin to /var/mobile/wifi/\n",
++		    WF_RAM_PATH, error);
++		fw = NULL;
++		goto out;
++	}
++
++	/* tailer: TAILER_COMMON_FORMAT_T (36 bytes) last, one TAILER_REGION_FORMAT_T (40 bytes) per region before it */
++	if (fwlen < 36) {
++		printf("SWEET WIFI: RAM code too short (%u bytes)\n", fwlen);
++		goto out;
++	}
++	ct = fw + fwlen - 36;
++	nreg = ct[2];
++	memcpy(ver, ct + 7, 10);
++	ver[10] = 0;
++	memcpy(date, ct + 17, 15);
++	date[15] = 0;
++	printf("SWEET WIFI: RAM code %u bytes: chip %u ECO %u, %u regions, format %u/%u, version %s, built %s\n",
++	    fwlen, ct[0], ct[1], nreg, ct[3], ct[4], ver, date);
++	if (nreg == 0 || nreg > 8 || fwlen < 36 + 40 * nreg) {
++		printf("SWEET WIFI: RAM code tailer not usable\n");
++		goto out;
++	}
++	rt = ct - 40 * nreg;
++	pos = 0;
++	for (i = 0; i < nreg; i++) {
++		const uint8_t *r = rt + 40 * i;
++		memcpy(&raddr[i], r + 16, 4);
++		memcpy(&rlen[i], r + 20, 4);
++		rfeat[i] = r[24];
++		rpos[i] = pos;
++		printf("SWEET WIFI: region %u: address %#x, %u bytes at file offset %#x, features %#x\n", i, raddr[i], rlen[i],
++		    pos, rfeat[i]);
++		if (rlen[i] > (uint32_t)(rt - fw) - pos) {
++			printf("SWEET WIFI: region %u runs past the data\n", i);
++			goto out;
++		}
++		pos += rlen[i];
++		if (rfeat[i] & 0x40) {
++			continue;                                         /* not downloaded */
++		}
++		if (rlen[i] < 4 || (rlen[i] & 3u) != 0) {
++			printf("SWEET WIFI: region %u length not usable\n", i);
++			goto out;
++		}
++		if (rfeat[i] & 0x80) {
++			if ((raddr[i] & 0xffffffu) + rlen[i] > WF_EMI_SIZE) {
++				printf("SWEET WIFI: EMI region %u outside the connsys EMI\n", i);
++				goto out;
++			}
++		} else if ((rfeat[i] & 0x01) || rlen[i] > 0x10000u) {
++			printf("SWEET WIFI: region %u is encrypted or too big for the remap window: needs the PDA download\n", i);
++			goto out;
++		}
++		if ((rfeat[i] & 0x20) && ram_entry == 0) {
++			ram_entry = raddr[i];
++		}
++	}
++
++	/* 1. conn_infra awake (kept), driver own */
++	wf_checkpoint("Wi-Fi firmware: driver own");
++	wf_set(0x180601a4, 1u);
++	for (i = 0; i < 11; i++) {
++		v = wf_rd(0x18011000);
++		if (v == WF_CONN_HW_VER) {
++			break;
++		}
++		delay(1000);
++	}
++	if (v != WF_CONN_HW_VER) {
++		printf("SWEET WIFI: conn_infra not awake (IP version %#x)\n", v);
++		goto out;
++	}
++	v = wf_rd(0x18060010);
++	wf_wr(0x18060010, 1u << 1);                                /* HOST_CLR_OWN */
++	for (i = 0; i < 2100 && (wf_rd(0x18060010) & (1u << 2)) != 0; i++) {
++		delay(1000);
++	}
++	printf("SWEET WIFI: driver own: LPCTL %#x -> %#x after %u ms (%s); chip HW %#x FW %#x\n", v, wf_rd(0x18060010), i,
++	    (wf_rd(0x18060010) & (1u << 2)) ? "NOT owned" : "owned", wf_srd(0x184f0000), wf_srd(0x184f0004));
++	if (wf_rd(0x18060010) & (1u << 2)) {
++		wf_mcu_state("driver own failed");
++		goto out;
++	}
++	wf_wr(0x18060018, 1u);                                     /* asicConnac2xCapInit: BN0 IRQ enable */
++	wf_wr(0x180241f4, 0xffffu);                                /* MCU2HOST software interrupt mask */
++
++	/* 2. WFDMA */
++	wf_checkpoint("WFDMA rings in the Wi-Fi reserved memory (0xbb000000)");
++	if (wf_dma_init() != 0) {
++		goto out;
++	}
++
++	/* 3. RAM code */
++	wp210_wr(wf_ifr, 0xbf0, 0x70000u);                         /* soc7_0_ConnacPccifon */
++	printf("SWEET WIFI: ready word before the download %#x\n", wf_rd(0x180600f0));
++	wf_checkpoint("RAM code into the connsys EMI and the Wi-Fi MCU memories");
++	for (i = 0; i < nreg; i++) {
++		const uint8_t *src = fw + rpos[i];
++		uint32_t first = 0, last = 0, k;
++		memcpy(&first, src, MIN(rlen[i], 4u));
++		if (rlen[i] >= 4) {
++			memcpy(&last, src + ((rlen[i] - 4) & ~3u), 4);
++		}
++		if (rfeat[i] & 0x40) {
++			printf("SWEET WIFI: region %u not downloaded\n", i);
++			continue;
++		}
++		if (rfeat[i] & 0x80) {
++			uint32_t off = raddr[i] & 0xffffffu;
++			wf_emi_copy(off, src, rlen[i]);
++			printf("SWEET WIFI: region %u -> EMI + %#x: first %#x (reads %#x), last %#x (reads %#x)\n", i, off, first,
++			    *(volatile uint32_t *)(wf_emi + off), last, *(volatile uint32_t *)(wf_emi + off + ((rlen[i] - 4) & ~3u)));
++			continue;
++		}
++		wf_swr(0x18400120, raddr[i]);                          /* AP2WF remap 1: window 0x18500000 -> address */
++		for (k = 0; k < rlen[i]; k += 4) {
++			uint32_t w = 0;
++			memcpy(&w, src + k, MIN(4u, rlen[i] - k));
++			*(volatile uint32_t *)(wf_sys + 0x100000u + k) = w;
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		printf("SWEET WIFI: region %u -> %#x through the remap window: first %#x (reads %#x), last %#x (reads %#x)\n",
++		    i, raddr[i], first, wf_srd(0x18500000), last, wf_srd(0x18500000 + ((rlen[i] - 4) & ~3u)));
++		if ((raddr[i] & 0xffff0000u) == 0x00400000u) {
++			/* MCU sysram is also in the static map (0x18480000): checks the window's granularity */
++			uint32_t so = raddr[i] & 0xffffu;
++			printf("SWEET WIFI: region %u in the MCU sysram static map: %#x (at +%#x) %#x (at +0)\n", i,
++			    wf_srd(0x18480000 + so), so, wf_srd(0x18480000));
++		}
++	}
++
++	wf_checkpoint("DYN_MEM_MAP_FW_FINISH (firmware start)");
++	start[0] = ram_entry ? 1u : 0u;                           /* START_OVERRIDE_START_ADDRESS */
++	start[1] = ram_entry;
++	if (wf_send_init_cmd(0x41, start, 2, &seq) != 0) {
++		wf_mcu_state("start command not sent");
++		goto out;
++	}
++	result = -1;
++	for (int k = 0; k < 8; k++) {
++		n = wf_evt_recv(evt, WF_RXLEN, 3000);
++		if (n < 0) {
++			printf("SWEET WIFI: no event within 3 s\n");
++			wf_dma_regs("no event");
++			wf_mcu_state("no event");
++			break;
++		}
++		wf_hexdump("event", evt, (uint32_t)n);
++		if (evt[28] == 1 && evt[29] == seq) {                  /* INIT_WIFI_EVENT: EID 1 (command result) */
++			printf("SWEET WIFI: firmware start result: status %#x for command %#x\n", evt[32], evt[33]);
++			result = evt[32];
++			break;
++		}
++	}
++	if (result != 0) {
++		goto out;
++	}
++
++	/* 4. ready bits */
++	wf_checkpoint("firmware ready bits");
++	for (i = 0; i <= 1000; i++) {
++		v = wf_rd(0x180600f0);
++		if ((v & 3u) == 3u) {
++			break;
++		}
++		delay(10000);
++	}
++	printf("SWEET WIFI: firmware ready word %#x after %u ms (%s)\n", v, i * 10, (v & 3u) == 3u ? "READY" : "NOT ready");
++	if ((v & 3u) != 3u) {
++		wf_mcu_state("not ready");
++		for (int k = 0; k < 16 && (n = wf_evt_recv(evt, WF_RXLEN, 100)) >= 0; k++) {
++			wf_hexdump("event", evt, (uint32_t)n);
++		}
++		goto out;
++	}
++
++	/* 5. NIC capability (MAC address) */
++	wf_checkpoint("NIC capability query");
++	if (wf_send_cmd(0x8a, 0, NULL, 0, &seq) != 0) {
++		wf_mcu_state("query not sent");
++		goto out;
++	}
++	for (int k = 0; k < 16; k++) {
++		n = wf_evt_recv(evt, WF_RXLEN, 3000);
++		if (n < 0) {
++			printf("SWEET WIFI: no NIC capability event within 3 s\n");
++			wf_dma_regs("no event");
++			wf_mcu_state("no event");
++			goto out;
++		}
++		wf_hexdump("event", evt, (uint32_t)n);
++		if (evt[28] == 0xec) {                                    /* EVENT_ID_NIC_CAPABILITY_V2 */
++			wf_nic_cap(evt, MIN((uint32_t)n, WF_RXLEN));
++			rc = 0;
++			break;
++		}
++	}
++	if (rc == 0) {
++		printf("SWEET WIFI: stage D done: the Wi-Fi firmware runs and answers commands\n");
++	}
++out:
++	if (rc != 0) {
++		printf("SWEET WIFI: stage D failed\n");
++	}
++	sweet_log_kick();
++	if (fw != NULL) {
++		kfree_data(fw, WF_RAM_MAX);
++	}
++	if (evt != NULL) {
++		kfree_data(evt, WF_RXLEN);
++	}
++	return rc;
++}
++
+ static void
+ wf_thread(void *arg, __unused wait_result_t wr)
+ {
+ 	uint32_t stage = (uint32_t)(uintptr_t)arg;
+-	if (wf_conninfra_on(stage >= 2) == 0 && (stage < 3 || wf_mcu_on() == 0)) {
++	if (wf_conninfra_on(stage >= 2) == 0 && (stage < 3 || wf_mcu_on(stage >= 4) == 0) &&
++	    (stage < 4 || wf_fw_on() == 0)) {
+ 		wf_up = (int)stage;
+ 	} else {
+ 		wf_up = -1;
+@@ -3113,7 +3712,7 @@ wp210_wifi(uint32_t stage)
+ 	if (wp210_gpio == 0 || wp210_pmif == 0) {
+ 		return ENXIO;
+ 	}
+-	if (stage < 1 || stage > 3) {
++	if (stage < 1 || stage > 4) {
+ 		return EINVAL;
+ 	}
+ 	if (wf_busy) {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 17ba12c..7fc4ad7 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1706,7 +1706,7 @@ sweet_ctl_write(struct uio *uio)
+ 		return sweet_slot_update(arg <= 2 ? (int)arg : 0);
+ 	}
+ 	if (wl == 4 && strncmp(p, "wifi", 4) == 0) {
+-		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU */
++		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware, MAC address */
+ 		return wp210_wifi(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
