@@ -1681,3 +1681,46 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - SMC MTK_SIP_AUDIO_CONTROL 0xC2000517 ops 7 (DOMAIN_SIDEBANDS) and 1 (DRAM_REQUEST).
 - **Interface:** `echo "tone 1 1500" > /dev/sweetctl` (1 = normal I2S clock, 2 = APLL2 low-jitter). Log checkpoints (sweet_log_kick + 400 ms) come before the power-domain and first-AFE steps, in case the bus hangs.
 - **Wi-Fi sources:** Rohail33/Realking_xiaomi_xaga (Redmi K50i, MT6895) and MT6895-Mainline/linux carry gen4m with chips/soc7_0.
+- **0274 result (log 6f1341d4, 2026-12-03 21:30): `tone 1` audible on the loudspeaker; boot buzz felt (30 s, Apple logo).**
+  - Both power domains were already on (adsp_infra and audio `0xc000000d`): LK/ATF leaves them up.
+  - SMC audio ops 7 and 1 returned -5; not needed.
+  - DL1 moved 0x850 bytes in 10 ms (~48 kHz stereo 16-bit). I2C6 timing was already set (0x20), so nothing was copied.
+  - **AW88394 id 0x2049 at 0x35**; SYSST 0x811 after power-up (PLL locked), 0x311 once on; SYSCTRL 0x4644, I2SCTRL 0x4e8.
+  - `tone 2` (APLL2) not needed or run. The kernel speaker path works: AFE DL1 → I2S3 → AW88394 with profile 0 (DSP bypassed).
+- **Next for sound:** iOS needs its own audio driver interface. First find what mediaserverd (iOS 16's audio daemon; no audiomxd in this build) looks for: 0275 adds `iolog NAME` to trace its IOKit lookups after a restart (`killall -9 mediaserverd`).
+
+## Wi-Fi research (2026-12-03)
+
+- **Sources:** XagaForge/android_kernel_xiaomi_mt6895 (Redmi K50i, MT6895). Sparse clone at /home/claude/xagaforge/…: drivers/misc/mediatek/connectivity/{conninfra, connfem, wlan (gen4m chips/soc7_0, adaptor), common}.
+  - OnePlus tree: mtk-scpsys-mt6895.c (CONN domain), mt6363/mt6368 regulator drivers and headers.
+- **WP210 kernel 5.10.236-android12-9 with CONFIG_DEBUG_FS=y** (regmap debugfs available for a later Android reference dump).
+  - conninfra.ko is built with MTK_CONNINFRA_CLOCK_BUFFER_API_AVAILABLE=1, so CONN is powered through pm_runtime = scpsys (`[MT6895_POWER_DOMAIN_CONN]` ctl 0xE04, caps BYPASS_INIT_ON | IS_PWR_CON_ON).
+  - Bus protection, released last to first with no ack: IFR 0xC48 bit 8, 0xC98 bit 0, 0xC58 bit 12, 0xC98 bit 1.
+  - No scpsys clocks for CONN. Clock buffers are HW-controlled (srclken-rc), so no SW clkbuf.
+- **DT consys@18000000:** reg list = conninfra's base index order (INFRACFG_AO, GPIO, IOCFG_RT 0x11c30000, IOCFG_RTT 0x11ea0000, 0x18000000 rgu_on, …, 0x18070000 semaphore, SPM, TOP_RGU).
+  - emi-addr 0x8e500000 size 0x7e0000 (reserved-memory `consys_emi_reserved` 0x8e500000/0x800000, no-map).
+  - wifi@18000000: memory-region = shared-dma-pool 0xbb000000/0x1400000, IRQs SPI 0x20a/0x219.
+  - **XNU's RAM is 0x1c0000000-0x2c0000000 (wp210-bigfirst.adt), so both carve-outs are free to use as on Android.**
+- **PMIC rails (checked against the WP210's own .ko):**
+  - MT6363 (SPMI 4): VRFIO18 en 0x1bcd (bit 0 on, bit 1 LP), vsel 0x1f2c (0.6-2.1 V in 0.1 V steps; Android 1.7 V = 11). VCN13 en 0x1d07, vsel 0x1b3f (table 0.9/1.0/1.1/1.2/1.3/1.7/1.8/1.81 V; Android asks 1.35 V, which isn't in the table, so it keeps the default).
+  - MT6368 (SPMI 5): VANT18 en 0x1c23 / vsel 0x1e09; VCN33_1 en 0x1cc0 / vsel 0x1db1; VCN33_2 en 0x1cce / vsel 0x1db5.
+  - Clock type: MT6685 (SPMI 9) DCXO 0x7f4 bit 0 = 52 MHz co-clock.
+- **Bring-up stages:**
+  - A: conninfra power-up to the CONN_INFRA IP version 0x02050100 and the MT6637 A-die id over the RF SPI.
+  - B: rest of the conninfra POS (A-die PART2, AFE patch / WBG cal, PLL, low power). Then the MCU ROM EMI image (`soc7_0_ram_wmmcu_1b_1_hdr.bin`) into EMI and `wf_pwr_on_consys_mcu`.
+  - C: ROM patch and RAM code (`WIFI_RAM_CODE_soc7_0_1b_1.bin`) over the WFDMA firmware-download ring.
+  - D: commands/events (MAC address, scan).
+  - E: association + WPA2 + data path, exposed to iOS as an Ethernet-like interface.
+
+## 0275: Wi-Fi stage A + IOKit trace switch (2026-12-03, xnu run 47188621549)
+
+- **`wifi 1` (on demand, kernel thread):**
+  1. Logs SPM/bus-protection/GPIO/clock state and the five LDOs.
+  2. VRFIO18 1.7 V on and VCN13 on (normal mode).
+  3. GPIO 165-175 to function 1 with driving and pull-ups.
+  4. Checkpoint, then the scpsys CONN power-on and bus-protection release; topckgen CLK_CFG_20 = 1 (ap2conn_host_sel, bit 0; update 0x00c bit 18).
+  5. Checkpoint, then the IP version at 0x18011000.
+  6. EMI remap (0x1804b354 = 0x8e50, peripherals 0x1000/0x1e00/0x1000, SCPSYS SRAM 0x1c60); sysram 0x18050000 cleared (20 KiB); EMI path 0x04000000-0x43ffffff; D-die efuse to sysram SW CR; RGU_ON 0x50/0x54/0x70/0x74; wt_slp table.
+  7. A-die: GPIO 173 to GPIO mode (low = 26 MHz), top clock (0x18003120 bit 0, wait bit 1 = 0), reset released (0x18001010 bit 0), semaphore 12 (read 0x18072030, release 0x18072230), SPI TOP read of 0x2c (0x18042050 = 0xb02c, trigger 0x54, data 0x58, busy STA bit 5); GPIO 173 back to function 1.
+  - Log lines start `SWEET WIFI:`; success = `stage A done`.
+- **`iolog NAME[,NAME]`:** sets the IOKit trace names at run time with a fresh 400-line budget (`SWEET IOLOG:` line).
