@@ -1,0 +1,185 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index c144e9a..041377a 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1407,6 +1407,147 @@ ufs_gpt_lookup(const char *want, uint64_t *first_out, uint64_t *n_out)
+ 	return ENOENT;
+ }
+ 
++/*
++ * 0276: A/B slot bookkeeping in misc, as Android's boot_control HAL does it
++ * (bootable/recovery/boot_control/libboot_control.cpp; the WP210's
++ * android.hardware.boot@1.0-impl-1.2-mtkimpl.so is that library): struct
++ * bootloader_control at misc + 2048 = slot_suffix[4], magic "BCAB"
++ * (0x42414342), version 1, nb_slot (bits 0-2 of byte 9), ..., slot_info[4]
++ * of 16 bits (priority 0-3, tries 4-6, successful 7, verity 8) at 12, CRC-32
++ * of the first 28 bytes at 28. LK takes a try from slot a on every boot that
++ * is not marked successful and boots slot b (Android) when none are left: on
++ * 2026-12-03, 7 iOS boots after "fastboot set_active a", the phone came up in
++ * Android with slot a at priority 0, tries 0.
++ *   mode 1, a boot image written to /dev/sweetboot_a: slot a priority 15,
++ *     tries 7, not successful (b lowered to 14 if at 15), like update_engine's
++ *     setSlotAsUnbootable + setActiveBootSlot, so a kernel that never comes
++ *     up still falls back to Android after 7 tries;
++ *   mode 2, 90 s into a boot: slot a successful, tries 7 (Android: 1);
++ *   mode 0: log only ("slot" in /dev/sweetctl; "slot 1"/"slot 2" force).
++ * Nothing is written unless magic, version, slot count and CRC check out;
++ * only misc block 0 is rewritten (read-modify-write, bounded to misc), then
++ * read back and compared.
++ */
++#define SLOT_CTRL_OFF   2048u
++static uint64_t misc_first, misc_n;
++
++static uint32_t
++slot_crc32(const uint8_t *p, size_t n)
++{
++	uint32_t c = 0xffffffffu;
++	while (n--) {
++		c ^= *p++;
++		for (int k = 0; k < 8; k++) {
++			c = (c >> 1) ^ ((c & 1u) ? 0xedb88320u : 0u);
++		}
++	}
++	return c ^ 0xffffffffu;
++}
++
++static void
++slot_describe(const uint8_t *c, char *out, size_t len)
++{
++	uint16_t a, b;
++	memcpy(&a, c + 12, 2);
++	memcpy(&b, c + 14, 2);
++	snprintf(out, len, "last booted \"%.2s\"; a: priority %u, tries %u%s%s; b: priority %u, tries %u%s%s",
++	    (const char *)c, a & 15u, (a >> 4) & 7u, ((a >> 7) & 1u) ? ", successful" : "",
++	    ((a >> 8) & 1u) ? ", verity corrupted" : "",
++	    b & 15u, (b >> 4) & 7u, ((b >> 7) & 1u) ? ", successful" : "",
++	    ((b >> 8) & 1u) ? ", verity corrupted" : "");
++}
++
++int sweet_slot_update(int mode);
++int
++sweet_slot_update(int mode)
++{
++	uint8_t old[32], c[32];
++	char d1[200], d2[200];
++	int error;
++	if (!su.ready) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (misc_n == 0) {
++		error = ufs_gpt_lookup("misc", &misc_first, &misc_n);
++		if (error || misc_n == 0 || misc_first == 0) {
++			lck_mtx_unlock(&sweet_ufs_lock);
++			printf("SWEET SLOT: no misc partition (error %d)\n", error);
++			misc_n = 0;
++			return ENXIO;
++		}
++	}
++	uint8_t *bb = (uint8_t *)(su.dma + DMA_BOUNCE);
++	error = ufs_read_blocks(misc_first, 1);
++	if (error) {
++		goto out;
++	}
++	memcpy(old, bb + SLOT_CTRL_OFF, sizeof(old));
++	uint32_t magic, crc;
++	memcpy(&magic, old + 4, 4);
++	memcpy(&crc, old + 28, 4);
++	if (magic != 0x42414342u || old[8] != 1 || (old[9] & 7u) != 2 || crc != slot_crc32(old, 28)) {
++		printf("SWEET SLOT: misc + 2048 is not a valid bootloader_control (magic %#x, version %u, slots %u, "
++		    "crc %#x, computed %#x): left alone\n", magic, old[8], old[9] & 7u, crc, slot_crc32(old, 28));
++		error = EINVAL;
++		goto out;
++	}
++	slot_describe(old, d1, sizeof(d1));
++	if (mode == 0) {
++		printf("SWEET SLOT: misc block 0x%llx: %s\n", misc_first, d1);
++		goto out;
++	}
++	memcpy(c, old, sizeof(c));
++	uint16_t a, b;
++	memcpy(&a, c + 12, 2);
++	memcpy(&b, c + 14, 2);
++	if (mode == 1) {
++		a = (uint16_t)((a & ~0xffu) | 15u | (7u << 4));         /* priority 15, 7 tries, not successful */
++	} else {
++		a = (uint16_t)((a & ~0xf0u) | (7u << 4) | (1u << 7));   /* 7 tries, successful */
++		if ((a & 15u) == 0) {
++			a |= 15u;                                       /* running from it: bootable */
++		}
++	}
++	if ((a & 15u) == 15u && (b & 15u) >= 15u) {
++		b = (uint16_t)((b & ~15u) | 14u);
++	}
++	memcpy(c + 12, &a, 2);
++	memcpy(c + 14, &b, 2);
++	uint32_t nc = slot_crc32(c, 28);
++	memcpy(c + 28, &nc, 4);
++	if (memcmp(c, old, sizeof(c)) == 0) {
++		printf("SWEET SLOT: %s: %s (already so)\n", mode == 1 ? "boot image installed" : "good boot", d1);
++		goto out;
++	}
++	memcpy(bb + SLOT_CTRL_OFF, c, sizeof(c));       /* the rest of the block as read */
++	error = ufs_write_blocks_in(misc_first, 1, misc_first, misc_n);
++	if (!error) {
++		error = ufs_sync_cache();
++	}
++	if (!error) {
++		error = ufs_read_blocks(misc_first, 1);
++	}
++	if (!error && memcmp(bb + SLOT_CTRL_OFF, c, sizeof(c)) != 0) {
++		error = EIO;
++	}
++	slot_describe(c, d2, sizeof(d2));
++	printf("SWEET SLOT: %s: %s -> %s (%s)\n", mode == 1 ? "boot image installed" : "good boot", d1, d2,
++	    error ? "WRITE FAILED" : "written and read back");
++out:
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
++static int sweet_slot_chan;
++
++static void
++sweet_slot_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	(void)tsleep(&sweet_slot_chan, PZERO, "sweetslot", hz * 90);
++	(void)sweet_slot_update(2);
++}
++
+ static int
+ sweet_dev_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
+@@ -1442,6 +1583,7 @@ sweet_dev_close(dev_t dev, __unused int flags, __unused int devtype, __unused st
+ 		lck_mtx_unlock(&sweet_ufs_lock);
+ 		printf("SWEET BOOT: /dev/sweetboot_a closed after a write: cache synced\n");
+ 		sb_validated = false;
++		(void)sweet_slot_update(1);                     /* 0276: like fastboot set_active a */
+ 	}
+ 	return 0;
+ }
+@@ -1559,6 +1701,10 @@ sweet_ctl_write(struct uio *uio)
+ 		}
+ 		return wp210_tone(arg, ms);
+ 	}
++	if (wl == 4 && strncmp(p, "slot", 4) == 0) {
++		/* "slot" (0276): log the A/B state; "slot 1" install, "slot 2" good boot */
++		return sweet_slot_update(arg <= 2 ? (int)arg : 0);
++	}
+ 	if (wl == 4 && strncmp(p, "wifi", 4) == 0) {
+ 		/* "wifi 1" (0275): stage A, CONN_INFRA power-up and chip ids */
+ 		return wp210_wifi(arg);
+@@ -1686,6 +1832,13 @@ sweet_dev_start(void)
+ 	devfs_make_node(makedev(sd_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "sweetboot_a");
+ 	printf("SWEET BOOT: /dev/sweetboot_a = GPT \"boot_a\" at 0x%llx, %llu MiB, %s; /dev/sweetlog\n", sb_first,
+ 	    sb_nblocks * UFS_BLOCK >> 20, sb_writable ? "writable" : "read-only");
++	if (sb_writable) {
++		thread_t thread;
++		(void)sweet_slot_update(0);
++		if (kernel_thread_start(sweet_slot_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++	}
+ }
+ 
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
