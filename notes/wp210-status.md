@@ -1611,3 +1611,21 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - The IRQ pin is checked every 1 ms (was 4 ms idle, 6 ms while down). With fingers down there is a fallback read 6 ms after the last one; when idle, a fallback every 20 ms (100 ms on the slow clock).
   - `WP210 TP: N reports; reads on IRQ a, on the timer b` every 500 reports.
 - **Vsync:** boot-arg `sweetfb_vs120` (default 2) alternates 20 s at 120 Hz callbacks and 20 s at 60 Hz. LAT2 lines end in `[120]`/`[60]`, and every 20 s: `SWEET VS: N s <hz> Hz: callbacks, swaps`. The vlock code stays, off.
+- **0271 result (log 11a01d80, 2026-12-03 08:51):**
+  - **Touch read 2.4-4 ms → 0.52-0.59 ms** (`SPI half clock 250 ns: version read in 655 us`). Touch works normally.
+  - The 1 ms IRQ-pin poll caught the pin low on only 362 of ~10000 reads: the Goodix IRQ pulses are shorter than 1 ms. Most touches are found by the fallback read, at 20 ms idle and 6 ms while down.
+  - **120 Hz callbacks: no gain.** Swaps per 20 s were alike (120 Hz: 212-411, 60 Hz: 200-358, besides early boot). Auto mean first frame 300 ms at 120 vs 212 ms at 60. 110 callbacks a second at "120". LAT2 had too few samples (54).
+  - Panel 120 Hz still fine: transfer 7358 us, TE wait ~4.5 ms.
+
+## 0272: touch IRQ through the EINT latch (2026-12-03, xnu run 47053631087)
+
+- **Where the IRQ is:**
+  - dtbo `goodix-berlin@0`: irq-gpio 135, irq-flags 2 (falling), spi-max-frequency 10 MHz.
+  - vendor_boot.dtb `apirq@11e50000` (mediatek,mt6983-eint) has 5 instances: eint-w 0x11e50000, eint-e 0x11ce0000, eint-s 0x11de0000, eint-n 0x11fe0000, eint-c 0x1c01e000. GIC SPI 259 (0x103).
+  - `mediatek,pins` (eint, instance, index, debounce) has **(135, 1, 31, 1)**, so EINT 135 = eint-e bit 31.
+- **Registers** as Linux mtk-eint.c: STA 0, ACK 0x40, MASK 0x80, MASK_SET 0xc0, MASK_CLR 0x100, SENS 0x140 / SENS_CLR 0x1c0, POL 0x300 / POL_CLR 0x380, DOM_EN 0x400.
+- **0272:**
+  - Sets falling edge, DOM_EN and ACK, then reads STA every 1 ms together with the pin.
+  - If nothing latched while masked after 5000 polls, it unmasks, but only if the GIC has INTID 291 disabled (logged).
+  - Counts reports found by EINT, pin or timer every 500 reports. Boot-arg `wp210eint=0` = pin only.
+  - Vsync callbacks back to 60 Hz (`sweetfb_vs120` default 0).
