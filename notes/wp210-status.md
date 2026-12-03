@@ -1636,3 +1636,29 @@ xnu run 46749582580, patch `0267-wp210-usb-dma-fb-threads-quiet-jetsam.patch`.
   - ~20500 fallback timer reads found nothing: the idle 20 ms fallback is wasted (~2.7% of an A55). It can go back to 100 ms once EINT works.
   - Touch read 0.52-0.59 ms. No crashes.
   - Wanted: needing the unmask means STA latches only when unmasked; the next kernel can unmask right away.
+
+## 0273: vibration motor and flashlight (2026-12-03, xnu run 47172846320)
+
+- **Vibration:** dtbo `vibrator@0` (mediatek,vibrator) plus vendor_boot `regulator_vibrator` (min 2.8 V, max 3.5 V, vib-supply → `second_pmic@5/regulators/VIBR`, an MT6368 on SPMI slave 5).
+  - mt6368-regulator.ko's VIBR desc: enable 0x1c31 bit 0; vsel 0x1d99 mask 0xf into {1.2, 1.3, 1.5, 1.7, 1.8, 2.0, 2.1, 2.2, 2.7, 2.8, 2.9, 3.0, 3.1, 3.3, 3.4, 3.5} V. Also seen: 0x1c31 mask 2 (mode?) and 0x1d98 mask 0xf (calibration?).
+  - 0273 sets index 9 (2.8 V), then the enable bit; a thread_call clears it.
+  - PMIC writes go through PMIF channel 2: WDATA 0x884, command `3<<30 | 1<<29 | sid<<24 | addr` at 0x880, wait for idle.
+- **Flashlight:** dtbo `sgm3140@63` with pinctrl en_high/low = pinmux 0x7900 (**GPIO 121**) and strobe_high/low = 0x7a00 (**GPIO 122**).
+  - sgm3140.ko ioctl, disassembled: ONOFF with duty ≤ 10 (torch) = en_high only; flash = en_high + strobe_high; off = en_low + strobe_low.
+  - 0273 offers only the torch.
+- **Interface:** `/dev/sweetctl` (root, write only): `echo "vib 300" > /dev/sweetctl`, `echo "torch 1" > /dev/sweetctl`. A 150 ms buzz when touch is up (`wp210vib=0`: none).
+- **Locking:** the touch bit-bang rewrites the whole DOUT word of GPIO 96-127, so it and the torch share `wp210_gpio_lock`.
+- **EINT 135** is unmasked at start (if the GIC has INTID 291 off). The idle fallback read is 100 ms once EINT has fired.
+
+### Sound and Wi-Fi inventory (2026-12-03)
+
+- **Speaker:**
+  - Awinic AW883xx smart amp on i2c6 @0x35 (dtbo `aw883xx@35`, mediatek,speaker_amp): reset GPIO 70, irq GPIO 18. Firmware `/vendor/firmware/aw883xx_acf.bin` (35656 B). Fed by AFE I2S3 out (`/sound`: mtk_spk_i2s_out 3, echo ref i2s_in 9).
+  - AFE `mt6895-afe-pcm@1e100000` (0x2000, IRQ SPI 0x1a0), clocks APLL1/2, i2s0-9 m_sel, audio power domain.
+  - MT6368 codec (`second_pmic@5/mt6368codec`) for earpiece, headset and mics.
+  - Modules: snd-soc-mt6368.ko, mt6895-mt6368.ko, aw883xx_driver.ko.
+  - iOS side: needs a CoreAudio-facing IOKit audio driver.
+- **Wi-Fi:**
+  - CONNAC "soc7_0" connsys. Modules: conninfra.ko, connfem.ko, wmt_chrdev_wifi_connac2.ko, wlan_drv_gen4m_6895.ko.
+  - /vendor/firmware: WIFI_RAM_CODE_soc7_0_1b_1.bin / _1c_1.bin, soc7_0_ram_wmmcu_1b/1c_1_hdr.bin, soc7_0_ram_mcu_*_hdr.bin, BT soc7_0_ram_bt_*, conninfra.cfg.
+  - super-vendor_a.img is ext4 and readable with debugfs.
