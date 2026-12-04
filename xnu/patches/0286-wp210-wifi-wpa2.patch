@@ -1,0 +1,797 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index f236168..cfd1fbf 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -29,6 +29,7 @@
+ #include <sys/vnode.h>
+ #include <sys/fcntl.h>
+ #include <sys/uio.h>
++#include <sys/random.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -4189,6 +4190,9 @@ struct wf_join_state {
+ 	unsigned eapol, data, mgmt, txdone, events, sleepy, other;
+ 	uint8_t eapol1[128];
+ 	uint32_t eapol1_len;
++	int eapol_ready;                                          /* 0286: a new EAPOL frame in eapol_last */
++	uint32_t eapol_len;
++	uint8_t eapol_last[512];
+ };
+ static struct wf_join_state wf_js;
+ 
+@@ -4232,6 +4236,12 @@ static void
+ wf_join_eapol(const uint8_t *e, uint32_t len)
+ {
+ 	wf_js.eapol++;
++	if (len >= 4 && 4u + (((uint32_t)e[2] << 8) | e[3]) <= len) {
++		len = 4u + (((uint32_t)e[2] << 8) | e[3]);            /* without the frame's padding */
++	}
++	wf_js.eapol_len = MIN(len, (uint32_t)sizeof(wf_js.eapol_last));
++	memcpy(wf_js.eapol_last, e, wf_js.eapol_len);
++	wf_js.eapol_ready = 1;
+ 	if (len < 99) {
+ 		wf_hexdump("short EAPOL frame", e, len);
+ 		return;
+@@ -4299,8 +4309,9 @@ wf_join_rx(const uint8_t *p, uint32_t n)
+ 	if (trans) {                                                   /* 802.3: DA, SA, type */
+ 		if (fl >= 14 && f[12] == 0x88 && f[13] == 0x8e) {
+ 			wf_join_eapol(f + 14, fl - 14);
+-		} else if (++wf_js.data <= 4) {
+-			wf_hexdump("data frame (802.3)", f, MIN(fl, 64u));
++		} else if (++wf_js.data <= 8 && fl >= 14) {
++			printf("SWEET WIFI: data frame (802.3, %u bytes): type %#06x, %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x\n",
++			    fl, ((uint32_t)f[12] << 8) | f[13], f[6], f[7], f[8], f[9], f[10], f[11], f[0], f[1], f[2], f[3], f[4], f[5]);
+ 		}
+ 		return;
+ 	}
+@@ -4439,19 +4450,610 @@ wf_rsn_parse(const uint8_t *r, uint32_t l, uint32_t *group, int *ccmp, int *psk,
+ 	return 0;
+ }
+ 
++/* SHA-1, HMAC-SHA1, PBKDF2-SHA1, 802.11 PRF, AES-128 and RFC 3394 key unwrap (0286, WPA2-PSK handshake) */
++struct wf_sha1 {
++	uint32_t h[5];
++	uint64_t n;
++	uint8_t b[64];
++	uint32_t bl;
++};
++
++static inline uint32_t
++wf_rol(uint32_t x, int k)
++{
++	return (x << k) | (x >> (32 - k));
++}
++
++static void
++wf_sha1_block(uint32_t *h, const uint8_t *p)
++{
++	uint32_t w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], t;
++	int i;
++	for (i = 0; i < 16; i++) {
++		w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) | ((uint32_t)p[4 * i + 2] << 8) | p[4 * i + 3];
++	}
++	for (i = 16; i < 80; i++) {
++		w[i] = wf_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
++	}
++	for (i = 0; i < 80; i++) {
++		uint32_t f, k;
++		if (i < 20) {
++			f = (b & c) | (~b & d);
++			k = 0x5a827999u;
++		} else if (i < 40) {
++			f = b ^ c ^ d;
++			k = 0x6ed9eba1u;
++		} else if (i < 60) {
++			f = (b & c) | (b & d) | (c & d);
++			k = 0x8f1bbcdcu;
++		} else {
++			f = b ^ c ^ d;
++			k = 0xca62c1d6u;
++		}
++		t = wf_rol(a, 5) + f + e + k + w[i];
++		e = d;
++		d = c;
++		c = wf_rol(b, 30);
++		b = a;
++		a = t;
++	}
++	h[0] += a;
++	h[1] += b;
++	h[2] += c;
++	h[3] += d;
++	h[4] += e;
++}
++
++static void
++wf_sha1_init(struct wf_sha1 *s)
++{
++	s->h[0] = 0x67452301u;
++	s->h[1] = 0xefcdab89u;
++	s->h[2] = 0x98badcfeu;
++	s->h[3] = 0x10325476u;
++	s->h[4] = 0xc3d2e1f0u;
++	s->n = 0;
++	s->bl = 0;
++}
++
++static void
++wf_sha1_update(struct wf_sha1 *s, const uint8_t *p, uint32_t len)
++{
++	s->n += len;
++	while (len > 0) {
++		uint32_t k = 64u - s->bl < len ? 64u - s->bl : len;
++		memcpy(s->b + s->bl, p, k);
++		s->bl += k;
++		p += k;
++		len -= k;
++		if (s->bl == 64) {
++			wf_sha1_block(s->h, s->b);
++			s->bl = 0;
++		}
++	}
++}
++
++static void
++wf_sha1_final(struct wf_sha1 *s, uint8_t *out)
++{
++	uint64_t bits = s->n * 8u;
++	uint8_t pad = 0x80, z = 0, l[8];
++	int i;
++	wf_sha1_update(s, &pad, 1);
++	while (s->bl != 56) {
++		wf_sha1_update(s, &z, 1);
++	}
++	for (i = 0; i < 8; i++) {
++		l[i] = (uint8_t)(bits >> (56 - 8 * i));
++	}
++	wf_sha1_update(s, l, 8);
++	for (i = 0; i < 20; i++) {
++		out[i] = (uint8_t)(s->h[i / 4] >> (24 - 8 * (i % 4)));
++	}
++}
++
++/* HMAC-SHA1 over up to three pieces */
++static void
++wf_hmac_sha1(const uint8_t *key, uint32_t klen, const uint8_t *a, uint32_t al, const uint8_t *b, uint32_t bl,
++    const uint8_t *c, uint32_t cl, uint8_t *out)
++{
++	struct wf_sha1 s;
++	uint8_t k[64], pad[64], ih[20];
++	uint32_t i;
++	memset(k, 0, sizeof(k));
++	if (klen > 64) {
++		wf_sha1_init(&s);
++		wf_sha1_update(&s, key, klen);
++		wf_sha1_final(&s, k);
++	} else {
++		memcpy(k, key, klen);
++	}
++	for (i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x36u;
++	}
++	wf_sha1_init(&s);
++	wf_sha1_update(&s, pad, 64);
++	wf_sha1_update(&s, a, al);
++	if (bl) {
++		wf_sha1_update(&s, b, bl);
++	}
++	if (cl) {
++		wf_sha1_update(&s, c, cl);
++	}
++	wf_sha1_final(&s, ih);
++	for (i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x5cu;
++	}
++	wf_sha1_init(&s);
++	wf_sha1_update(&s, pad, 64);
++	wf_sha1_update(&s, ih, 20);
++	wf_sha1_final(&s, out);
++}
++
++/* WPA2-PSK: PMK = PBKDF2-HMAC-SHA1(password, SSID, 4096, 32) */
++static void
++wf_pbkdf2_sha1(const uint8_t *pw, uint32_t pl, const uint8_t *ssid, uint32_t sl, uint8_t *pmk)
++{
++	uint8_t u[20], t[20], cnt[4] = {0, 0, 0, 0};
++	uint32_t blk, i, j;
++	for (blk = 1; blk <= 2; blk++) {
++		cnt[3] = (uint8_t)blk;
++		wf_hmac_sha1(pw, pl, ssid, sl, cnt, 4, NULL, 0, u);
++		memcpy(t, u, 20);
++		for (i = 1; i < 4096; i++) {
++			wf_hmac_sha1(pw, pl, u, 20, NULL, 0, NULL, 0, u);
++			for (j = 0; j < 20; j++) {
++				t[j] ^= u[j];
++			}
++		}
++		memcpy(pmk + 20 * (blk - 1), t, blk == 1 ? 20 : 12);
++	}
++}
++
++/* IEEE 802.11 PRF-SHA1: HMAC-SHA1(K, label || 0 || data || i), i = 0, 1, ... */
++static void
++wf_prf_sha1(const uint8_t *key, uint32_t kl, const char *label, const uint8_t *data, uint32_t dl, uint8_t *out, uint32_t ol)
++{
++	uint8_t lab[64], h[20], i;
++	uint32_t ll = (uint32_t)strlen(label), pos = 0;
++	memcpy(lab, label, ll);
++	lab[ll] = 0;
++	for (i = 0; pos < ol; i++) {
++		wf_hmac_sha1(key, kl, lab, ll + 1, data, dl, &i, 1, h);
++		memcpy(out + pos, h, ol - pos < 20 ? ol - pos : 20);
++		pos += 20;
++	}
++}
++
++static const uint8_t wf_sbox[256] = {
++	0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
++	0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
++	0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
++	0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
++	0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
++	0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
++	0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
++	0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
++	0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
++	0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
++	0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
++	0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
++	0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
++	0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
++	0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
++	0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
++};
++
++static inline uint8_t
++wf_xt(uint8_t x)
++{
++	return (uint8_t)((x << 1) ^ ((x & 0x80u) ? 0x1bu : 0u));
++}
++
++static uint8_t
++wf_gmul(uint8_t a, uint8_t b)
++{
++	uint8_t r = 0;
++	while (b) {
++		if (b & 1u) {
++			r ^= a;
++		}
++		a = wf_xt(a);
++		b >>= 1;
++	}
++	return r;
++}
++
++/* AES-128 key schedule: 11 round keys */
++static void
++wf_aes_expand(const uint8_t *key, uint8_t *rk)
++{
++	uint8_t rcon = 1;
++	memcpy(rk, key, 16);
++	for (int i = 16; i < 176; i += 4) {
++		uint8_t t[4] = {rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1]};
++		if (i % 16 == 0) {
++			uint8_t u = t[0];
++			t[0] = (uint8_t)(wf_sbox[t[1]] ^ rcon);
++			t[1] = wf_sbox[t[2]];
++			t[2] = wf_sbox[t[3]];
++			t[3] = wf_sbox[u];
++			rcon = wf_xt(rcon);
++		}
++		for (int j = 0; j < 4; j++) {
++			rk[i + j] = rk[i - 16 + j] ^ t[j];
++		}
++	}
++}
++
++static void
++wf_aes_decrypt(const uint8_t *rk, const uint8_t *in, uint8_t *out)
++{
++	static uint8_t inv[256];
++	static int have_inv;
++	uint8_t s[16], t[16];
++	int r, i;
++	if (!have_inv) {
++		for (i = 0; i < 256; i++) {
++			inv[wf_sbox[i]] = (uint8_t)i;
++		}
++		have_inv = 1;
++	}
++	for (i = 0; i < 16; i++) {
++		s[i] = in[i] ^ rk[160 + i];
++	}
++	for (r = 9; r >= 0; r--) {
++		/* inverse shift rows (column-major state: s[4c + row]), inverse S-box */
++		for (i = 0; i < 16; i++) {
++			int row = i % 4, col = i / 4;
++			t[4 * ((col + row) % 4) + row] = inv[s[i]];
++		}
++		for (i = 0; i < 16; i++) {
++			s[i] = t[i] ^ rk[16 * r + i];
++		}
++		if (r == 0) {
++			break;
++		}
++		for (int c = 0; c < 4; c++) {                         /* inverse mix columns */
++			uint8_t a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
++			s[4 * c] = (uint8_t)(wf_gmul(a0, 14) ^ wf_gmul(a1, 11) ^ wf_gmul(a2, 13) ^ wf_gmul(a3, 9));
++			s[4 * c + 1] = (uint8_t)(wf_gmul(a0, 9) ^ wf_gmul(a1, 14) ^ wf_gmul(a2, 11) ^ wf_gmul(a3, 13));
++			s[4 * c + 2] = (uint8_t)(wf_gmul(a0, 13) ^ wf_gmul(a1, 9) ^ wf_gmul(a2, 14) ^ wf_gmul(a3, 11));
++			s[4 * c + 3] = (uint8_t)(wf_gmul(a0, 11) ^ wf_gmul(a1, 13) ^ wf_gmul(a2, 9) ^ wf_gmul(a3, 14));
++		}
++	}
++	memcpy(out, s, 16);
++}
++
++/* RFC 3394 AES key unwrap: in = n + 1 64-bit blocks; out = n blocks; 0 if the integrity check passes */
++static int
++wf_aes_unwrap(const uint8_t *kek, const uint8_t *in, uint32_t inlen, uint8_t *out)
++{
++	uint8_t rk[176], a[8], b[16];
++	uint32_t n = inlen / 8u - 1u, i;
++	int j;
++	if (inlen < 24 || (inlen % 8u) != 0) {
++		return -1;
++	}
++	wf_aes_expand(kek, rk);
++	memcpy(a, in, 8);
++	memcpy(out, in + 8, 8u * n);
++	for (j = 5; j >= 0; j--) {
++		for (i = n; i >= 1; i--) {
++			uint64_t t = (uint64_t)n * (uint32_t)j + i;
++			for (int k = 0; k < 8; k++) {
++				a[7 - k] ^= (uint8_t)(t >> (8 * k));
++			}
++			memcpy(b, a, 8);
++			memcpy(b + 8, out + 8u * (i - 1u), 8);
++			wf_aes_decrypt(rk, b, b);
++			memcpy(a, b, 8);
++			memcpy(out + 8u * (i - 1u), b + 8, 8);
++		}
++	}
++	for (i = 0; i < 8; i++) {
++		if (a[i] != 0xa6u) {
++			return -1;
++		}
++	}
++	return 0;
++}
++
++/*
++ * WPA2-PSK supplicant side of the 4-way handshake (0286), as wpa_supplicant
++ * does it for RSN with key descriptor version 2 (HMAC-SHA1-128 MIC, AES key
++ * wrap): msg 1 -> PTK = PRF-384(PMK, "Pairwise key expansion", min(AA, SPA) ||
++ * max(AA, SPA) || min(ANonce, SNonce) || max(ANonce, SNonce)) = KCK | KEK | TK,
++ * msg 2 = our SNonce and RSN element, MIC; msg 3 checked (MIC, ANonce, replay
++ * counter), its key data unwrapped with the KEK for the GTK KDE; msg 4 = MIC.
++ * EAPOL frames start at the EAPOL header (version, type 3, length).
++ */
++#define WF_EK_INFO   5
++#define WF_EK_REPLAY 9
++#define WF_EK_NONCE  17
++#define WF_EK_RSC    65
++#define WF_EK_MIC    81
++#define WF_EK_KDLEN  97
++#define WF_EK_DATA   99
++
++static void
++wf_eapol_mic(const uint8_t *kck, uint8_t *f, uint32_t len)
++{
++	uint8_t h[20];
++	memset(f + WF_EK_MIC, 0, 16);
++	wf_hmac_sha1(kck, 16, f, len, NULL, 0, NULL, 0, h);
++	memcpy(f + WF_EK_MIC, h, 16);
++}
++
++static int
++wf_eapol_check_mic(const uint8_t *kck, const uint8_t *f, uint32_t len)
++{
++	uint8_t c[512], h[20];
++	if (len > sizeof(c)) {
++		return -1;
++	}
++	memcpy(c, f, len);
++	memset(c + WF_EK_MIC, 0, 16);
++	wf_hmac_sha1(kck, 16, c, len, NULL, 0, NULL, 0, h);
++	return memcmp(h, f + WF_EK_MIC, 16) == 0 ? 0 : -1;
++}
++
++/* a key frame: header, descriptor 2, key info, replay counter, nonce, key data; MIC with the KCK; length returned */
++static uint32_t
++wf_eapol_build(uint8_t *f, uint8_t version, uint32_t info, const uint8_t *replay, const uint8_t *nonce,
++    const uint8_t *kd, uint32_t kdl, const uint8_t *kck)
++{
++	uint32_t body = 95u + kdl;
++	memset(f, 0, WF_EK_DATA + kdl);
++	f[0] = version;
++	f[1] = 3;                                                 /* EAPOL-Key */
++	f[2] = (uint8_t)(body >> 8);
++	f[3] = (uint8_t)body;
++	f[4] = 2;                                                 /* RSN key descriptor */
++	f[WF_EK_INFO] = (uint8_t)(info >> 8);
++	f[WF_EK_INFO + 1] = (uint8_t)info;
++	memcpy(f + WF_EK_REPLAY, replay, 8);
++	if (nonce != NULL) {
++		memcpy(f + WF_EK_NONCE, nonce, 32);
++	}
++	f[WF_EK_KDLEN] = (uint8_t)(kdl >> 8);
++	f[WF_EK_KDLEN + 1] = (uint8_t)kdl;
++	if (kdl) {
++		memcpy(f + WF_EK_DATA, kd, kdl);
++	}
++	wf_eapol_mic(kck, f, WF_EK_DATA + kdl);
++	return WF_EK_DATA + kdl;
++}
++
++/* msg 1 -> PTK (48 bytes) and msg 2 (returned length, 0 on error) */
++static uint32_t
++wf_eapol_msg2(const uint8_t *pmk, const uint8_t *aa, const uint8_t *spa, const uint8_t *m1, uint32_t l1,
++    const uint8_t *snonce, const uint8_t *rsnie, uint32_t rsnl, uint8_t *ptk, uint8_t *out)
++{
++	uint8_t d[76];
++	const uint8_t *an;
++	if (l1 < WF_EK_DATA || m1[1] != 3 || m1[4] != 2) {
++		return 0;
++	}
++	an = m1 + WF_EK_NONCE;
++	if (memcmp(aa, spa, 6) < 0) {
++		memcpy(d, aa, 6);
++		memcpy(d + 6, spa, 6);
++	} else {
++		memcpy(d, spa, 6);
++		memcpy(d + 6, aa, 6);
++	}
++	if (memcmp(an, snonce, 32) < 0) {
++		memcpy(d + 12, an, 32);
++		memcpy(d + 44, snonce, 32);
++	} else {
++		memcpy(d + 12, snonce, 32);
++		memcpy(d + 44, an, 32);
++	}
++	wf_prf_sha1(pmk, 32, "Pairwise key expansion", d, sizeof(d), ptk, 48);
++	return wf_eapol_build(out, m1[0], 0x010au, m1 + WF_EK_REPLAY, snonce, rsnie, rsnl, ptk);
++}
++
++/*
++ * msg 3 -> GTK and msg 4. Returns the msg 4 length, or 0 with *why set: 1 not
++ * msg 3, 2 MIC (wrong password?), 3 ANonce, 4 key data, 5 no GTK.
++ */
++static uint32_t
++wf_eapol_msg4(const uint8_t *ptk, const uint8_t *m3, uint32_t l3, const uint8_t *anonce, uint8_t *gtk,
++    uint32_t *gtkl, uint8_t *gtkid, uint8_t *rsc, uint8_t *out, int *why)
++{
++	uint8_t kd[256];
++	uint32_t info, kdl, i;
++	*why = 1;
++	*gtkl = 0;
++	if (l3 < WF_EK_DATA || m3[1] != 3 || m3[4] != 2) {
++		return 0;
++	}
++	info = ((uint32_t)m3[WF_EK_INFO] << 8) | m3[WF_EK_INFO + 1];
++	kdl = ((uint32_t)m3[WF_EK_KDLEN] << 8) | m3[WF_EK_KDLEN + 1];
++	if ((info & 0x01c8u) != 0x01c8u || WF_EK_DATA + kdl > l3) { /* pairwise, install, ack, MIC */
++		return 0;
++	}
++	*why = 2;
++	if (wf_eapol_check_mic(ptk, m3, WF_EK_DATA + kdl) != 0) {
++		return 0;
++	}
++	*why = 3;
++	if (memcmp(m3 + WF_EK_NONCE, anonce, 32) != 0) {
++		return 0;
++	}
++	*why = 4;
++	if (!(info & 0x1000u) || kdl < 24 || kdl > sizeof(kd) + 8 || wf_aes_unwrap(ptk + 16, m3 + WF_EK_DATA, kdl, kd) != 0) {
++		return 0;
++	}
++	*why = 5;
++	for (i = 0; i + 2 <= kdl - 8; ) {
++		uint32_t id = kd[i], l = kd[i + 1];
++		if (id == 0xdd && l == 0) {
++			break;                                            /* padding */
++		}
++		if (i + 2 + l > kdl - 8) {
++			break;
++		}
++		if (id == 0xdd && l >= 6 + 16 && kd[i + 2] == 0 && kd[i + 3] == 0x0f && kd[i + 4] == 0xac && kd[i + 5] == 1) {
++			*gtkid = kd[i + 6] & 3u;
++			*gtkl = MIN(l - 6u, 32u);
++			memcpy(gtk, kd + i + 8, *gtkl);
++		}
++		i += 2 + l;
++	}
++	memcpy(rsc, m3 + WF_EK_RSC, 8);
++	memset(kd, 0, sizeof(kd));
++	if (*gtkl == 0) {
++		return 0;
++	}
++	*why = 0;
++	return wf_eapol_build(out, m3[0], 0x030au, m3 + WF_EK_REPLAY, NULL, NULL, 0, ptk);
++}
++
++/* an EAPOL frame to the AP: an 802.3 frame on the command ring with gen4m's
++ * security-frame TXD (nic_txd_v2_compose_security_frame): WTBL of the AP,
++ * non-802.11 header (Ethernet II), MCU queue 1, the BSS's lowest basic rate */
++static int
++wf_send_eapol(const uint8_t *e, uint32_t el, const uint8_t *da, const uint8_t *sa, uint16_t rate, uint8_t pid)
++{
++	static uint8_t pkt[WF_CMDBUF];                            /* only the Wi-Fi thread sends */
++	uint32_t dw[8], len = 32u + 14u + el;
++	if (len > sizeof(pkt)) {
++		return -1;
++	}
++	memset(dw, 0, sizeof(dw));
++	dw[0] = len | (10u << 16) | (2u << 23) | (1u << 25);     /* bytes, ether-type offset (12 + 8) / 2, format command, MCU queue 1 */
++	dw[1] = WF_AP_WIDX | (1u << 15) | (1u << 31);            /* WTBL, non-802.11 header, Ethernet II, long format */
++	dw[2] = (30u << 16) | (1u << 31);                        /* 2 s lifetime, fixed rate */
++	dw[3] = 30u << 11;
++	dw[5] = pid | (1u << 9);
++	dw[6] = (uint32_t)rate << 16;
++	memcpy(pkt, dw, 32);
++	memcpy(pkt + 32, da, 6);
++	memcpy(pkt + 38, sa, 6);
++	pkt[44] = 0x88;
++	pkt[45] = 0x8e;
++	memcpy(pkt + 46, e, el);
++	wf_cmd_quiet = 1;
++	int r = wf_cmd_send(pkt, len);
++	wf_cmd_quiet = 0;
++	printf("SWEET WIFI: sent EAPOL-Key frame (%u bytes, PID %u)%s\n", el, pid, r == 0 ? "" : ": NOT TAKEN");
++	return r;
++}
++
++/* CMD_ID_ADD_REMOVE_KEY (0x07, CMD_802_11_KEY, 64 bytes) as wlanoidSetAddKey fills it for a station */
++static int
++wf_add_key(int pairwise, uint8_t keyid, const uint8_t *key, uint32_t klen, const uint8_t *rsc, uint8_t widx,
++    const uint8_t *peer)
++{
++	uint8_t *c = wf_cmdpl, seq;
++	memset(c, 0, 64);
++	c[0] = 1;                                                 /* add */
++	c[1] = pairwise ? 1 : 0;                                  /* TX key */
++	c[2] = pairwise ? 1 : 0;                                  /* pairwise key */
++	memcpy(c + 4, peer, 6);
++	c[11] = 4;                                                /* CIPHER_SUITE_CCMP */
++	c[12] = keyid;
++	c[13] = (uint8_t)klen;
++	c[14] = widx;
++	memcpy(c + 16, key, MIN(klen, 32u));
++	if (rsc != NULL) {
++		memcpy(c + 48, rsc, 8);
++	}
++	wf_cmd_quiet = 1;
++	int r = wf_send_cmd(0x07, 1, c, 64, &seq);
++	wf_cmd_quiet = 0;
++	memset(c, 0, 64);
++	printf("SWEET WIFI: %s key installed (key ID %u, %u bytes, WTBL %u)%s\n", pairwise ? "pairwise" : "group", keyid, klen, widx,
++	    r == 0 ? "" : ": NOT TAKEN");
++	return r;
++}
++
++/*
++ * the WPA2-PSK 4-way handshake (0286) with wf_eapol_msg2 / wf_eapol_msg4, as
++ * sailfish_wlan.c's wl_4way does it: msg 1 -> msg 2; msg 3 checked -> msg 4,
++ * then the PTK (WTBL of the AP, key ID 0) and the GTK (the BSS broadcast
++ * entry, its key ID and RSC) are installed. 0 when done.
++ */
++static int
++wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8_t *pmk, const uint8_t *rsnie,
++    uint32_t rsnl, uint16_t rate, uint8_t *pid)
++{
++	static uint8_t m[512], out[256];
++	uint8_t ptk[48], snonce[32], anonce[32], gtk[32], gid = 0, rsc[8];
++	uint32_t gl = 0, l, n, info;
++	int have_ptk = 0, done = -1, why = 0;
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++
++	read_random(snonce, sizeof(snonce));
++	while (done != 0 && ns < 10000000000ULL && wf_js.deauth < 0) {
++		if (wf_js.eapol_ready < 0) {
++			wf_join_pump(evt, 200, &wf_js.eapol_ready);
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			continue;
++		}
++		n = MIN(wf_js.eapol_len, (uint32_t)sizeof(m));
++		memcpy(m, wf_js.eapol_last, n);
++		wf_js.eapol_ready = -1;
++		if (n < WF_EK_DATA || m[1] != 3) {
++			continue;
++		}
++		info = ((uint32_t)m[WF_EK_INFO] << 8) | m[WF_EK_INFO + 1];
++		if ((info & 0x1c8u) == 0x88u) {                       /* msg 1: pairwise, ack, no MIC */
++			memcpy(anonce, m + WF_EK_NONCE, 32);
++			l = wf_eapol_msg2(pmk, bssid, mac, m, n, snonce, rsnie, rsnl, ptk, out);
++			have_ptk = l != 0;
++			printf("SWEET WIFI: WPA2 message 1 of 4 -> message 2%s\n", l ? "" : ": NOT BUILT");
++			if (l) {
++				(void)wf_send_eapol(out, l, bssid, mac, rate, ++*pid);
++			}
++		} else if ((info & 0x1c8u) == 0x1c8u && have_ptk) {   /* msg 3: pairwise, install, ack, MIC */
++			l = wf_eapol_msg4(ptk, m, n, anonce, gtk, &gl, &gid, rsc, out, &why);
++			if (l == 0) {
++				printf("SWEET WIFI: WPA2 message 3 of 4 REJECTED: %s\n", why == 2 ? "MIC wrong: is the password right?" :
++				    why == 3 ? "ANonce changed" : why == 4 ? "key data not readable" : why == 5 ? "no group key" :
++				    "not message 3");
++				if (why == 2) {
++					break;
++				}
++				continue;
++			}
++			printf("SWEET WIFI: WPA2 message 3 of 4 checked (group key ID %u, %u bytes) -> message 4\n", gid, gl);
++			(void)wf_send_eapol(out, l, bssid, mac, rate, ++*pid);
++			wf_join_pump(evt, 50, NULL);
++			done = wf_add_key(1, 0, ptk + 32, 16, NULL, WF_AP_WIDX, bssid);
++			if (done == 0) {
++				done = wf_add_key(0, gid, gtk, gl, rsc, 4, bssid);
++			}
++		} else {
++			printf("SWEET WIFI: EAPOL-Key key info %#x ignored\n", info);
++		}
++	}
++	memset(ptk, 0, sizeof(ptk));
++	memset(gtk, 0, sizeof(gtk));
++	memset(out, 0, sizeof(out));
++	if (done != 0) {
++		printf("SWEET WIFI: WPA2 handshake NOT completed (%s)\n", wf_js.deauth >= 0 ? "the AP deauthenticated us" :
++		    !have_ptk ? "no message 1" : why == 2 ? "wrong password?" : "no message 3");
++	}
++	return done;
++}
++
+ static int
+ wf_join(uint8_t *evt, const uint8_t *mac)
+ {
+ 	static const uint8_t rate_val[14] = {2, 4, 11, 22, 44, 66, 12, 18, 24, 36, 48, 72, 96, 108};
+ 	static const uint8_t rate_code[14] = {0x00, 0x01, 0x02, 0x03, 0, 0, 0x4b, 0x4f, 0x4a, 0x4e, 0x49, 0x4d, 0x48, 0x4c};
+-	uint8_t *conf = NULL, *c = wf_cmdpl, frm[256], seq = 0, pid = 0;
++	uint8_t *conf = NULL, *c = wf_cmdpl, frm[256], seq = 0, pid = 0, pmk[32], rsnie[22];
+ 	uint32_t clen = 0, slen = 0, plen = 0, i, k, group = 0, caps = 0, o;
+-	char ssid[33];
++	char ssid[33], pw[64];
++	int have_pmk = 0;
+ 	int ccmp = 0, psk = 0, rc = -1;
+ 	struct wf_bss *b = NULL;
+ 
+ 	memset(&wf_js, 0, sizeof(wf_js));
+-	wf_js.grant = wf_js.auth = wf_js.assoc = wf_js.deauth = -1;
++	wf_js.grant = wf_js.auth = wf_js.assoc = wf_js.deauth = wf_js.eapol_ready = -1;
+ 	wf_checkpoint("Wi-Fi stage F: join");
+ 	if (wf_file_read(WF_CONF_PATH, &conf, &clen, WF_CONF_MAX) != 0) {
+ 		printf("SWEET WIFI: no %s (line 1: network name, line 2: password): not joining\n", WF_CONF_PATH);
+@@ -4465,9 +5067,18 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 		i++;
+ 	}
+ 	for (i++; i < clen && conf[i] != '\n' && conf[i] != '\r'; i++) {
++		if (plen < sizeof(pw)) {
++			pw[plen] = (char)conf[i];
++		}
+ 		plen++;
+ 	}
++	memset(conf, 0, clen);
+ 	kfree_data(conf, WF_CONF_MAX);
++	if (plen >= 8 && plen <= 63) {
++		wf_pbkdf2_sha1((const uint8_t *)pw, plen, (const uint8_t *)ssid, slen, pmk);   /* 0286 */
++		have_pmk = 1;
++	}
++	memset(pw, 0, sizeof(pw));
+ 	printf("SWEET WIFI: join \"%s\" (password %u characters%s)\n", ssid, plen, plen >= 8 && plen <= 63 ? "" : ": not a WPA2 password");
+ 	for (k = 0; k < wf_nbss; k++) {
+ 		struct wf_bss *t = &wf_bss_tab[k];
+@@ -4478,13 +5089,13 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	}
+ 	if (b == NULL) {
+ 		printf("SWEET WIFI: \"%s\" was not heard in the scan\n", ssid);
+-		return -1;
++		goto out_early;
+ 	}
+ 	uint8_t band = b->ch <= 14 ? 1 : 2;
+ 	if (b->rsn_len == 0 || wf_rsn_parse(b->rsn_ie, b->rsn_len, &group, &ccmp, &psk, &caps) != 0) {
+ 		printf("SWEET WIFI: %02x:%02x:%02x:%02x:%02x:%02x has no usable RSN element: only WPA2 networks are supported\n",
+ 		    b->bssid[0], b->bssid[1], b->bssid[2], b->bssid[3], b->bssid[4], b->bssid[5]);
+-		return -1;
++		goto out_early;
+ 	}
+ 	/* rates: bitmaps as gen4m keeps them (RATE_SET_BIT_*), the lowest basic one for management frames */
+ 	uint16_t oprates = 0, basic = 0, mrate = band == 1 ? 0x00 : 0x4b;
+@@ -4514,7 +5125,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	if (!ccmp || !psk || (caps & 0x40u) || (group != 0x000fac04u && group != 0x000fac02u)) {
+ 		printf("SWEET WIFI: this network needs %s: not supported yet\n", (caps & 0x40u) ? "protected management frames" :
+ 		    !psk ? "something other than a WPA2 password (WPA3 only? enterprise?)" : "a cipher other than CCMP");
+-		return -1;
++		goto out_early;
+ 	}
+ 	memcpy(wf_js.bssid, b->bssid, 6);
+ 
+@@ -4522,7 +5133,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	memset(c, 0, 68);
+ 	c[0] = 0x0b;
+ 	if (wf_e_cmd(evt, 0x0a, c, 68, "RX filter", 100, 4) != 0) {
+-		return -1;
++		goto out_early;
+ 	}
+ 
+ 	/* 2. STA record for the AP, state 1 */
+@@ -4542,7 +5153,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	c[92] = c[93] = 64;                                       /* BA sizes */
+ 	c[128] = c[129] = 1;                                      /* A-MSDU in A-MPDU */
+ 	if (wf_e_cmd(evt, 0x13, c, 200, "STA record (state 1)", 100, 4) != 0) {
+-		return -1;
++		goto out_early;
+ 	}
+ 
+ 	/* 3. channel */
+@@ -4554,7 +5165,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	o = 4000;
+ 	memcpy(c + 12, &o, 4);
+ 	if (wf_send_cmd(0x1c, 1, c, 24, &seq) != 0) {
+-		return -1;
++		goto out_early;
+ 	}
+ 	wf_join_pump(evt, 2000, &wf_js.grant);
+ 	if (wf_js.grant != 0) {
+@@ -4606,16 +5217,17 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	}
+ 	{
+ 		static const uint8_t rsn_tail[] = {1, 0, 0x00, 0x0f, 0xac, 0x04, 1, 0, 0x00, 0x0f, 0xac, 0x02, 0, 0};
+-		frm[o++] = 48;
+-		frm[o++] = 20;
+-		frm[o++] = 1;
+-		frm[o++] = 0;
+-		frm[o++] = (uint8_t)(group >> 24);
+-		frm[o++] = (uint8_t)(group >> 16);
+-		frm[o++] = (uint8_t)(group >> 8);
+-		frm[o++] = (uint8_t)group;
+-		memcpy(frm + o, rsn_tail, sizeof(rsn_tail));
+-		o += sizeof(rsn_tail);
++		rsnie[0] = 48;
++		rsnie[1] = 20;
++		rsnie[2] = 1;
++		rsnie[3] = 0;
++		rsnie[4] = (uint8_t)(group >> 24);
++		rsnie[5] = (uint8_t)(group >> 16);
++		rsnie[6] = (uint8_t)(group >> 8);
++		rsnie[7] = (uint8_t)group;
++		memcpy(rsnie + 8, rsn_tail, sizeof(rsn_tail));
++		memcpy(frm + o, rsnie, sizeof(rsnie));
++		o += sizeof(rsnie);
+ 	}
+ 	for (k = 0; k < 3 && wf_js.assoc < 0 && wf_js.deauth < 0; k++) {
+ 		if (wf_send_mgmt(frm, o, mrate, ++pid) != 0) {
+@@ -4684,11 +5296,18 @@ release:
+ 	c[10] = 4;
+ 	(void)wf_send_cmd(0x1c, 1, c, 24, &seq);
+ 	if (rc == 0) {
+-		wf_join_pump(evt, 5000, &wf_js.deauth);
++		if (!have_pmk) {
++			wf_join_pump(evt, 5000, &wf_js.deauth);
++		} else if (wf_handshake(evt, b->bssid, mac, pmk, rsnie, sizeof(rsnie), mrate, &pid) == 0) {
++			printf("SWEET WIFI: CONNECTED to \"%s\" with WPA2: keys installed; watching the network for 15 s\n", ssid);
++			wf_js.data = 0;
++			wf_join_pump(evt, 15000, &wf_js.deauth);
++			printf("SWEET WIFI: %u data frames received while connected\n", wf_js.data);
++		}
+ 		if (wf_js.eapol1_len) {
+ 			wf_hexdump("first EAPOL-Key message", wf_js.eapol1, wf_js.eapol1_len);
+ 		}
+-		/* no WPA2 keys yet (0286): leave politely */
++		/* no data path yet (0287): leave politely */
+ 		memset(frm, 0, 26);
+ 		frm[0] = 0xc0;
+ 		memcpy(frm + 4, b->bssid, 6);
+@@ -4698,11 +5317,15 @@ release:
+ 		(void)wf_send_mgmt(frm, 26, mrate, ++pid);
+ 		wf_join_pump(evt, 300, NULL);
+ 	}
++	memset(pmk, 0, sizeof(pmk));
+ 	printf("SWEET WIFI: stage F %s: channel %s, authentication %d, association %d (ID %u), %u EAPOL frames, %u other data frames, "
+ 	    "%u management frames from the AP, %u TX done, %u other events, %u sleepy notifications%s\n", rc == 0 ? "done" : "FAILED",
+ 	    wf_js.grant == 0 ? "granted" : "not granted", wf_js.auth, wf_js.assoc, wf_js.aid, wf_js.eapol, wf_js.data, wf_js.mgmt,
+ 	    wf_js.txdone, wf_js.events, wf_js.sleepy, wf_js.deauth >= 0 ? ", then deauthenticated by the AP" : "");
+ 	return rc;
++out_early:
++	memset(pmk, 0, sizeof(pmk));
++	return -1;
+ }
+ 
+ static int
