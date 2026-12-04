@@ -1,0 +1,154 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 4169df4..eb2e84f 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -3319,13 +3319,13 @@ wf_cmd_send(const uint8_t *pkt, uint32_t len)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	uint32_t nc = (c + 1) % WF_TXN;
+ 	wf_wr(r + 8, nc);
+-	for (i = 0; i < 10000 && wf_rd(r + 12) != nc; i++) {
++	for (i = 0; i < 50000 && wf_rd(r + 12) != nc; i++) {
+ 		delay(100);
+ 	}
+ 	uint32_t didx = wf_rd(r + 12), dw1 = wf_prd(d + 4);
+-	if (!wf_cmd_quiet || didx != nc) {
+-		printf("SWEET WIFI: command %#x, %u bytes on TX15: cpu %u -> %u, dma %u, descriptor %#x%s\n", pkt[36], len, c,
+-		    nc, didx, dw1, didx == nc ? "" : ": NOT TAKEN by the DMA");
++	if (!wf_cmd_quiet || didx != nc || i >= 1000) {
++		printf("SWEET WIFI: command %#x, %u bytes on TX15: cpu %u -> %u, dma %u, descriptor %#x, taken after %u ms%s\n",
++		    pkt[36], len, c, nc, didx, dw1, i / 10, didx == nc ? "" : ": NOT TAKEN by the DMA in 5 s");
+ 	}
+ 	if (didx != nc) {
+ 		wf_dma_regs("command stuck");
+@@ -3894,16 +3894,39 @@ wf_drain_events(uint8_t *evt, int ms, const char *what, int dumps)
+ 		n = wf_evt_recv(evt, WF_RXLEN, 10);
+ 		if (n >= 34 && evt[28] == 0x07) {
+ 			sleepy++;
+-		} else if (n >= 0 && ++other <= dumps) {
++		} else if (n >= 0 && ++other <= (dumps < 0 ? 8 : dumps)) {
+ 			wf_hexdump(what, evt, (uint32_t)n);
+ 		}
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 	}
+-	printf("SWEET WIFI: after %s: %d events, %d sleepy notifications\n", what, other, sleepy);
++	if (dumps >= 0 || other > 0) {
++		printf("SWEET WIFI: after %s: %d events, %d sleepy notifications\n", what, other, sleepy);
++	}
++}
++
++/*
++ * a stage E command (set): sent, then the events of the next ms read (dumped;
++ * sleepy ones counted; `dumps` < 0: no summary unless an event came). If the
++ * DMA does not take it, the MCU state and the pending events are logged (0282).
++ */
++static int
++wf_e_cmd(uint8_t *evt, uint8_t cid, const uint8_t *pl, uint32_t len, const char *what, int ms, int dumps)
++{
++	uint8_t seq;
++	if (wf_send_cmd(cid, 1, pl, len, &seq) != 0) {
++		wf_mcu_state(what);
++		wf_drain_events(evt, 500, what, 16);
++		wf_mcu_state(what);
++		return -1;
++	}
++	if (ms > 0) {
++		wf_drain_events(evt, ms, what, dumps);
++	}
++	return 0;
+ }
+ 
+ static int
+-wf_scan(void)
++wf_scan(uint32_t variant)
+ {
+ 	static const uint8_t ch5[] = {36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132,
+ 		                      136, 140, 144, 149, 153, 157, 161, 165};
+@@ -3936,10 +3959,14 @@ wf_scan(void)
+ 		goto out;
+ 	}
+ 
+-	/* 1. basic config */
++	/* 1. basic config (0282: the events before and after each command are read, see wf_e_cmd) */
+ 	wf_checkpoint("Wi-Fi stage E: basic config, domain, NVRAM");
++	printf("SWEET WIFI: stage E variant %u: domain %s, NVRAM %s\n", variant, (variant & 1u) ? "SKIPPED" : "sent",
++	    (variant & 2u) ? "SKIPPED" : "sent");
++	wf_mcu_state("before stage E");
++	wf_drain_events(evt, 200, "the wait before stage E", 4);
+ 	memset(cmd, 0, 12);
+-	if (wf_send_cmd(0x02, 1, cmd, 12, &seq) != 0) {
++	if (wf_e_cmd(evt, 0x02, cmd, 12, "basic config", 200, 8) != 0) {
+ 		goto out;
+ 	}
+ 
+@@ -3961,7 +3988,7 @@ wf_scan(void)
+ 		memcpy(cmd + 12 + 8 * k, &chn, 2);
+ 		memcpy(cmd + 12 + 8 * k + 4, &fl, 4);
+ 	}
+-	if (wf_send_cmd(0x0f, 1, cmd, 12 + 8 * k, &seq) != 0) {
++	if (!(variant & 1u) && wf_e_cmd(evt, 0x0f, cmd, 12 + 8 * k, "domain", 200, 8) != 0) {
+ 		goto out;
+ 	}
+ 
+@@ -3969,7 +3996,7 @@ wf_scan(void)
+ 	wf_cmd_quiet = 1;
+ 	start = 0;
+ 	off = 256;
+-	for (;;) {
++	for (; !(variant & 2u);) {
+ 		if (off + 3 > nvlen) {
+ 			break;
+ 		}
+@@ -3981,7 +4008,9 @@ wf_scan(void)
+ 		}
+ 		memset(cmd, 0, sizeof(wf_cmdpl));
+ 		memcpy(cmd, nv + start, end - start);
+-		if (wf_send_cmd(0x48, 1, cmd, sizeof(wf_cmdpl), &seq) != 0) {
++		char what[32];
++		snprintf(what, sizeof(what), "NVRAM %u (tag %#x)", nfrag + 1, nv[off]);
++		if (wf_e_cmd(evt, 0x48, cmd, sizeof(wf_cmdpl), what, 20, -1) != 0) {
+ 			wf_cmd_quiet = 0;
+ 			goto out;
+ 		}
+@@ -4001,10 +4030,9 @@ wf_scan(void)
+ 	cmd[1] = 1;                                               /* active */
+ 	memcpy(cmd + 4, mac, 6);
+ 	cmd[10] = 4;                                              /* broadcast/multicast WTBL entry */
+-	if (wf_send_cmd(0x11, 1, cmd, 12, &seq) != 0) {
++	if (wf_e_cmd(evt, 0x11, cmd, 12, "BSS activation", 200, 8) != 0) {
+ 		goto out;
+ 	}
+-	wf_drain_events(evt, 100, "BSS activation", 4);
+ 
+ 	/* 5. scan */
+ 	wf_checkpoint("scan");
+@@ -4121,7 +4149,7 @@ wf_thread(void *arg, __unused wait_result_t wr)
+ {
+ 	uint32_t stage = (uint32_t)(uintptr_t)arg;
+ 	if (wf_conninfra_on(stage >= 2) == 0 && (stage < 3 || wf_mcu_on(stage >= 4) == 0) &&
+-	    (stage < 4 || wf_fw_on(stage >= 5) == 0) && (stage < 5 || wf_scan() == 0)) {
++	    (stage < 4 || wf_fw_on(stage >= 5) == 0) && (stage < 5 || wf_scan(stage - 5) == 0)) {
+ 		wf_up = (int)stage;
+ 	} else {
+ 		wf_up = -1;
+@@ -4137,7 +4165,7 @@ wp210_wifi(uint32_t stage)
+ 	if (wp210_gpio == 0 || wp210_pmif == 0) {
+ 		return ENXIO;
+ 	}
+-	if (stage < 1 || stage > 5) {
++	if (stage < 1 || stage > 8) {                         /* 6, 7, 8 (0282): stage E without domain / NVRAM / both */
+ 		return EINVAL;
+ 	}
+ 	if (wf_busy) {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e2946ba..635e7d6 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1706,7 +1706,7 @@ sweet_ctl_write(struct uio *uio)
+ 		return sweet_slot_update(arg <= 2 ? (int)arg : 0);
+ 	}
+ 	if (wl == 4 && strncmp(p, "wifi", 4) == 0) {
+-		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan */
++		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both */
+ 		return wp210_wifi(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
