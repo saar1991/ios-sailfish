@@ -1854,3 +1854,10 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Groups follow in the order 4 (16 bytes), 1 (16), 2 (8), 3 (8, P-RXV), 5 (72, C-RXV).
   - RCPI0/1 = group 3 word 1 bits 7:0 / 15:8 (255 = none). dBm = min(RCPI, 220)/2 - 110.
 - Implementation: `wf_scan()`. Stage D keeps driver own when E follows; `wf_send_cmd` uses a 2 KiB static buffer; `wf_ring_recv(ring, ...)` covers any RX ring; `wf_drain_events` is time-bounded (the firmware keeps sending sleepy notifications). Beacons and probe responses go into a 48-entry table (BSSID, SSID, channel from the DS IE, best RSSI, privacy, RSN), logged strongest first. Own back at the end.
+- **0281 first boot:** the image built as "0281" held an older kernel (stale zip), so `wifi 5` got EINVAL with no log line; dash prints any refused write as "I/O error". Fixed by re-downloading.
+- **0281 result (log 8f1bdcf4):** stages A-D as before (NIC capability again, MAC 0). Stage E: NVRAM read (MAC 30:56:84:4f:b7:5a); basic config (0x02, index 2) and domain V2 (0x0f, index 3) taken; NVRAM fragments 1-2 (indexes 4-5) taken; **fragment 3 (index 6, tag 0x02) NOT taken within 1 s**.
+  - WFDMA at the stall: GLO_CFG 0x5430bc75 (TX not busy), INT_STA 0x8000004, TX15 cpu 7 / dma 6, RX2 cpu 21 / dma 24 (2 events unread).
+  - Reading: the firmware stopped taking commands (its command buffers full: busy, or crashed on basic config, domain or NVRAM), not a malformed packet. Struct layouts re-checked against gen4m: basic config 12 bytes, domain V2 12 + 8n, NVRAM fragment 1500 (the FW WFDMA buffer is 1600), BSS activate 12.
+## 0282: stage E diagnostics (xnu run 47295882337)
+- Command DMA wait raised to 5 s, and the take time is logged when slow. Every stage E command goes through `wf_e_cmd`: events read for 200 ms after basic config, domain and activation, 20 ms after each NVRAM fragment, all dumped. On a stall: MCU PC/LP before and after, plus up to 16 pending events. MCU state and events are also logged before stage E.
+- `wifi 6` skips the domain, `wifi 7` the NVRAM, `wifi 8` both (bisection by reboot, no rebuild).
