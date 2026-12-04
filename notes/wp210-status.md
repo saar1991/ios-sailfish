@@ -1870,3 +1870,29 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Country = NVRAM aucCountryCode (0), so the default entries: passive arSupportedRegDomains_Passive[1] = {81,2G4,5,1,0} {82,2G4,5,14,0} {115,5G,20,36,0} {118,5G,20,52,4} {121,5G,20,100,12} {125,5G,20,149,0} {131,6G,20,1,0}; domain = last arSupportedRegDomains entry = {81,2G4,5,1,13} {115,5G,20,36,4} {118,5G,20,52,4} {121,5G,20,100,12} {125,5G,20,149,5} {131,6G,20,1,59} {0}.
 ## 0283: V1 domain (xnu run 47322012132)
 - Two 64-byte CMD_ID_SET_DOMAIN_INFO as above. Scan-done wait raised to 40 s (the default domain includes 59 6 GHz channels).
+- **0282 `wifi 6` (domain skipped; log deecb24b): everything else works, but the radio hears nothing.**
+  - Basic config, NVRAM (22 commands, tags end at 0x12af), BSS activation and SCAN_REQ_V2 were all taken.
+  - EVENT_SCAN_DONE after 2523 ms: 56 channels, state 7, **0 beacons** (the firmware's own count). Host saw 0 frames (RX rings 0 0 3 0: only events).
+  - So the radio receives nothing.
+- **Missing step found: the pre-on PHY action.**
+  - soc7_0 with conninfra builds CFG_SUPPORT_PRE_ON_PHY_ACTION=1. wlanDownloadFW calls fw_dl_ops->phyAction = wlanPhyAction after the time sync and before coexpccifon and the RAM download.
+  - With no backup it sends wlanSendPhyAction(TAG_CAL, FORCE_CAL_REQ).
+  - Android's boot pre-cal (conninfra callbacks) does wlanPreCalPwrOn: TAG_NVRAM, 3 TLVs. Then wlanPreCal: FORCE_CAL, 4 TLVs, and backs up the calibration from EMI. Later Wi-Fi ons send USE_BACKUP_REQ.
+  - soc7_0 has downloadBufferBin = NULL (no efuse buffer-mode command) and no coantVFE28En.
+- **PHY action format (chips/common/pre_cal.c, nic_init_cmd_event.h):**
+  - INIT_CMD_ID_PHY_ACTION = 8. Header {u32 magic 0x556789AA, u8 tag count, u8 version 1, u16 length}. TLVs {u16 tag, u16 length}.
+  - Tags: NVRAM 0, CAL 1, COM_FEM 2, LAA 3. CAL = {u8 cmd (1 force, 2 use backup), 3 reserved}.
+  - NVRAM data (wlanGetEpaElnaFromNvram): TLVs 7..9 with headers, from tag 7 to tag 10, plus the tag 21 TLV, padded to 4, max 512. This NVRAM gives 211 + 67 = 278 → 280 bytes.
+  - COM_FEM = {u32 fem id, connfem_epaelna_pin_info {u32 count, 32 × {antsel, fem, polarity}}} = 104 bytes.
+  - LAA = {u32 chip_id, u32 count, 8 × {u16 gpio, u8 wf_mode, u8 md_mode}} = 40 bytes.
+  - Response INIT_EVENT_ID_PHY_ACTION = 5: header, CAL TLV, {u8 event (0x81 force / 0x82 backup), u8 status (0 ok, 1 fail, 2 recal, 3 ePA/eLNA), 2 reserved, u32 EMI address, u32 length, u32 temperature}. 5 s timeout.
+- **FEM:** the live DT connfem@18000000 has 13 part pairs (nofem, wlan7207h/c, wlan7205c, qm42195/qm45197) and **no hwid node**. Stock connfem.ko is loaded without epa_elna_hwid. So hwid 0 → parts nofem/nofem → FEM id 0, no pins. The NVRAM tags 7-9/21 are mostly zero (no ePA/eLNA).
+  - Stock wlan_drv_gen4m_6895.ko has the same wlanSendPhyAction (LAA tag included).
+- **EVENT_SCAN_DONE layout (wsys_cmd_handler_fw.h, 64-channel arrays):**
+  - Header: seq 0, sparse 1-3, done count 4, state 5, version 6, beacons u32 8, PNO 12, listed 16.
+  - Arrays: channel 20, idle u16 84, B&P 212, MDRDY 276.
+  - Then: 2.4G beacons 340, 5G beacons 344, scan time u16 348.
+## 0284: PHY action + scan-done details (xnu run 47324002006; 0283 built ok in 47322012132, but is superseded)
+- wf_fw_on reads WIFI_NVRAM. After the WFDMA init, wf_phy_action sends INIT 8 (452-byte payload, 516-byte packet; wf_send_init_cmd buffer is now 2 KiB) and waits 8 s for INIT event 5. It logs the result, the EMI calibration address and the first words. The download continues either way.
+- wf_scan_done_log prints the per-channel channel:idle/beacons/MDRDY/time.
+- `wifi 9-12` = 5-8 without the PHY action (wf_var bit 2).
