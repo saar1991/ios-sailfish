@@ -1,0 +1,689 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index f996b1e..f236168 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -3158,7 +3158,7 @@ wf_mcu_on(int keep_awake)
+ 
+ static vm_offset_t wf_pool;
+ static uint8_t wf_seq;
+-static uint32_t wf_var;                                     /* 'wifi N', N >= 5: N - 5; bit 0 no domain, 1 no NVRAM, 2 no PHY action */
++static uint32_t wf_var;                                     /* 'wifi N', N >= 5: N - 5; bit 0 no domain, 1 no NVRAM, 2 no PHY action, 3 join (0285) */
+ static const uint8_t wf_txhw[5] = {0, 1, 2, 15, 16};
+ 
+ static inline uint32_t
+@@ -3301,19 +3301,19 @@ wf_dma_init(void)
+ 
+ static int wf_cmd_quiet;                                     /* 0280+: no line per command when set */
+ 
+-/* put a command (len bytes, a multiple of 4) on TX ring 15 and wait (up to 1 s) for the DMA to take it */
++/* put a command or management frame (len bytes; 0285: any length) on TX ring 15 and wait (up to 1 s) for the DMA to take it */
+ static int
+ wf_cmd_send(const uint8_t *pkt, uint32_t len)
+ {
+ 	uint32_t r = WFDMA_TX(WF_CMD_RING), c = wf_rd(r + 8), i;
+-	if (c >= WF_TXN || len > WF_CMDBUF || (len & 3u) != 0) {
++	if (c >= WF_TXN || len > WF_CMDBUF || len < 4) {
+ 		printf("SWEET WIFI: command ring index %u / length %u not usable\n", c, len);
+ 		return -1;
+ 	}
+ 	uint32_t b = WF_CMD_OFF + (c % WF_NCMDBUF) * WF_CMDBUF, d = WF_TXD_OFF(WF_CMD_SLOT) + 16u * c;
+ 	for (i = 0; i < len; i += 4) {
+-		uint32_t w;
+-		memcpy(&w, pkt + i, 4);
++		uint32_t w = 0;
++		memcpy(&w, pkt + i, MIN(4u, len - i));
+ 		wf_pwr(b + i, w);
+ 	}
+ 	wf_pwr(d, WF_POOL_PA + b);
+@@ -3925,6 +3925,10 @@ struct wf_bss {
+ 	int16_t rssi;
+ 	uint16_t frames;
+ 	uint8_t privacy, rsn;
++	uint16_t cap, bint;                                       /* 0285: for the join */
++	uint8_t nrates, rsn_len, dtim, ht, wmm;
++	uint8_t rates[16];                                        /* supported, then extended rates */
++	uint8_t rsn_ie[40];                                       /* RSN element body */
+ };
+ static struct wf_bss wf_bss_tab[WF_MAX_BSS];
+ static unsigned wf_nbss, wf_bss_lost, wf_frames_mgmt, wf_frames_other;
+@@ -3985,6 +3989,7 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
+ 		}
+ 	}
+ 	uint8_t ch = (uint8_t)((dw3 >> 8) & 0xffu), ssid_len = 0, rsn = 0;
++	uint8_t rates[16], nr = 0, rsnb[40], rsnl = 0, dtim = 0, ht = 0, wmm = 0;
+ 	const uint8_t *ssid = NULL, *ie = f + 36;
+ 	uint32_t left = cnt - off - 36;
+ 	while (left >= 2) {
+@@ -3999,6 +4004,18 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
+ 			ch = ie[2];                               /* DS parameter set */
+ 		} else if (id == 48) {
+ 			rsn = 1;
++			rsnl = (uint8_t)MIN(l, 40u);
++			memcpy(rsnb, ie + 2, rsnl);
++		} else if (id == 1 || id == 50) {
++			for (uint32_t j = 0; j < l && nr < 16; j++) {
++				rates[nr++] = ie[2 + j];
++			}
++		} else if (id == 45) {
++			ht = 1;
++		} else if (id == 5 && l >= 2) {
++			dtim = ie[3];
++		} else if (id == 221 && l >= 4 && ie[2] == 0 && ie[3] == 0x50 && ie[4] == 0xf2 && ie[5] == 2) {
++			wmm = 1;
+ 		}
+ 		ie += 2u + l;
+ 		left -= 2u + l;
+@@ -4024,6 +4041,21 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
+ 	b->ch = ch;
+ 	b->privacy = (uint8_t)((f[34] >> 4) & 1u);               /* capability: privacy */
+ 	b->rsn |= rsn;
++	b->cap = (uint16_t)(f[34] | (f[35] << 8));
++	b->bint = (uint16_t)(f[32] | (f[33] << 8));
++	if (nr) {
++		b->nrates = nr;
++		memcpy(b->rates, rates, nr);
++	}
++	if (rsnl) {
++		b->rsn_len = rsnl;
++		memcpy(b->rsn_ie, rsnb, rsnl);
++	}
++	if (dtim) {
++		b->dtim = dtim;
++	}
++	b->ht |= ht;
++	b->wmm |= wmm;
+ 	if (ssid != NULL && ssid_len > 0 && b->ssid_len == 0) {
+ 		memcpy(b->ssid, ssid, ssid_len);
+ 		b->ssid_len = ssid_len;
+@@ -4120,6 +4152,559 @@ wf_scan_done_log(const uint8_t *e, uint32_t n)
+ 	}
+ }
+ 
++/*
++ * Wi-Fi stage F ('wifi 13' = 'wifi 5' + join, 0285): join the network named in
++ * /var/mobile/wifi/wifi.conf (line 1 the network name, line 2 the WPA2
++ * password, used from 0286), as gen4m's AIS and SAA state machines do:
++ *  1. CMD_ID_SET_RX_FILTER (0x0a): directed, multicast and broadcast frames;
++ *  2. CMD_ID_UPDATE_STA_RECORD (0x13) for the AP (cnmStaRecAlloc +
++ *     bssCreateStaRecFromBssDesc): STA record 0, STA_TYPE_LEGACY_AP (0x41),
++ *     WTBL entry 5 (0-3 are BIP, 4 the BSS broadcast entry), state 1, the AP's
++ *     rates, legacy PHY (no HT, so no QoS: 11b/g or 11a), the lowest basic rate
++ *     for management frames;
++ *  3. CMD_ID_CH_PRIVILEGE (0x1c): the AP's channel for 4 s (CH_REQ_TYPE_JOIN),
++ *     granted by EVENT_ID_CH_PRIVILEGE (0x10, status 0);
++ *  4. authentication (open system, sequence 1) and association request (SSID,
++ *     the AP's rate elements, RSN: the AP's group cipher, CCMP, PSK), sent as
++ *     gen4m sends management frames: on the command ring, a long TXD with
++ *     packet format "command", MCU queue 1, the AP's WTBL entry, 802.11 header
++ *     format, the lowest basic rate fixed, TX status to the MCU (nicTxCmd,
++ *     nic_txd_v2_compose, nicTxSetPktLowestFixedRate); EVENT_ID_TX_DONE (0x0f)
++ *     says whether the AP acknowledged them;
++ *  5. on success (aisFsmJoinCompleteAction): CMD_ID_SET_BSS_INFO (0x12) as
++ *     connected, the STA record in state 3 with the association ID, the channel
++ *     released (CMD_ID_CH_PRIVILEGE abort);
++ *  6. the AP then starts the WPA2 handshake: its EAPOL-Key messages are logged
++ *     (0286 answers them); then a deauthentication (reason 3) ends the attempt.
++ */
++#define WF_CONF_PATH   "/private/var/mobile/wifi/wifi.conf"
++#define WF_CONF_MAX    512u
++#define WF_AP_WIDX     5u
++#define WF_LISTEN_INT  10u
++
++struct wf_join_state {
++	uint8_t bssid[6];
++	int grant, auth, assoc, deauth;
++	uint16_t aid;
++	unsigned eapol, data, mgmt, txdone, events, sleepy, other;
++	uint8_t eapol1[128];
++	uint32_t eapol1_len;
++};
++static struct wf_join_state wf_js;
++
++static inline void
++wf_put16(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++/* where the frame starts in an RX packet (after the RXD, the groups DW1 lists
++ * and the header padding): its offset, or 0; *cntp = bytes, *transp = header
++ * translated to 802.3 */
++static uint32_t
++wf_rx_locate(const uint8_t *p, uint32_t n, uint32_t *cntp, int *transp)
++{
++	uint32_t dw0, dw1, dw2, off = 24;
++	if (n < 24) {
++		return 0;
++	}
++	memcpy(&dw0, p, 4);
++	memcpy(&dw1, p + 4, 4);
++	memcpy(&dw2, p + 8, 4);
++	uint32_t cnt = MIN(dw0 & 0xffffu, n), gv = (dw1 >> 11) & 0x1fu;
++	off += (gv & 8u) ? 16u : 0u;
++	off += (gv & 1u) ? 16u : 0u;
++	off += (gv & 2u) ? 8u : 0u;
++	off += (gv & 4u) ? 8u : 0u;
++	off += (gv & 16u) ? 72u : 0u;
++	off += ((dw2 >> 14) & 3u) * 2u;
++	if (off >= cnt) {
++		return 0;
++	}
++	*cntp = cnt;
++	*transp = (dw2 & (1u << 13)) != 0;
++	return off;
++}
++
++/* an EAPOL frame from the AP (after the LLC/SNAP or the 802.3 header) */
++static void
++wf_join_eapol(const uint8_t *e, uint32_t len)
++{
++	wf_js.eapol++;
++	if (len < 99) {
++		wf_hexdump("short EAPOL frame", e, len);
++		return;
++	}
++	uint32_t ki = ((uint32_t)e[5] << 8) | e[6], kdl = ((uint32_t)e[97] << 8) | e[98];
++	printf("SWEET WIFI: EAPOL from the AP (%u bytes): version %u, type %u, descriptor %u, key info %#x (version %u%s%s%s%s%s), "
++	    "replay counter %02x%02x%02x%02x%02x%02x%02x%02x, nonce %02x%02x%02x%02x..., key data %u bytes\n", len, e[0], e[1], e[4], ki,
++	    ki & 7u, (ki & 8u) ? ", pairwise" : ", group", (ki & 0x40u) ? ", install" : "", (ki & 0x80u) ? ", ack" : "",
++	    (ki & 0x100u) ? ", MIC" : "", (ki & 0x200u) ? ", secure" : "", e[9], e[10], e[11], e[12], e[13], e[14], e[15], e[16],
++	    e[17], e[18], e[19], e[20], kdl);
++	if (wf_js.eapol1_len == 0) {
++		wf_js.eapol1_len = MIN(len, (uint32_t)sizeof(wf_js.eapol1));
++		memcpy(wf_js.eapol1, e, wf_js.eapol1_len);
++	}
++}
++
++/* one RX packet while joining: events and frames */
++static void
++wf_join_rx(const uint8_t *p, uint32_t n)
++{
++	uint32_t dw0, cnt = 0, off;
++	int trans = 0;
++	if (n < 8) {
++		return;
++	}
++	memcpy(&dw0, p, 4);
++	uint32_t pt = dw0 >> 27, sw = (dw0 >> 16) & 0x380fu;
++	if (pt == 7 && sw == 0x3800) {
++		const uint8_t *e = p + 36;
++		uint8_t eid = n >= 34 ? p[28] : 0;
++		if (eid == 0x07) {
++			wf_js.sleepy++;
++		} else if (eid == 0x10 && n >= 36 + 16) {                  /* EVENT_ID_CH_PRIVILEGE */
++			uint32_t gi;
++			memcpy(&gi, e + 12, 4);
++			printf("SWEET WIFI: channel %s (status %u): BSS %u token %u, channel %u, band %u, width %u, type %u, for %u ms\n",
++			    e[2] == 0 ? "GRANTED" : "NOT granted", e[2], e[0], e[1], e[3], e[5], e[6], e[9], gi);
++			wf_js.grant = e[2];
++		} else if (eid == 0x0f && n >= 36 + 8) {                   /* EVENT_ID_TX_DONE */
++			uint16_t sn, rate;
++			memcpy(&sn, e + 2, 2);
++			memcpy(&rate, e + 6, 2);
++			printf("SWEET WIFI: TX done: PID %u, status %u (%s), WTBL %u, %u tries, sequence %u, rate %#x\n", e[0], e[1],
++			    e[1] == 0 ? "acknowledged" : "NOT acknowledged", e[4], e[5], sn, rate);
++			wf_js.txdone++;
++		} else if (eid == 0x0c) {
++			wf_hexdump("STA record activated (event 0xc)", p, n);
++		} else if (++wf_js.events <= 16) {
++			wf_hexdump("event while joining", p, n);
++		}
++		return;
++	}
++	if (!(pt == 2 || (pt == 7 && sw == 0x3801))) {
++		if (++wf_js.other <= 4) {
++			wf_hexdump("other RX packet while joining", p, MIN(n, 96u));
++		}
++		return;
++	}
++	off = wf_rx_locate(p, n, &cnt, &trans);
++	if (off == 0) {
++		return;
++	}
++	const uint8_t *f = p + off;
++	uint32_t fl = cnt - off;
++	if (trans) {                                                   /* 802.3: DA, SA, type */
++		if (fl >= 14 && f[12] == 0x88 && f[13] == 0x8e) {
++			wf_join_eapol(f + 14, fl - 14);
++		} else if (++wf_js.data <= 4) {
++			wf_hexdump("data frame (802.3)", f, MIN(fl, 64u));
++		}
++		return;
++	}
++	if (fl < 24) {
++		return;
++	}
++	uint8_t type = (f[0] >> 2) & 3u, sub = (f[0] >> 4) & 0xfu;
++	if (type == 0) {
++		if (sub == 8 || sub == 5 || memcmp(f + 10, wf_js.bssid, 6) != 0) {
++			return;                                            /* beacons, probe responses, other senders */
++		}
++		wf_js.mgmt++;
++		if (sub == 0xb && fl >= 30) {
++			uint32_t alg = f[24] | ((uint32_t)f[25] << 8), seq = f[26] | ((uint32_t)f[27] << 8);
++			uint32_t st = f[28] | ((uint32_t)f[29] << 8);
++			printf("SWEET WIFI: authentication response: algorithm %u, sequence %u, status %u (%s)\n", alg, seq, st,
++			    st == 0 ? "success" : "REFUSED");
++			if (seq == 2) {
++				wf_js.auth = (int)st;
++			}
++		} else if ((sub == 1 || sub == 3) && fl >= 30) {
++			uint32_t cap = f[24] | ((uint32_t)f[25] << 8), st = f[26] | ((uint32_t)f[27] << 8);
++			uint32_t aid = (f[28] | ((uint32_t)f[29] << 8)) & 0x3fffu;
++			printf("SWEET WIFI: association response: status %u (%s), association ID %u, capabilities %#x, %u bytes of elements\n",
++			    st, st == 0 ? "success" : "REFUSED", aid, cap, fl - 30);
++			wf_hexdump("association response", f, MIN(fl, 96u));
++			wf_js.aid = (uint16_t)aid;
++			wf_js.assoc = (int)st;
++		} else if ((sub == 0xc || sub == 0xa) && fl >= 26) {
++			uint32_t r = f[24] | ((uint32_t)f[25] << 8);
++			printf("SWEET WIFI: %s by the AP: reason %u\n", sub == 0xc ? "DEAUTHENTICATED" : "DISASSOCIATED", r);
++			wf_js.deauth = (int)r;
++		} else {
++			wf_hexdump("management frame from the AP", f, MIN(fl, 64u));
++		}
++		return;
++	}
++	if (type == 2) {
++		uint32_t h = 24u + ((sub & 8u) ? 2u : 0u) + (((sub & 8u) && (f[1] & 0x80u)) ? 4u : 0u);
++		if (fl >= h + 8 && f[h] == 0xaa && f[h + 1] == 0xaa && f[h + 2] == 3 && f[h + 6] == 0x88 && f[h + 7] == 0x8e) {
++			wf_join_eapol(f + h + 8, fl - h - 8);
++		} else if (++wf_js.data <= 4) {
++			wf_hexdump("data frame (802.11)", f, MIN(fl, 64u));
++		}
++	}
++}
++
++/* RX while joining for up to ms, or until *flag >= 0 */
++static void
++wf_join_pump(uint8_t *evt, int ms, const int *flag)
++{
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	while (ns / 1000000ULL < (uint64_t)ms) {
++		int got = 0;
++		for (uint32_t ring = 0; ring < 4; ring++) {
++			int n = wf_ring_recv(ring, evt, WF_RXLEN, 0);
++			if (n >= 0) {
++				got = 1;
++				wf_join_rx(evt, MIN((uint32_t)n, WF_RXLEN));
++			}
++		}
++		if (flag != NULL && *flag >= 0) {
++			return;
++		}
++		if (!got) {
++			delay(1000);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	}
++}
++
++/* a management frame on the command ring (see the comment above) */
++static int
++wf_send_mgmt(const uint8_t *frm, uint32_t flen, uint16_t rate, uint8_t pid)
++{
++	static uint8_t pkt[WF_CMDBUF];                            /* only the Wi-Fi thread sends */
++	uint32_t dw[8], len = 32u + flen, sub = (frm[0] >> 4) & 0xfu, type = (frm[0] >> 2) & 3u;
++	if (len > sizeof(pkt)) {
++		return -1;
++	}
++	memset(dw, 0, sizeof(dw));
++	dw[0] = len | (16u << 16) | (2u << 23) | (1u << 25);     /* bytes, ether-type offset (8 + 24) / 2, format command, MCU queue 1 */
++	dw[1] = WF_AP_WIDX | (1u << 10) | (12u << 11) | (2u << 16) | (1u << 31); /* WTBL, VTA, header 12 words, 802.11, long */
++	dw[2] = sub | (type << 4) | (30u << 16) | (1u << 31);   /* subtype, type, 2 s lifetime (64 TU units), fixed rate */
++	dw[3] = 30u << 11;                                        /* 30 transmissions */
++	dw[5] = pid | (1u << 9);                                  /* PID, TX status to the MCU */
++	dw[6] = (uint32_t)rate << 16;                             /* fixed rate code, antenna WF0 */
++	dw[7] = (sub << 16) | (type << 20);
++	memcpy(pkt, dw, 32);
++	memcpy(pkt + 32, frm, flen);
++	wf_cmd_quiet = 1;
++	int r = wf_cmd_send(pkt, len);
++	wf_cmd_quiet = 0;
++	printf("SWEET WIFI: sent %s frame (%u bytes, PID %u, rate %#x)%s\n", type == 0 && sub == 0xb ? "authentication" :
++	    type == 0 && sub == 0 ? "association request" : type == 0 && sub == 0xc ? "deauthentication" : "management",
++	    flen, pid, rate, r == 0 ? "" : ": NOT TAKEN");
++	return r;
++}
++
++/* RSN element body: version, group suite, pairwise suites, AKM suites, capabilities */
++static int
++wf_rsn_parse(const uint8_t *r, uint32_t l, uint32_t *group, int *ccmp, int *psk, uint32_t *caps)
++{
++	uint32_t o = 2, k, cnt;
++	*group = 0;
++	*ccmp = *psk = 0;
++	*caps = 0;
++	if (l < 8 || r[0] != 1 || r[1] != 0) {
++		return -1;
++	}
++	*group = ((uint32_t)r[2] << 24) | ((uint32_t)r[3] << 16) | ((uint32_t)r[4] << 8) | r[5];
++	o = 6;
++	if (o + 2 > l) {
++		return 0;
++	}
++	cnt = r[o] | ((uint32_t)r[o + 1] << 8);
++	o += 2;
++	for (k = 0; k < cnt && o + 4 <= l; k++, o += 4) {
++		if (r[o] == 0 && r[o + 1] == 0x0f && r[o + 2] == 0xac && r[o + 3] == 4) {
++			*ccmp = 1;
++		}
++	}
++	if (o + 2 > l) {
++		return 0;
++	}
++	cnt = r[o] | ((uint32_t)r[o + 1] << 8);
++	o += 2;
++	for (k = 0; k < cnt && o + 4 <= l; k++, o += 4) {
++		if (r[o] == 0 && r[o + 1] == 0x0f && r[o + 2] == 0xac && r[o + 3] == 2) {
++			*psk = 1;
++		}
++	}
++	if (o + 2 <= l) {
++		*caps = r[o] | ((uint32_t)r[o + 1] << 8);
++	}
++	return 0;
++}
++
++static int
++wf_join(uint8_t *evt, const uint8_t *mac)
++{
++	static const uint8_t rate_val[14] = {2, 4, 11, 22, 44, 66, 12, 18, 24, 36, 48, 72, 96, 108};
++	static const uint8_t rate_code[14] = {0x00, 0x01, 0x02, 0x03, 0, 0, 0x4b, 0x4f, 0x4a, 0x4e, 0x49, 0x4d, 0x48, 0x4c};
++	uint8_t *conf = NULL, *c = wf_cmdpl, frm[256], seq = 0, pid = 0;
++	uint32_t clen = 0, slen = 0, plen = 0, i, k, group = 0, caps = 0, o;
++	char ssid[33];
++	int ccmp = 0, psk = 0, rc = -1;
++	struct wf_bss *b = NULL;
++
++	memset(&wf_js, 0, sizeof(wf_js));
++	wf_js.grant = wf_js.auth = wf_js.assoc = wf_js.deauth = -1;
++	wf_checkpoint("Wi-Fi stage F: join");
++	if (wf_file_read(WF_CONF_PATH, &conf, &clen, WF_CONF_MAX) != 0) {
++		printf("SWEET WIFI: no %s (line 1: network name, line 2: password): not joining\n", WF_CONF_PATH);
++		return -1;
++	}
++	for (i = 0; i < clen && conf[i] != '\n' && conf[i] != '\r' && slen < 32; i++) {
++		ssid[slen++] = (char)conf[i];
++	}
++	ssid[slen] = 0;
++	while (i < clen && conf[i] != '\n') {
++		i++;
++	}
++	for (i++; i < clen && conf[i] != '\n' && conf[i] != '\r'; i++) {
++		plen++;
++	}
++	kfree_data(conf, WF_CONF_MAX);
++	printf("SWEET WIFI: join \"%s\" (password %u characters%s)\n", ssid, plen, plen >= 8 && plen <= 63 ? "" : ": not a WPA2 password");
++	for (k = 0; k < wf_nbss; k++) {
++		struct wf_bss *t = &wf_bss_tab[k];
++		if (t->ssid_len == slen && memcmp(t->ssid, ssid, slen) == 0 && (t->ch <= 14 || (t->ch >= 36 && t->ch <= 177)) &&
++		    (b == NULL || t->rssi > b->rssi)) {
++			b = t;
++		}
++	}
++	if (b == NULL) {
++		printf("SWEET WIFI: \"%s\" was not heard in the scan\n", ssid);
++		return -1;
++	}
++	uint8_t band = b->ch <= 14 ? 1 : 2;
++	if (b->rsn_len == 0 || wf_rsn_parse(b->rsn_ie, b->rsn_len, &group, &ccmp, &psk, &caps) != 0) {
++		printf("SWEET WIFI: %02x:%02x:%02x:%02x:%02x:%02x has no usable RSN element: only WPA2 networks are supported\n",
++		    b->bssid[0], b->bssid[1], b->bssid[2], b->bssid[3], b->bssid[4], b->bssid[5]);
++		return -1;
++	}
++	/* rates: bitmaps as gen4m keeps them (RATE_SET_BIT_*), the lowest basic one for management frames */
++	uint16_t oprates = 0, basic = 0, mrate = band == 1 ? 0x00 : 0x4b;
++	for (i = 0; i < b->nrates; i++) {
++		for (k = 0; k < 14; k++) {
++			if ((b->rates[i] & 0x7fu) == rate_val[k]) {
++				oprates |= (uint16_t)(1u << k);
++				if (b->rates[i] & 0x80u) {
++					basic |= (uint16_t)(1u << k);
++				}
++			}
++		}
++	}
++	for (k = 0; k < 14; k++) {
++		if (basic & (1u << k)) {
++			mrate = rate_code[k];
++			break;
++		}
++	}
++	uint8_t phy = band == 1 ? (uint8_t)(((oprates & 0x000fu) ? 0x01u : 0u) | ((oprates & 0x3fc0u) ? 0x02u : 0u)) : 0x08u;
++	uint8_t nonht = band == 1 ? ((phy & 0x02u) ? 1 : 0) : 3; /* PHY_TYPE_ERP_INDEX / HR_DSSS / OFDM */
++	int spre = band == 1 && (b->cap & 0x20u), sslot = band == 1 && (b->cap & 0x400u);
++	printf("SWEET WIFI: target %02x:%02x:%02x:%02x:%02x:%02x, channel %u (band %u), %d dBm, capabilities %#x, beacon %u TU, DTIM %u; "
++	    "rates %#x (basic %#x, management rate %#x), PHY %#x; RSN group %#x, CCMP %d, PSK %d, capabilities %#x; HT %u, WMM %u\n",
++	    b->bssid[0], b->bssid[1], b->bssid[2], b->bssid[3], b->bssid[4], b->bssid[5], b->ch, band, b->rssi, b->cap, b->bint,
++	    b->dtim, oprates, basic, mrate, phy, group, ccmp, psk, caps, b->ht, b->wmm);
++	if (!ccmp || !psk || (caps & 0x40u) || (group != 0x000fac04u && group != 0x000fac02u)) {
++		printf("SWEET WIFI: this network needs %s: not supported yet\n", (caps & 0x40u) ? "protected management frames" :
++		    !psk ? "something other than a WPA2 password (WPA3 only? enterprise?)" : "a cipher other than CCMP");
++		return -1;
++	}
++	memcpy(wf_js.bssid, b->bssid, 6);
++
++	/* 1. RX filter: directed, multicast, broadcast */
++	memset(c, 0, 68);
++	c[0] = 0x0b;
++	if (wf_e_cmd(evt, 0x0a, c, 68, "RX filter", 100, 4) != 0) {
++		return -1;
++	}
++
++	/* 2. STA record for the AP, state 1 */
++	memset(c, 0, 200);
++	c[1] = 0x41;                                              /* STA_TYPE_LEGACY_AP */
++	memcpy(c + 2, b->bssid, 6);
++	wf_put16(c + 10, WF_LISTEN_INT);
++	c[13] = phy;                                              /* ucDesiredPhyTypeSet */
++	wf_put16(c + 14, oprates);                                /* u2DesiredNonHTRateSet */
++	wf_put16(c + 16, basic);                                  /* u2BSSBasicRateSet */
++	c[50] = (uint8_t)((b->rssi + 110) * 2);                   /* ucRCPI */
++	c[54] = WF_AP_WIDX;
++	c[55] = 0xff;                                             /* ucBMCWlanIndex: WTBL_RESERVED_ENTRY */
++	c[68] = 3;                                                /* RTS_POLICY_LEGACY */
++	wf_put16(c + 74, mrate);                                  /* u2HwDefaultFixedRateCode */
++	c[76] = c[77] = 1;                                        /* A-MPDU TX/RX (Android's defaults) */
++	c[92] = c[93] = 64;                                       /* BA sizes */
++	c[128] = c[129] = 1;                                      /* A-MSDU in A-MPDU */
++	if (wf_e_cmd(evt, 0x13, c, 200, "STA record (state 1)", 100, 4) != 0) {
++		return -1;
++	}
++
++	/* 3. channel */
++	memset(c, 0, 24);
++	c[1] = 1;                                                 /* token */
++	c[3] = b->ch;
++	c[5] = band;
++	c[10] = 4;                                                /* ENUM_BAND_AUTO */
++	o = 4000;
++	memcpy(c + 12, &o, 4);
++	if (wf_send_cmd(0x1c, 1, c, 24, &seq) != 0) {
++		return -1;
++	}
++	wf_join_pump(evt, 2000, &wf_js.grant);
++	if (wf_js.grant != 0) {
++		printf("SWEET WIFI: no channel grant (%d)\n", wf_js.grant);
++		goto release;
++	}
++
++	/* 4. authentication */
++	memset(frm, 0, sizeof(frm));
++	frm[0] = 0xb0;
++	memcpy(frm + 4, b->bssid, 6);
++	memcpy(frm + 10, mac, 6);
++	memcpy(frm + 16, b->bssid, 6);
++	frm[26] = 1;                                              /* algorithm 0 (open), sequence 1, status 0 */
++	for (k = 0; k < 3 && wf_js.auth < 0; k++) {
++		if (wf_send_mgmt(frm, 30, mrate, ++pid) != 0) {
++			goto release;
++		}
++		wf_join_pump(evt, 400, &wf_js.auth);
++	}
++	if (wf_js.auth != 0) {
++		printf("SWEET WIFI: authentication %s\n", wf_js.auth < 0 ? "not answered" : "refused");
++		wf_join_pump(evt, 300, NULL);
++		goto release;
++	}
++
++	/* 5. association request */
++	memset(frm, 0, sizeof(frm));
++	memcpy(frm + 4, b->bssid, 6);
++	memcpy(frm + 10, mac, 6);
++	memcpy(frm + 16, b->bssid, 6);
++	o = 1u | 0x10u | (spre ? 0x20u : 0u) | (sslot ? 0x400u : 0u); /* ESS, privacy, short preamble / slot as the AP */
++	wf_put16(frm + 24, o);
++	wf_put16(frm + 26, WF_LISTEN_INT);
++	o = 28;
++	frm[o++] = 0;
++	frm[o++] = (uint8_t)slen;
++	memcpy(frm + o, ssid, slen);
++	o += slen;
++	frm[o++] = 1;                                             /* supported rates, then extended: the AP's */
++	frm[o++] = (uint8_t)MIN(b->nrates, 8u);
++	memcpy(frm + o, b->rates, MIN(b->nrates, 8u));
++	o += MIN(b->nrates, 8u);
++	if (b->nrates > 8) {
++		frm[o++] = 50;
++		frm[o++] = (uint8_t)(b->nrates - 8u);
++		memcpy(frm + o, b->rates + 8, b->nrates - 8u);
++		o += b->nrates - 8u;
++	}
++	{
++		static const uint8_t rsn_tail[] = {1, 0, 0x00, 0x0f, 0xac, 0x04, 1, 0, 0x00, 0x0f, 0xac, 0x02, 0, 0};
++		frm[o++] = 48;
++		frm[o++] = 20;
++		frm[o++] = 1;
++		frm[o++] = 0;
++		frm[o++] = (uint8_t)(group >> 24);
++		frm[o++] = (uint8_t)(group >> 16);
++		frm[o++] = (uint8_t)(group >> 8);
++		frm[o++] = (uint8_t)group;
++		memcpy(frm + o, rsn_tail, sizeof(rsn_tail));
++		o += sizeof(rsn_tail);
++	}
++	for (k = 0; k < 3 && wf_js.assoc < 0 && wf_js.deauth < 0; k++) {
++		if (wf_send_mgmt(frm, o, mrate, ++pid) != 0) {
++			goto release;
++		}
++		wf_join_pump(evt, 500, &wf_js.assoc);
++	}
++	if (wf_js.assoc != 0) {
++		printf("SWEET WIFI: association %s\n", wf_js.assoc < 0 ? "not answered" : "refused");
++		wf_join_pump(evt, 300, NULL);
++		goto release;
++	}
++
++	/* 6. connected: BSS info, STA record state 3, channel released */
++	memset(c, 0, 116);
++	c[3] = (uint8_t)slen;                                     /* BSS 0, connected, infrastructure */
++	memcpy(c + 4, ssid, slen);
++	memcpy(c + 36, b->bssid, 6);
++	wf_put16(c + 44, oprates);
++	wf_put16(c + 46, basic);
++	wf_put16(c + 50, mrate);
++	c[52] = nonht;
++	c[53] = 7;                                                /* AUTH_MODE_WPA2_PSK */
++	c[54] = 6;                                                /* ENUM_ENCRYPTION3_ENABLED */
++	c[55] = phy;
++	c[58] = 4;                                                /* the BSS broadcast WTBL entry */
++	c[69] = band;                                             /* RLM: band, channel, SCN, ... */
++	c[70] = b->ch;
++	c[81] = (uint8_t)spre;
++	c[82] = (uint8_t)sslot;
++	wf_put16(c + 86, basic);                                  /* as rlmFillSyncCmdParam fills u2VhtBasicMcsSet */
++	c[88] = c[89] = 1;                                        /* TX / RX streams */
++	c[90] = 4;                                                /* ENUM_BAND_AUTO */
++	c[93] = 1;
++	if (wf_send_cmd(0x12, 1, c, 116, &seq) != 0) {
++		goto release;
++	}
++	memset(c, 0, 200);
++	c[1] = 0x41;
++	memcpy(c + 2, b->bssid, 6);
++	wf_put16(c + 8, wf_js.aid);
++	wf_put16(c + 10, WF_LISTEN_INT);
++	c[13] = phy;
++	wf_put16(c + 14, oprates);
++	wf_put16(c + 16, basic);
++	c[20] = 2;                                                /* STA_STATE_3 */
++	c[50] = (uint8_t)((b->rssi + 110) * 2);
++	c[51] = 1;                                                /* need a response */
++	c[54] = WF_AP_WIDX;
++	c[55] = 0xff;
++	c[68] = 3;
++	wf_put16(c + 74, mrate);
++	c[76] = c[77] = 1;
++	c[92] = c[93] = 64;
++	c[128] = c[129] = 1;
++	if (wf_send_cmd(0x13, 1, c, 200, &seq) != 0) {
++		goto release;
++	}
++	printf("SWEET WIFI: ASSOCIATED with \"%s\" (association ID %u): waiting for the WPA2 handshake\n", ssid, wf_js.aid);
++	rc = 0;
++
++release:
++	memset(c, 0, 24);
++	c[1] = 1;
++	c[2] = 1;                                                 /* CMD_CH_ACTION_ABORT */
++	c[10] = 4;
++	(void)wf_send_cmd(0x1c, 1, c, 24, &seq);
++	if (rc == 0) {
++		wf_join_pump(evt, 5000, &wf_js.deauth);
++		if (wf_js.eapol1_len) {
++			wf_hexdump("first EAPOL-Key message", wf_js.eapol1, wf_js.eapol1_len);
++		}
++		/* no WPA2 keys yet (0286): leave politely */
++		memset(frm, 0, 26);
++		frm[0] = 0xc0;
++		memcpy(frm + 4, b->bssid, 6);
++		memcpy(frm + 10, mac, 6);
++		memcpy(frm + 16, b->bssid, 6);
++		frm[24] = 3;                                          /* reason: leaving */
++		(void)wf_send_mgmt(frm, 26, mrate, ++pid);
++		wf_join_pump(evt, 300, NULL);
++	}
++	printf("SWEET WIFI: stage F %s: channel %s, authentication %d, association %d (ID %u), %u EAPOL frames, %u other data frames, "
++	    "%u management frames from the AP, %u TX done, %u other events, %u sleepy notifications%s\n", rc == 0 ? "done" : "FAILED",
++	    wf_js.grant == 0 ? "granted" : "not granted", wf_js.auth, wf_js.assoc, wf_js.aid, wf_js.eapol, wf_js.data, wf_js.mgmt,
++	    wf_js.txdone, wf_js.events, wf_js.sleepy, wf_js.deauth >= 0 ? ", then deauthenticated by the AP" : "");
++	return rc;
++}
++
+ static int
+ wf_scan(uint32_t variant)
+ {
+@@ -4332,6 +4917,9 @@ wf_scan(uint32_t variant)
+ 		rc = 0;
+ 		printf("SWEET WIFI: stage E done: settings loaded, scan %s, %u networks\n", done ? "complete" : "INCOMPLETE",
+ 		    wf_nbss);
++		if (variant & 8u) {
++			(void)wf_join(evt, mac);                          /* 'wifi 13' (0285) */
++		}
+ 	}
+ out:
+ 	if (rc != 0) {
+@@ -4369,7 +4957,7 @@ wp210_wifi(uint32_t stage)
+ 	if (wp210_gpio == 0 || wp210_pmif == 0) {
+ 		return ENXIO;
+ 	}
+-	if (stage < 1 || stage > 12) {                        /* 6, 7, 8 (0282): stage E without domain / NVRAM / both; 9-12 (0284): 5-8 without the PHY action */
++	if (stage < 1 || stage > 20) {                        /* 6, 7, 8 (0282): stage E without domain / NVRAM / both; 9-12 (0284): 5-8 without the PHY action; 13-20 (0285): 5-12 and join */
+ 		return EINVAL;
+ 	}
+ 	if (wf_busy) {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5bad0ba..8a876c5 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1706,7 +1706,7 @@ sweet_ctl_write(struct uio *uio)
+ 		return sweet_slot_update(arg <= 2 ? (int)arg : 0);
+ 	}
+ 	if (wl == 4 && strncmp(p, "wifi", 4) == 0) {
+-		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration) */
++		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf */
+ 		return wp210_wifi(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
