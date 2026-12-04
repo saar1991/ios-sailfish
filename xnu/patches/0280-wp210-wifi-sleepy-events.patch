@@ -1,0 +1,114 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 3523096..cf8b19b 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -3410,6 +3410,43 @@ wf_send_cmd(uint8_t cid, uint8_t set, const uint8_t *payload, uint32_t plen, uin
+ 	return wf_cmd_send(pkt, len);
+ }
+ 
++/*
++ * wait up to ms for event eid (and sequence seq, if seq >= 0). Like Android's
++ * wlanQueryNicCapabilityV2 loop, other events are skipped: sleepy
++ * notifications (EVENT_ID_SLEEPY_INFO 0x07, the firmware saying it could
++ * sleep while the host holds driver own) are counted, others dumped.
++ * Returns the event length, or -1.
++ */
++static int
++wf_wait_event(uint8_t *evt, uint8_t eid, int seq, int ms)
++{
++	uint64_t t0 = mach_absolute_time(), ns;
++	int n, sleepy = 0, other = 0, left = ms;
++	while (left >= 0) {
++		n = wf_evt_recv(evt, WF_RXLEN, left);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (n < 0) {
++			break;
++		}
++		if (n >= 34 && evt[28] == eid && (seq < 0 || evt[29] == (uint8_t)seq)) {
++			printf("SWEET WIFI: event %#x (sequence %u) after %llu ms; skipped %d sleepy notifications, %d other events\n",
++			    eid, evt[29], ns / 1000000ULL, sleepy, other);
++			return n;
++		}
++		if (n >= 34 && evt[28] == 0x07) {
++			if (++sleepy == 1) {
++				wf_hexdump("sleepy notification (skipped)", evt, (uint32_t)n);
++			}
++		} else if (++other <= 8) {
++			wf_hexdump("event (skipped)", evt, (uint32_t)n);
++		}
++		left = ms - (int)(ns / 1000000ULL);
++	}
++	printf("SWEET WIFI: no event %#x within %d ms (%d sleepy notifications, %d other events skipped)\n", eid, ms, sleepy,
++	    other);
++	return -1;
++}
++
+ static void
+ wf_nic_cap(const uint8_t *evt, uint32_t n)
+ {
+@@ -3616,20 +3653,14 @@ wf_fw_on(void)
+ 		goto out;
+ 	}
+ 	result = -1;
+-	for (int k = 0; k < 8; k++) {
+-		n = wf_evt_recv(evt, WF_RXLEN, 3000);
+-		if (n < 0) {
+-			printf("SWEET WIFI: no event within 3 s\n");
+-			wf_dma_regs("no event");
+-			wf_mcu_state("no event");
+-			break;
+-		}
++	n = wf_wait_event(evt, 1, seq, 3000);                      /* INIT_WIFI_EVENT: EID 1 (command result) */
++	if (n < 0) {
++		wf_dma_regs("no event");
++		wf_mcu_state("no event");
++	} else {
+ 		wf_hexdump("event", evt, (uint32_t)n);
+-		if (evt[28] == 1 && evt[29] == seq) {                  /* INIT_WIFI_EVENT: EID 1 (command result) */
+-			printf("SWEET WIFI: firmware start result: status %#x for command %#x\n", evt[32], evt[33]);
+-			result = evt[32];
+-			break;
+-		}
++		printf("SWEET WIFI: firmware start result: status %#x for command %#x\n", evt[32], evt[33]);
++		result = evt[32];
+ 	}
+ 	if (result != 0) {
+ 		goto out;
+@@ -3659,21 +3690,23 @@ wf_fw_on(void)
+ 		wf_mcu_state("query not sent");
+ 		goto out;
+ 	}
+-	for (int k = 0; k < 16; k++) {
+-		n = wf_evt_recv(evt, WF_RXLEN, 3000);
+-		if (n < 0) {
+-			printf("SWEET WIFI: no NIC capability event within 3 s\n");
+-			wf_dma_regs("no event");
+-			wf_mcu_state("no event");
+-			goto out;
+-		}
+-		wf_hexdump("event", evt, (uint32_t)n);
+-		if (evt[28] == 0xec) {                                    /* EVENT_ID_NIC_CAPABILITY_V2 */
+-			wf_nic_cap(evt, MIN((uint32_t)n, WF_RXLEN));
+-			rc = 0;
+-			break;
+-		}
++	n = wf_wait_event(evt, 0xec, -1, 5000);                    /* EVENT_ID_NIC_CAPABILITY_V2 */
++	if (n < 0) {
++		wf_dma_regs("no NIC capability event");
++		wf_mcu_state("no NIC capability event");
++	} else {
++		wf_hexdump("NIC capability event", evt, (uint32_t)n);
++		wf_nic_cap(evt, MIN((uint32_t)n, WF_RXLEN));
++		rc = 0;
++	}
++
++	/* as at the end of wlanAdapterStart: own back to the firmware (HOST_SET_OWN), so it can sleep */
++	wf_wr(0x18060010, 1u << 0);
++	for (i = 0; i < 2100 && (wf_rd(0x18060010) & (1u << 2)) == 0; i++) {
++		delay(1000);
+ 	}
++	printf("SWEET WIFI: own back to the firmware: LPCTL %#x after %u ms (%s)\n", wf_rd(0x18060010), i,
++	    (wf_rd(0x18060010) & (1u << 2)) ? "firmware owns" : "still driver own");
+ 	if (rc == 0) {
+ 		printf("SWEET WIFI: stage D done: the Wi-Fi firmware runs and answers commands\n");
+ 	}
