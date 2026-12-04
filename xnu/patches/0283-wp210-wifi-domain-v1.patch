@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index eb2e84f..889cd80 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -3751,9 +3751,9 @@ out:
+  * Wi-Fi stage E ('wifi 5', 0281): settings, then one scan, as gen4m does after
+  * the NIC capability (wlanAdapterStart, wlanLoadManufactureData, the AIS scan):
+  *  1. CMD_ID_BASIC_CONFIG (0x02): all zero, Android's defaults;
+- *  2. CMD_ID_SET_DOMAIN_INFO (0x0f) in the V2 form Android's single-SKU build
+- *     sends: country "00" (world); 2.4 GHz 1-11 active, 12-13 listen only;
+- *     every 5 GHz channel listen only (NO_IR; DFS ones also RADAR);
++ *  2. CMD_ID_SET_DOMAIN_INFO (0x0f), twice in the V1 form (0283; the V2 form
++ *     0281 sent crashed the firmware): the passive channels, then the default
++ *     domain (2.4 GHz 1-13, 5 GHz 36-165, 6 GHz), see below;
+  *  3. CMD_ID_SET_NVRAM_SETTINGS (0x48) with /var/mobile/wifi/WIFI_NVRAM
+  *     (Android's /mnt/vendor/nvdata/APCFG/APRDEB/WIFI): the 256-byte header
+  *     with the first tag, then one tag a command, each in a zero-padded
+@@ -3928,14 +3928,11 @@ wf_e_cmd(uint8_t *evt, uint8_t cid, const uint8_t *pl, uint32_t len, const char
+ static int
+ wf_scan(uint32_t variant)
+ {
+-	static const uint8_t ch5[] = {36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132,
+-		                      136, 140, 144, 149, 153, 157, 161, 165};
+ 	uint8_t *nv = NULL, *evt = NULL, *cmd = wf_cmdpl, seq = 0, mac[6];
+-	uint32_t nvlen = 0, off, start, i, k, fl, nfrag = 0;
++	uint32_t nvlen = 0, off, start, i, k, nfrag = 0;
+ 	unsigned nring[4] = {0, 0, 0, 0}, odd = 0;
+ 	int error, n, rc = -1, events = 0, sleepy = 0, done = 0;
+ 	uint64_t t0, ns = 0, done_ns = 0;
+-	uint16_t chn;
+ 
+ 	evt = kalloc_data(WF_RXLEN, Z_WAITOK | Z_ZERO);
+ 	if (evt == NULL) {
+@@ -3970,26 +3967,37 @@ wf_scan(uint32_t variant)
+ 		goto out;
+ 	}
+ 
+-	/* 2. domain, V2: u4 country, 3 bandwidth modes + pad, 3 channel counts + pad, {u16 channel, pad, u32 flags} */
+-	memset(cmd, 0, 12 + 8 * (13 + sizeof(ch5)));
+-	fl = '0' | ('0' << 8);
+-	memcpy(cmd, &fl, 4);
+-	cmd[8] = 13;
+-	cmd[9] = (uint8_t)sizeof(ch5);
+-	for (i = 1, k = 0; i <= 13; i++, k++) {
+-		chn = (uint16_t)i;
+-		fl = i >= 12 ? 2u : 0u;                           /* NO_IR */
+-		memcpy(cmd + 12 + 8 * k, &chn, 2);
+-		memcpy(cmd + 12 + 8 * k + 4, &fl, 4);
+-	}
+-	for (i = 0; i < sizeof(ch5); i++, k++) {
+-		chn = ch5[i];
+-		fl = 2u | ((ch5[i] >= 52 && ch5[i] <= 144) ? 8u : 0u);   /* NO_IR, RADAR */
+-		memcpy(cmd + 12 + 8 * k, &chn, 2);
+-		memcpy(cmd + 12 + 8 * k + 4, &fl, 4);
+-	}
+-	if (!(variant & 1u) && wf_e_cmd(evt, 0x0f, cmd, 12 + 8 * k, "domain", 200, 8) != 0) {
+-		goto out;
++	/*
++	 * 2. domain (0283). The firmware's NIC capability has no single-SKU tag
++	 * (3), so Android does not use the V2 form here (rlmDomainExtractSingle-
++	 * SkuInfoFromFirmware never runs, g_mtk_regd_control.en stays FALSE): it
++	 * sends two CMD_SET_DOMAIN_INFO (V1), first the passive channels
++	 * (rlmDomainSendPassiveScanInfoCmd, arSupportedRegDomains_Passive[1]), then
++	 * the domain (rlmDomainSendDomainInfoCmd, the last, default entry of
++	 * arSupportedRegDomains, as the NVRAM country code is 0). Layout: u16
++	 * country, u16 passive flag, 7 subbands (6 GHz build) of {reg class, band,
++	 * span, first channel, count, 3 reserved}, 2.4 GHz and 5 GHz bandwidth
++	 * (0 = 20/40), 2 reserved: 64 bytes. The V2 form 0281 sent crashed it.
++	 */
++	{
++		static const uint8_t passive[7][5] = {
++			{81, 1, 1, 1, 0}, {82, 1, 1, 14, 0}, {115, 2, 4, 36, 0}, {118, 2, 4, 52, 4},
++			{121, 2, 4, 100, 12}, {125, 2, 4, 149, 0}, {131, 3, 4, 1, 0},
++		};
++		static const uint8_t domain[7][5] = {
++			{81, 1, 1, 1, 13}, {115, 2, 4, 36, 4}, {118, 2, 4, 52, 4}, {121, 2, 4, 100, 12},
++			{125, 2, 4, 149, 5}, {131, 3, 4, 1, 59}, {0, 0, 0, 0, 0},
++		};
++		for (int pass = 1; pass >= 0 && !(variant & 1u); pass--) {
++			memset(cmd, 0, 64);
++			cmd[2] = (uint8_t)pass;                           /* u2IsSetPassiveScan */
++			for (i = 0; i < 7; i++) {
++				memcpy(cmd + 4 + 8 * i, pass ? passive[i] : domain[i], 5);
++			}
++			if (wf_e_cmd(evt, 0x0f, cmd, 64, pass ? "passive channels" : "domain", 200, 8) != 0) {
++				goto out;
++			}
++		}
+ 	}
+ 
+ 	/* 3. NVRAM: the header with the first tag, then a tag a command */
+@@ -4084,8 +4092,8 @@ wf_scan(uint32_t variant)
+ 		if (done && ns - done_ns > 300000000ULL) {
+ 			break;
+ 		}
+-		if (ns > 20000000000ULL) {
+-			printf("SWEET WIFI: no scan-done event within 20 s\n");
++		if (ns > 40000000000ULL) {
++			printf("SWEET WIFI: no scan-done event within 40 s\n");
+ 			wf_dma_regs("scan timeout");
+ 			wf_mcu_state("scan timeout");
+ 			break;
