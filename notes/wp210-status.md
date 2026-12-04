@@ -1896,3 +1896,25 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
 - wf_fw_on reads WIFI_NVRAM. After the WFDMA init, wf_phy_action sends INIT 8 (452-byte payload, 516-byte packet; wf_send_init_cmd buffer is now 2 KiB) and waits 8 s for INIT event 5. It logs the result, the EMI calibration address and the first words. The download continues either way.
 - wf_scan_done_log prints the per-channel channel:idle/beacons/MDRDY/time.
 - `wifi 9-12` = 5-8 without the PHY action (wf_var bit 2).
+- **0284 `wifi 5` (log 614de18c): SCAN WORKS, 23 networks.**
+  - PHY action event 5 after 2072 ms: event 0x81, status 0. Calibration at EMI 0xf03f5d48, 176128 bytes, temperature 0.
+  - Firmware start result after 41 ms (was 172).
+  - V1 domain: both 64-byte commands taken, no crash.
+  - Scan done after 2356 ms: 53 channels (2.4 GHz 1-13, 5 GHz 36-165, 6 GHz reported as 182..238 = 181 + ch 1..57), 38 beacons, MDRDY 667.
+  - Host parsed 40 beacons/probe responses → 23 BSS. Strongest: deco13 -53 dBm ch 2 (also ch 40), ElAl13, Samsung Microwave. RX ring 2 carries frames and events.
+## 0285: stage F, join (`wifi 13` = wifi 5 + variant bit 3; xnu run 47330016447)
+- Reads /var/mobile/wifi/wifi.conf: line 1 SSID, line 2 WPA2 password. The password is never logged, only its length. Picks the strongest BSS with that SSID; needs RSN with PSK + CCMP pairwise, group CCMP/TKIP, no MFPR.
+- Sequence (gen4m AIS/SAA):
+  1. CMD 0x0a RX filter {0x0b}.
+  2. CMD 0x13 STA record (200 bytes): idx 0, type 0x41, BSSID, listen 10, PHY BG/A (legacy, no HT/QoS), rate bitmaps, RCPI, WTBL 5, BMC 0xff, RTS legacy 3, lowest basic rate code (1M 0x00 / 6M 0x4b), A-MPDU 1/1, BA 64/64, A-MSDU-in-A-MPDU 1/1, state 0.
+  3. CMD 0x1c channel privilege (24 bytes): token 1, channel, band 1/2, type JOIN 0, DBDC auto 4, 4000 ms. Then EVENT 0x10 status 0.
+  4. Auth seq 1 then assoc request (SSID, AP's rates, RSN v1 group/CCMP/PSK caps 0, cap ESS|privacy|short preamble/slot as the AP). Both are mgmt frames on TX15.
+     - TXD: DW0 len | 16<<16 | PKT_FT 2<<23 | Q_IDX MCU_Q1 1<<25.
+     - DW1 WTBL 5 | VTA | hdr 12 words <<11 | HF 2<<16 | long.
+     - DW2 subtype | type<<4 | lifetime 30<<16 | fixed rate bit31.
+     - DW3 30 tries <<11. DW5 PID | TXS_TO_MCU bit9. DW6 rate<<16. DW7 subtype<<16 | type<<20.
+     - TX status comes as EVENT 0x0f.
+  5. On success: CMD 0x12 BSS info (116 bytes: connected 0, infra 0, SSID, BSSID, rates, STA rec 0, rate code, non-HT basic PHY, auth 7 WPA2_PSK, enc 6 CCMP, PHY, BMC 4, RLM band/ch/short preamble/slot/basic@86/nss 1/1 @88-89, DBDC 4, nss 1).
+  6. CMD 0x13 state 2 (STA_STATE_3) with AID, need-resp 1. Channel abort (action 1).
+  7. Pump 5 s logging EAPOL (802.3-translated or 802.11 + LLC/SNAP), then deauth reason 3.
+- Offsets come from /tmp/gstruct (extracted wsys_cmd_handler_fw.h structs, compiled with 11AX=1, 11BE=0): CMD_SET_BSS_INFO 116, RLM at 68; CMD_UPDATE_STA_RECORD 200; CMD_CH_PRIVILEGE 24; EVENT_CH_PRIVILEGE status at 2, grant ms at 12; EVENT_TX_DONE {PID, status, SN, WTBL, tries, rate}; CMD_802_11_KEY 64.
