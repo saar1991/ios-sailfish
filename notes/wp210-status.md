@@ -1918,3 +1918,17 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   6. CMD 0x13 state 2 (STA_STATE_3) with AID, need-resp 1. Channel abort (action 1).
   7. Pump 5 s logging EAPOL (802.3-translated or 802.11 + LLC/SNAP), then deauth reason 3.
 - Offsets come from /tmp/gstruct (extracted wsys_cmd_handler_fw.h structs, compiled with 11AX=1, 11BE=0): CMD_SET_BSS_INFO 116, RLM at 68; CMD_UPDATE_STA_RECORD 200; CMD_CH_PRIVILEGE 24; EVENT_CH_PRIVILEGE status at 2, grant ms at 12; EVENT_TX_DONE {PID, status, SN, WTBL, tries, rate}; CMD_802_11_KEY 64.
+## 0286: WPA2-PSK handshake (xnu run 47332680453)
+- PMK = PBKDF2-SHA1(password, SSID, 4096, 32), computed before the join; the password is zeroed after.
+- Handshake: msg 1 → PTK (PRF-384, "Pairwise key expansion") → msg 2 (key info 0x010a, SNonce, the association's RSN element, MIC).
+- Msg 3 checks: MIC, ANonce, info 0x1c8, encrypted key data unwrapped with the KEK, GTK KDE 00-0f-ac-01. Then msg 4 (0x030a).
+- Keys via CMD 0x07 CMD_802_11_KEY (64 bytes): add 1, txkey/pairwise 1/1 or 0/0, peer = BSSID, alg 4 CCMP, key id, len, WTBL (PTK 5, GTK 4 = the BSS broadcast entry, as secPrivacySeekForBcEntry finds it), key material @16, RSC @48.
+- EAPOL frames go on TX15 with the security-frame TXD (nic_txd_v2_compose_security_frame): DW0 len | etype offset 10<<16 | PKT_FT 2 | Q MCU1; DW1 WTBL 5 | Ethernet II bit15 | long; DW2 lifetime | fixed rate; DW6 BSS lowest basic rate.
+- Crypto (SHA-1, HMAC, PBKDF2, PRF, AES-128 decrypt, RFC 3394 unwrap) and the handshake were tested in /tmp/p286 against RFC 2202, 802.11i H.3/H.4, FIPS-197 and RFC 3394 vectors, and against an independent Python authenticator (hashlib + cryptography aes_key_wrap): PTK, MICs, GTK and RSC all match; a tampered msg 3 gives a MIC failure.
+## Plan: iOS integration (reuse the Pixel's)
+- The repo already has a full iOS Wi-Fi face from the Pixel 1 (README: the Settings Wi-Fi page lists networks, joins WPA2, DHCP, Safari): iokit/Kernel/arm/SailfishWLAN.cpp and bsd/dev/sailfish_wlan.c.
+  - SailfishWLAN.cpp: IOEthernetController subclass named IO80211Controller, IO80211Interface (IO80211InterfaceRole Infrastructure, Wi-Fi subtype, 802.11 media); events via kev_post_msg class 6 subclass 1; start() gated by boot-arg sailfishwlan=1.
+  - sailfish_wlan.c: sailfish_wlan_a80211 (SIOCGA80211/SIOCSA80211: SSID, BSSID, SCAN_REQ/RESULT 1164-byte records, ASSOCIATE with passphrase (cipher 10) or PMK (cipher 6), STATE, RSSI…); sailfish_wlan_output (mbuf queue); wl_if_input → sailfish_wlan_iokit_input; wl_4way, wl_rekey.
+- For the WP210:
+  - Factor the a80211 handler and the mbuf queue to call a chip backend; start SailfishWLAN on the WP210 without a boot-arg (args-fbbuf1 is full).
+  - Data path: RX 802.3 (header-translated) → mbuf → inputPacket; TX at first through TX15 as 802.3 frames with the security-frame TXD (later TX ring 0 + TXP).
