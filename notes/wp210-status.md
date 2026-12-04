@@ -1861,3 +1861,12 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
 ## 0282: stage E diagnostics (xnu run 47295882337)
 - Command DMA wait raised to 5 s, and the take time is logged when slow. Every stage E command goes through `wf_e_cmd`: events read for 200 ms after basic config, domain and activation, 20 ms after each NVRAM fragment, all dumped. On a stall: MCU PC/LP before and after, plus up to 16 pending events. MCU state and events are also logged before stage E.
 - `wifi 6` skips the domain, `wifi 7` the NVRAM, `wifi 8` both (bisection by reboot, no rebuild).
+- **0282 result (log 0e742132, `wifi 5`): the firmware crashed on the domain command.**
+  - Before stage E: MCU PC 0x901416, LP 0x90140c (RAM-code idle loop), sleepy notifications flowing.
+  - After basic config: still 2 sleepy notifications. After domain V2 (index 3): nothing more. NVRAM 1-2 went into firmware buffers; NVRAM 3 not taken in 5 s.
+  - At the stall: **PC = LP = 0xf038181c** (EMI + 0x38181c, inside the MCU ROM EMI image), constant, so a crash loop. No assert event on the ring.
+- **Cause:** Android picks the V2 domain only when the NIC capability carries TAG_CAP_SINGLE_SKU (3): nicCfgChipCapSingleSku -> rlmDomainExtractSingleSkuInfoFromFirmware sets g_mtk_regd_control.en. This firmware sends no tag 3, so Android sends V1: rlmDomainSendCmd = rlmDomainSendPassiveScanInfoCmd + rlmDomainSendDomainInfoCmd (+ rlmDomainSendPwrLimitCmd, skipped).
+  - V1 CMD_SET_DOMAIN_INFO = u16 country, u16 IsSetPassiveScan, CMD_SUBBAND_INFO[MAX_SUBBAND_NUM = 7 with CFG_SUPPORT_WIFI_6G (soc7_0 sets CONFIG_MTK_WIFI_6G_SUPPORT=y)] {reg class, band (1 2.4G, 2 5G, 3 6G), span (1 = 5 MHz, 4 = 20 MHz), first, count, 3 reserved}, 2.4G bandwidth, 5G bandwidth (0 = 20/40; Sta2gBw default 40 MHz), 2 reserved = 64 bytes.
+  - Country = NVRAM aucCountryCode (0), so the default entries: passive arSupportedRegDomains_Passive[1] = {81,2G4,5,1,0} {82,2G4,5,14,0} {115,5G,20,36,0} {118,5G,20,52,4} {121,5G,20,100,12} {125,5G,20,149,0} {131,6G,20,1,0}; domain = last arSupportedRegDomains entry = {81,2G4,5,1,13} {115,5G,20,36,4} {118,5G,20,52,4} {121,5G,20,100,12} {125,5G,20,149,5} {131,6G,20,1,59} {0}.
+## 0283: V1 domain (xnu run 47322012132)
+- Two 64-byte CMD_ID_SET_DOMAIN_INFO as above. Scan-done wait raised to 40 s (the default domain includes 59 6 GHz channels).
