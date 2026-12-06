@@ -1,0 +1,169 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index b8b63ec..03fe29f 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -5544,7 +5544,9 @@ extern void sweet_kev_report(const char *why);
+  * 0290: iOS's scan results come from a copy of the last scan, so that they
+  * do not empty while the next scan refills the table; a scan request within
+  * 10 s of a scan is answered from the copy at once, every other time (the
+- * Settings page showed no networks for the 4-6 s of every scan).
++ * Settings page showed no networks for the 4-6 s of every scan). 0291: while
++ * connected, every request within 30 s of a scan (wifid scans back to back
++ * while the Settings page is open, each scan 4-6 s off the AP's channel).
+  */
+ static struct wf_bss wf_res_tab[WF_MAX_BSS];
+ static unsigned wf_res_n, wf_res_quick;
+@@ -6440,8 +6442,12 @@ wf_ios(uint8_t *evt, const uint8_t *mac)
+ 		}
+ 		if (wf_scan_req) {
+ 			wf_scan_req = 0;
+-			if (wf_power && !wf_res_quick && wf_res_n > 0 && wf_uptime_ns() - wf_res_ns < 10000000000ULL) {
+-				wf_res_quick = 1;                             /* 0290: the last scan's networks at once */
++			uint64_t res_age = wf_uptime_ns() - wf_res_ns;
++			/* 0290: the last scan's networks at once, every other time within 10 s; 0291: while
++			 * connected, any request within 30 s (a scan takes the radio off the AP's channel for 4-6 s) */
++			if (wf_power && wf_res_n > 0 && ((wf_net_up && res_age < 30000000000ULL) ||
++			    (!wf_res_quick && res_age < 10000000000ULL))) {
++				wf_res_quick = 1;
+ 				lck_mtx_lock(wf_a80211_lock);
+ 				wf_scan_next = 0;
+ 				lck_mtx_unlock(wf_a80211_lock);
+@@ -8241,6 +8247,7 @@ wp210_usb_thread(void *arg, wait_result_t result)
+  */
+ extern int (*PE_halt_restart)(unsigned int type);
+ extern void sweet_log_flush_now(int wait);
++extern void sweet_log_flush_panic(void);
+ extern int get_preemption_level(void);
+ 
+ static int
+@@ -8255,6 +8262,11 @@ wp210_halt_restart(unsigned int type)
+ 	} else if (type == 0) {         /* kPEHaltCPU */
+ 		x0 = 0x84000008;        /* PSCI SYSTEM_OFF */
+ 	} else {
++		/* 0291: kPEPanicRestartCPU, ...NoCallouts, kPEPanicDiagnosticsDone: the panic text to storage */
++		if (type == 4 || type == 9 || type == 10) {
++			printf("SWEET REBOOT: panic (%u): saving the log\n", type);
++			sweet_log_flush_panic();
++		}
+ 		return -1;
+ 	}
+ 	printf("SWEET REBOOT: PSCI %s\n", type == 1 ? "SYSTEM_RESET" : "SYSTEM_OFF");
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index ca0bde0..209c1fd 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -158,7 +158,7 @@ dma_clean(uint32_t off, uint32_t len)
+  * (to the device when write is set). Returns 0 or an errno.
+  */
+ static int
+-ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++ufs_scsi_cmd(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ {
+ 	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
+ 	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
+@@ -271,6 +271,18 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	return 0;
+ }
+ 
++/* 0291: a command in slot 0 (the panic-time log flush, which takes no lock, keeps away) */
++static volatile int sweet_ufs_cmd_busy;
++
++static int
++ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++{
++	sweet_ufs_cmd_busy = 1;
++	int error = ufs_scsi_cmd(cdb, cdb_len, len, write);
++	sweet_ufs_cmd_busy = 0;
++	return error;
++}
++
+ /* READ(10) of count device blocks at lba into the bounce buffer. */
+ static int
+ ufs_read_blocks(uint64_t lba, uint32_t count)
+@@ -1356,6 +1368,24 @@ sweet_log_flush_now(int wait)
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ }
+ 
++/*
++ * 0291: at a panic (PE_halt_restart, interrupts off, the other CPUs
++ * stopped; the panic text is in the ring): the log on storage without the
++ * lock, by polling, unless a command was in flight. Panics hang with the
++ * display off in standby, so their text was never seen.
++ */
++void sweet_log_flush_panic(void);
++void
++sweet_log_flush_panic(void)
++{
++	static int done;
++	if (done || !sweet_log_on || sweet_log_failed || sweet_ufs_cmd_busy) {
++		return;
++	}
++	done = 1;
++	(void)sweet_log_flush_locked();
++}
++
+ static void
+ sweet_log_start(void)
+ {
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index fd70a82..3e9691c 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -52,6 +52,9 @@ extern void kperf_kernel_configure(char *);
+ 
+ extern "C" void console_suspend();
+ extern "C" void console_resume();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void sweet_log_flush_now(int wait);
++#endif
+ extern "C" void sched_override_available_cores_for_sleep(void);
+ extern "C" void sched_restore_available_cores_after_sleep(void);
+ 
+@@ -222,6 +225,11 @@ IOCPUSleepKernel(void)
+ 	IOPMrootDomain  *rootDomain = IOService::getPMRootDomain();
+ 
+ 	printf("IOCPUSleepKernel enter\n");
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* WP210 (0291): system sleep is refused (IOPMrootDomain); should one still come, SweetCPU::haltCPU panics */
++	printf("SWEET PM: IOCPUSleepKernel: system sleep, but this port cannot suspend a CPU\n");
++	sweet_log_flush_now(1);
++#endif
+ 	sched_override_available_cores_for_sleep();
+ 
+ 	rootDomain->tracePoint( kIOPMTracePointSleepPlatformActions );
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4a06407..1f31b5b 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -555,7 +555,17 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+ static uint32_t         gNoIdleFlag = 0;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * WP210 (0291): no system sleep. The port cannot suspend a CPU
++ * (SweetCPU::haltCPU panics), so a sleep would end in a panic, and the
++ * phone restarted by itself 70-85 s after its display went off. Display
++ * off still works; refused sleep requests are logged (privateSleepSystem).
++ */
++static uint32_t         gSleepDisabledFlag = 1;
++#else
+ static uint32_t         gSleepDisabledFlag = 0;
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -2773,6 +2783,13 @@ IOPMrootDomain::privateSleepSystem( uint32_t sleepReason )
+ 	/* Called from both gated and non-gated context */
+ 
+ 	if (!checkSystemSleepEnabled() || !pmPowerStateQueue) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		static uint32_t sweet_refused;
++		if (gSleepDisabledFlag && (++sweet_refused <= 5 || sweet_refused % 100 == 0)) {
++			printf("SWEET PM: system sleep (reason %u) refused: this port cannot suspend (refusal %u)\n", sleepReason,
++			    sweet_refused);
++		}
++#endif
+ 		return kIOReturnNotPermitted;
+ 	}
+ 
