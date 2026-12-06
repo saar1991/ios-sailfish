@@ -1,0 +1,269 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index fa3f611..127016d 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -41,6 +41,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);     /* 0292 */
+ extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern void sweet_log_flush_now(int wait);                                   /* sweet_ufs.c */
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void sweet_hid_key(int key, int down);
+ void sweet_keys_init(void);
+@@ -483,6 +484,131 @@ wp210_lk_params(const char *what, const char *s, size_t len, bool lines)
+ 	printf("SWEET RESET: LK %s: %u parameters:%s%s\n", what, count, names, cut ? " ..." : "");
+ }
+ 
++/*
++ * 0293: the preloader's and LK's own logs of this boot (MediaTek log_store,
++ * what Android shows in /proc/pl_lk): why the preloader thinks the phone
++ * started (RGU status, PMIC power-on/off status, boot reason), read before
++ * anything cleared it. LK's /chosen log_store = <SRAM header, size>; the
++ * DRAM buffer is the reserved "mediatek,log_store" region of the stock
++ * device tree (0x7ffbf000, 256 KiB). Buffer: struct pl_lk_log {sig,
++ * buff_size, off_pl, sz_pl, pl_flag, off_lk, sz_lk, lk_flag}, then the
++ * preloader text, then LK's. Lines naming a serial number or IMEI are left
++ * out. Also the first words of the SRAM header and of ram_console.
++ */
++#define WP210_LOGSTORE_DRAM_PA  0x7ffbf000u
++#define WP210_LOGSTORE_DRAM_LEN 0x40000u
++static uint32_t wp210_logstore_pa, wp210_logstore_len, wp210_ramcon_pa, wp210_ramcon_len;
++
++static bool
++wp210_has_ci(const char *s, size_t n, const char *w)
++{
++	size_t wl = strlen(w);
++	for (size_t i = 0; i + wl <= n; i++) {
++		size_t k = 0;
++		while (k < wl && (s[i + k] | 0x20) == w[k]) {
++			k++;
++		}
++		if (k == wl) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static unsigned
++wp210_print_text(const char *tag, const char *s, uint32_t n, unsigned max_lines)
++{
++	uint32_t i = 0;
++	unsigned lines = 0;
++	while (i < n && lines < max_lines) {
++		uint32_t st = i;
++		while (i < n && s[i] != '\n' && s[i] != 0) {
++			i++;
++		}
++		uint32_t len = i - st;
++		if (i < n) {
++			i++;
++		}
++		while (len > 0 && (s[st + len - 1] == '\r' || s[st + len - 1] == ' ')) {
++			len--;
++		}
++		if (len == 0 || wp210_has_ci(s + st, len, "serial") || wp210_has_ci(s + st, len, "imei") ||
++		    wp210_has_ci(s + st, len, "meid")) {
++			continue;
++		}
++		char line[200];
++		uint32_t m = MIN(len, (uint32_t)sizeof(line) - 1);
++		for (uint32_t k = 0; k < m; k++) {
++			char c = s[st + k];
++			line[k] = (c >= 0x20 && c < 0x7f) ? c : '.';
++		}
++		line[m] = 0;
++		printf("%s%s\n", tag, line);
++		lines++;
++	}
++	return lines;
++}
++
++static void
++wp210_words(const char *what, uint64_t pa, unsigned count)
++{
++	vm_size_t sz = round_page((pa & PAGE_MASK) + count * 4u);
++	vm_offset_t m = ml_io_map_unmappable(pa & ~(uint64_t)PAGE_MASK, sz, VM_WIMG_WCOMB);
++	const uint8_t *w = (const uint8_t *)m + (pa & PAGE_MASK);
++	char line[300];
++	size_t n = 0;
++	unsigned shown = 0;
++	for (unsigned i = 0; i < count; i++) {
++		uint32_t v = wp210_le32(w + 4 * i);
++		if (v == 0) {
++			continue;
++		}
++		if (n > sizeof(line) - 20) {
++			printf("SWEET RESET: %s:%s\n", what, line);
++			n = 0;
++		}
++		n += (size_t)snprintf(line + n, sizeof(line) - n, " %03x=%08x", 4 * i, v);
++		shown++;
++	}
++	printf("SWEET RESET: %s:%s%s\n", what, n ? line : "", shown ? "" : " all zero");
++	ml_io_unmap(m, sz);
++}
++
++static void
++wp210_bootlogs(void)
++{
++	vm_size_t sz = WP210_LOGSTORE_DRAM_LEN;
++	vm_offset_t m = ml_io_map_unmappable(WP210_LOGSTORE_DRAM_PA, sz, VM_WIMG_WCOMB);
++	const uint8_t *b = (const uint8_t *)m;
++	uint32_t h[8];
++	for (int i = 0; i < 8; i++) {
++		h[i] = wp210_le32(b + 4 * i);
++	}
++	printf("SWEET RESET: log_store at %#x: sig %#x size %#x preloader %#x+%#x (flag %#x) LK %#x+%#x (flag %#x)\n",
++	    WP210_LOGSTORE_DRAM_PA, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
++	unsigned pl = 0, lk = 0;
++	if (h[2] >= 32 && h[2] < sz && h[3] <= sz - h[2]) {
++		pl = wp210_print_text("SWEET PL: ", (const char *)b + h[2], h[3], 2500);
++	}
++	if (h[5] >= 32 && h[5] < sz && h[6] <= sz - h[5]) {
++		lk = wp210_print_text("SWEET LK: ", (const char *)b + h[5], h[6], 2500);
++	}
++	if (pl == 0 && lk == 0) {
++		printf("SWEET RESET: log_store layout not recognised: its first 8 KiB as text\n");
++		(void)wp210_print_text("SWEET PL?: ", (const char *)b + 32, 8192 - 32, 400);
++	}
++	printf("SWEET RESET: log_store: %u preloader lines, %u LK lines\n", pl, lk);
++	ml_io_unmap(m, sz);
++	sweet_log_flush_now(1);
++	if (wp210_logstore_pa != 0) {
++		wp210_words("log_store SRAM header", wp210_logstore_pa, 24);
++		sweet_log_flush_now(1);
++	}
++	if (wp210_ramcon_pa != 0) {
++		wp210_words("ram_console", wp210_ramcon_pa, 96);
++	}
++}
++
+ static void
+ wp210_lk_reason(void)
+ {
+@@ -551,6 +677,12 @@ wp210_lk_reason(void)
+ 						rd_start = len == 8 ? ((uint64_t)wp210_be32(p) << 32) | wp210_be32(p + 4) : len == 4 ? wp210_be32(p) : 0;
+ 					} else if (nl == 16 && memcmp(name, "linux,initrd-end", 16) == 0) {
+ 						rd_end = len == 8 ? ((uint64_t)wp210_be32(p) << 32) | wp210_be32(p + 4) : len == 4 ? wp210_be32(p) : 0;
++					} else if (nl == 9 && memcmp(name, "log_store", 9) == 0 && len >= 8) {
++						wp210_logstore_pa = wp210_be32(p);
++						wp210_logstore_len = wp210_be32(p + 4);
++					} else if (nl == 11 && memcmp(name, "ram_console", 11) == 0 && len >= 8) {
++						wp210_ramcon_pa = wp210_be32(p);
++						wp210_ramcon_len = wp210_be32(p + 4);
+ 					} else if (len <= 64 && (len & 3) == 0 && (wp210_has(name, nl, "atag,boot") ||
+ 					    wp210_has(name, nl, "reason") || wp210_has(name, nl, "wdt"))) {
+ 						char hex[200];
+@@ -589,6 +721,10 @@ wp210_lk_reason(void)
+ 		}
+ 		ml_io_unmap(b, bsz);
+ 	}
++	printf("SWEET RESET: LK /chosen log_store %#x+%#x, ram_console %#x+%#x; reading the boot logs\n",
++	    wp210_logstore_pa, wp210_logstore_len, wp210_ramcon_pa, wp210_ramcon_len);
++	sweet_log_flush_now(1);
++	wp210_bootlogs();
+ }
+ 
+ static void
+@@ -621,6 +757,17 @@ wp210_reset_info(void)
+ 			}
+ 		}
+ 		printf("%s\n", line);
++		/* 0293: the stock device tree's logstore node keeps a boot record in MT6363 register 0xa0d */
++		m = (size_t)snprintf(line, sizeof(line), "SWEET RESET: MT6363 a08-a0f:");
++		for (uint32_t a = 0xa08; a < 0xa10 && m < sizeof(line); a++) {
++			uint32_t v = 0;
++			if (wp210_pmic_rd(4, a, &v) != 0) {
++				m += (size_t)snprintf(line + m, sizeof(line) - m, " --");
++			} else {
++				m += (size_t)snprintf(line + m, sizeof(line) - m, " %02x", v);
++			}
++		}
++		printf("%s\n", line);
+ 	}
+ }
+ 
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 16935ab..c324e71 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1783,6 +1783,8 @@ extern int wp210_tone(uint32_t mode, uint32_t ms);
+ extern int wp210_wifi(uint32_t stage);
+ extern void sweet_iolog_set(const char *names);
+ extern int wp210_hb_secs;
++extern volatile uint32_t sweet_idle_spin_mask;          /* osfmk/arm64/cpu.c (0293) */
++extern volatile uint32_t sweet_bl_min;                  /* iokit/Kernel/arm/SweetFramebuffer.cpp (0293) */
+ 
+ static int
+ sweet_ctl_write(struct uio *uio)
+@@ -1850,6 +1852,18 @@ sweet_ctl_write(struct uio *uio)
+ 		printf("SWEET CTL: sync now; periodic sync every %u s%s\n", sweet_sync_secs, sweet_sync_secs ? "" : " (off)");
+ 		return 0;
+ 	}
++	if (wl == 4 && strncmp(p, "idle", 4) == 0) {
++		/* "idle N" (0293): CPUs in mask N (1 = CPU 0) spin instead of WFI; 0 back to normal */
++		sweet_idle_spin_mask = arg;
++		printf("SWEET CTL: CPU mask %#x kept out of WFI\n", arg);
++		return 0;
++	}
++	if (wl == 5 && strncmp(p, "blmin", 5) == 0) {
++		/* "blmin N" (0293): the panel level never below N (of 255; 0 = normal) */
++		sweet_bl_min = arg;
++		printf("SWEET CTL: minimum panel level %u\n", arg);
++		return 0;
++	}
+ 	if (wl == 2 && strncmp(p, "hb", 2) == 0) {
+ 		/* "hb N" (0292): standby heartbeat every N s while the display is off (0 stops) */
+ 		wp210_hb_secs = (int)arg;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 00e636c..0f96cff 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -113,6 +113,9 @@ extern "C" int sweet_fbcon_mtk_bl(uint32_t level);
+ extern "C" volatile int sweet_display_dark;
+ extern "C" void sweet_log_kick(void);
+ extern "C" void sweet_sync_kick(void);
++/* 0293: /dev/sweetctl "blmin N": the panel never goes below level N of 255 (standby-restart test) */
++extern "C" volatile uint32_t sweet_bl_min;
++volatile uint32_t sweet_bl_min;
+ #include "../../../bsd/dev/sweet_gpu.h"
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ /* Read by bsd/dev/sweet_perf.c. */
+@@ -588,6 +591,9 @@ AppleARMBacklight::startBacklight(void)
+ void
+ AppleARMBacklight::apply(uint32_t level)
+ {
++	if (level < sweet_bl_min) {
++		level = sweet_bl_min > SWEET_BL_MAX ? SWEET_BL_MAX : sweet_bl_min;
++	}
+ 	if (fKnown && level == fLevel) {
+ 		return;
+ 	}
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index c670765..975eaf6 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -120,6 +120,9 @@ sysreg_restore_t sysreg_restore __attribute__((section("__DATA, __const"))) = {
+ //  1 : normal
+ //  2 : overhead simulation (delay & flags)
+ TUNABLE(unsigned int, wfi, "wfi", 1);
++#if defined(SWEET)
++volatile uint32_t sweet_idle_spin_mask;                 /* 0293: bsd/dev/sweet_ufs.c "idle N" */
++#endif
+ #if DEVELOPMENT || DEBUG
+ 
+ // wfi_flags
+@@ -493,6 +496,12 @@ cpu_idle(void)
+ 	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
+ 		idle_disallowed = true;
+ 	}
++#if defined(SWEET)
++	/* 0293: /dev/sweetctl "idle N": the CPUs in mask N spin instead of waiting in WFI (standby-restart test) */
++	if (__improbable((sweet_idle_spin_mask >> cpu_data_ptr->cpu_number) & 1u)) {
++		idle_disallowed = true;
++	}
++#endif
+ 
+ 	if (__improbable(idle_disallowed)) {
+ 		Idle_load_context();
