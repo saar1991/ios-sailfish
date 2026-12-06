@@ -1,0 +1,576 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 03fe29f..fa3f611 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -39,6 +39,8 @@
+ #include <sys/signal.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);     /* 0292 */
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void sweet_hid_key(int key, int down);
+ void sweet_keys_init(void);
+@@ -392,6 +394,238 @@ out:
+ /* 0257: the latest MT6363 TOPSTATUS (bit 2: USB power present), ~0u until read; for SweetBattery */
+ volatile uint32_t wp210_topstatus = ~0u;
+ 
++/*
++ * 0292: why does the phone restart by itself? Several times now, 65-85 s
++ * after the display went off, with no software restart, no panic and no
++ * sleep attempt in the log. Read once at boot:
++ *  - TOPRGU (MediaTek's watchdog and reset unit, 0x1c007000): mode, length,
++ *    status (the last reset's cause, unless the preloader cleared it on its
++ *    way), the non-reset registers and the outside reset requests;
++ *  - the MT6363 PMIC's (SPMI 4) registers 0x00-0x3f (power-on/off status);
++ *  - LK's boot reason, from LK's device tree at the boot image's tags
++ *    address 0x47c80000 (the loader leaves it alone): /chosen's properties,
++ *    then the bootargs parameters and the bootconfig parameters (Android 12+,
++ *    appended to LK's initrd) whose names mention a reason. Only those are
++ *    printed in full; of the others only the names (no serial numbers).
++ *    Read at 100 s (after the good-boot mark, the log flushed first), not
++ *    at boot: memory this kernel never used before.
++ */
++#define WP210_RGU_PA            0x1c007000u
++#define WP210_LKDTB_PA          0x47c80000u
++static vm_offset_t wp210_rgu;
++
++static uint32_t
++wp210_be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++
++static uint32_t
++wp210_le32(const uint8_t *p)
++{
++	return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
++}
++
++static bool
++wp210_has(const char *s, size_t n, const char *w)
++{
++	size_t wl = strlen(w);
++	for (size_t i = 0; i + wl <= n; i++) {
++		if (strncmp(s + i, w, wl) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* "key=value" parameters split by spaces, or bootconfig "key = value" lines */
++static void
++wp210_lk_params(const char *what, const char *s, size_t len, bool lines)
++{
++	static const char *const words[] = {"reason", "wdt", "panic", "mrdump", "reboot", "rgu", "aee", "bootmode", "boot_mode"};
++	char names[900];
++	size_t nn = 0, i = 0;
++	unsigned count = 0;
++	bool cut = false;
++	names[0] = 0;
++	while (i < len) {
++		while (i < len && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t' || s[i] == 0)) {
++			i++;
++		}
++		size_t st = i;
++		while (i < len && s[i] != '\n' && s[i] != 0 && (lines || s[i] != ' ')) {
++			i++;
++		}
++		if (i == st) {
++			break;
++		}
++		size_t kl = 0;
++		while (st + kl < i && s[st + kl] != '=' && s[st + kl] != ' ') {
++			kl++;
++		}
++		count++;
++		if (nn + kl + 2 < sizeof(names)) {
++			names[nn++] = ' ';
++			memcpy(names + nn, s + st, kl);
++			nn += kl;
++			names[nn] = 0;
++		} else {
++			cut = true;
++		}
++		bool want = kl == 16 && strncmp(s + st, "androidboot.mode", 16) == 0;
++		for (unsigned w = 0; !want && w < sizeof(words) / sizeof(words[0]); w++) {
++			want = wp210_has(s + st, kl, words[w]);
++		}
++		if (want) {
++			printf("SWEET RESET: LK %s: %.*s\n", what, (int)MIN(i - st, (size_t)160), s + st);
++		}
++	}
++	printf("SWEET RESET: LK %s: %u parameters:%s%s\n", what, count, names, cut ? " ..." : "");
++}
++
++static void
++wp210_lk_reason(void)
++{
++	vm_size_t sz = 0x4000;
++	vm_offset_t m = ml_io_map_unmappable(WP210_LKDTB_PA, sz, VM_WIMG_WCOMB);
++	const uint8_t *fdt = (const uint8_t *)m;
++	uint32_t total = wp210_be32(fdt + 4);
++	if (wp210_be32(fdt) != 0xd00dfeedu || total < 64 || total > (4u << 20)) {
++		printf("SWEET RESET: no LK device tree at %#x (%08x %08x)\n", WP210_LKDTB_PA, wp210_be32(fdt), total);
++		ml_io_unmap(m, sz);
++		return;
++	}
++	ml_io_unmap(m, sz);
++	sz = round_page(total);
++	m = ml_io_map_unmappable(WP210_LKDTB_PA, sz, VM_WIMG_WCOMB);
++	fdt = (const uint8_t *)m;
++	uint32_t off_struct = wp210_be32(fdt + 8), off_strings = wp210_be32(fdt + 12);
++	uint32_t size_strings = wp210_be32(fdt + 32), size_struct = wp210_be32(fdt + 36);
++	uint64_t rd_start = 0, rd_end = 0;
++	char props[900];
++	size_t pn = 0;
++	bool cut = false;
++	props[0] = 0;
++	if (off_struct < total && off_strings < total && size_struct <= total - off_struct &&
++	    size_strings <= total - off_strings) {
++		const uint8_t *p = fdt + off_struct, *e = p + size_struct;
++		int depth = 0;
++		bool chosen = false;
++		while (p + 4 <= e) {
++			uint32_t tok = wp210_be32(p);
++			p += 4;
++			if (tok == 1) {                 /* FDT_BEGIN_NODE */
++				size_t l = strnlen((const char *)p, (size_t)(e - p));
++				if (l == (size_t)(e - p)) {
++					break;
++				}
++				if (++depth == 2) {
++					chosen = l == 6 && memcmp(p, "chosen", 6) == 0;
++				}
++				p += (l + 4) & ~(size_t)3;
++			} else if (tok == 2) {          /* FDT_END_NODE */
++				if (chosen && depth == 2) {
++					break;
++				}
++				depth--;
++			} else if (tok == 3) {          /* FDT_PROP */
++				if (p + 8 > e) {
++					break;
++				}
++				uint32_t len = wp210_be32(p), nameoff = wp210_be32(p + 4);
++				p += 8;
++				if (len > (size_t)(e - p)) {
++					break;
++				}
++				if (chosen && depth == 2 && nameoff < size_strings) {
++					const char *name = (const char *)(fdt + off_strings + nameoff);
++					size_t nl = strnlen(name, size_strings - nameoff);
++					if (pn + nl + 16 < sizeof(props)) {
++						pn += (size_t)snprintf(props + pn, sizeof(props) - pn, " %.*s(%u)", (int)nl, name, len);
++					} else {
++						cut = true;
++					}
++					if (nl == 8 && memcmp(name, "bootargs", 8) == 0) {
++						wp210_lk_params("bootargs", (const char *)p, strnlen((const char *)p, len), false);
++					} else if (nl == 18 && memcmp(name, "linux,initrd-start", 18) == 0) {
++						rd_start = len == 8 ? ((uint64_t)wp210_be32(p) << 32) | wp210_be32(p + 4) : len == 4 ? wp210_be32(p) : 0;
++					} else if (nl == 16 && memcmp(name, "linux,initrd-end", 16) == 0) {
++						rd_end = len == 8 ? ((uint64_t)wp210_be32(p) << 32) | wp210_be32(p + 4) : len == 4 ? wp210_be32(p) : 0;
++					} else if (len <= 64 && (len & 3) == 0 && (wp210_has(name, nl, "atag,boot") ||
++					    wp210_has(name, nl, "reason") || wp210_has(name, nl, "wdt"))) {
++						char hex[200];
++						size_t hn = 0;
++						hex[0] = 0;
++						for (uint32_t k = 0; k < len; k += 4) {
++							hn += (size_t)snprintf(hex + hn, sizeof(hex) - hn, " %08x", wp210_le32(p + k));
++						}
++						printf("SWEET RESET: LK /chosen %.*s:%s\n", (int)nl, name, hex);
++					}
++				}
++				p += (len + 3) & ~(uint32_t)3;
++			} else if (tok != 4) {          /* not FDT_NOP: FDT_END or damage */
++				break;
++			}
++		}
++	}
++	printf("SWEET RESET: LK device tree at %#x, %u bytes; /chosen:%s%s\n", WP210_LKDTB_PA, total, props, cut ? " ..." : "");
++	ml_io_unmap(m, sz);
++
++	/* bootconfig: [parameters][size le32][checksum le32]"#BOOTCONFIG\n" at the initrd's end */
++	if (rd_end > rd_start + 32 && rd_end - rd_start < (512ull << 20)) {
++		uint64_t base = (rd_end - MIN(rd_end - rd_start, 0x10000ull)) & ~(uint64_t)PAGE_MASK;
++		vm_size_t bsz = round_page(rd_end - base);
++		vm_offset_t b = ml_io_map_unmappable(base, bsz, VM_WIMG_WCOMB);
++		const uint8_t *end = (const uint8_t *)b + (rd_end - base);
++		if (memcmp(end - 12, "#BOOTCONFIG\n", 12) == 0) {
++			uint32_t size = wp210_le32(end - 20);
++			if (size > 0 && size <= rd_end - base - 20) {
++				wp210_lk_params("bootconfig", (const char *)(end - 20 - size), size, true);
++			} else {
++				printf("SWEET RESET: LK bootconfig size %u out of range\n", size);
++			}
++		} else {
++			printf("SWEET RESET: LK initrd %#llx-%#llx: no bootconfig\n", rd_start, rd_end);
++		}
++		ml_io_unmap(b, bsz);
++	}
++}
++
++static void
++wp210_reset_info(void)
++{
++	static const uint16_t offs[] = {0x00, 0x04, 0x0c, 0x10, 0x20, 0x24, 0x30, 0x34, 0x38, 0x40, 0x44, 0x48};
++	char line[400];
++	size_t m;
++	wp210_rgu = ml_io_map(WP210_RGU_PA, 0x1000);
++	if (wp210_rgu != 0) {
++		m = (size_t)snprintf(line, sizeof(line), "SWEET RESET: TOPRGU");
++		for (unsigned i = 0; i < sizeof(offs) / sizeof(offs[0]) && m < sizeof(line); i++) {
++			m += (size_t)snprintf(line + m, sizeof(line) - m, " %02x=%x", offs[i],
++			    *(volatile uint32_t *)(wp210_rgu + offs[i]));
++		}
++		printf("%s\n", line);
++		uint32_t sta = *(volatile uint32_t *)(wp210_rgu + 0x0c);
++		printf("SWEET RESET: TOPRGU status %#x:%s%s%s%s (0: power-on reset, or cleared by the preloader)\n", sta,
++		    (sta >> 31) & 1 ? " hardware-watchdog" : "", (sta >> 30) & 1 ? " software-reset" : "",
++		    (sta >> 1) & 1 ? " SPM" : "", (sta & 0x3ffffffdu) != 0 ? " other" : "");
++	}
++	if (wp210_pmif != 0) {
++		m = (size_t)snprintf(line, sizeof(line), "SWEET RESET: MT6363 00-3f:");
++		for (uint32_t a = 0; a < 0x40 && m < sizeof(line); a++) {
++			uint32_t v = 0;
++			if (wp210_pmic_rd(4, a, &v) != 0) {
++				m += (size_t)snprintf(line + m, sizeof(line) - m, "%s--", (a & 15) ? " " : " | ");
++			} else {
++				m += (size_t)snprintf(line + m, sizeof(line) - m, "%s%02x", (a & 15) ? " " : " | ", v);
++			}
++		}
++		printf("%s\n", line);
++	}
++}
++
++static void wp210_standby_tick(void);
++
+ /*
+  * 0263: the date and time from the MT6685 RTC (SPMI slave 9, RTC at 0x580;
+  * Linux rtc-mt6685.c): TC_SEC..TC_YEA at +0x12..+0x1e, one 16-bit register
+@@ -464,6 +698,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 	(void)arg;
+ 	(void)result;
+ 	wp210_rtc_set_clock();
++	wp210_reset_info();                                     /* 0292 */
+ 	if (wp210_keymap) {
+ 		code[0] = 2;            /* volume down */
+ 		code[1] = KEY_HOME;     /* red side key */
+@@ -514,6 +749,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 				}
+ 			}
+ 		}
++		wp210_standby_tick();                           /* 0292 */
+ 		keys_wait();
+ 	}
+ }
+@@ -8359,4 +8595,74 @@ sweet_keys_init(void)
+ 		printf("SWEET KEYS: kernel_thread_start failed %d\n", kr);
+ 	}
+ }
++/*
++ * 0292: standby watch, from the keys thread (every 20 ms). Once a second the
++ * watchdog: switched off if something started it (the loader leaves it off;
++ * a watchdog reset makes LK enter its memory-dump mode), and logged. While
++ * the display is off (the log is then flushed every second), a line every
++ * wp210_hb_secs (2; "hb N" in /dev/sweetctl) with the watchdog, the SPM and
++ * the power state: the last one before a restart shows when the system
++ * stopped and whether anything changed first.
++ */
++extern volatile int sweet_display_dark;
++int wp210_hb_secs = 2;
++static vm_offset_t wp210_hb_spm;
++static uint64_t wp210_hb_next, wp210_hb_line, wp210_dark_at;
++
++static void
++wp210_standby_tick(void)
++{
++	static bool lk_done;
++	uint64_t now = mach_absolute_time(), ns, dns, step;
++	if (now < wp210_hb_next) {
++		return;
++	}
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &step);
++	wp210_hb_next = now + step;
++	absolutetime_to_nanoseconds(now, &ns);
++	if (!lk_done && ns >= 100 * NSEC_PER_SEC) {
++		lk_done = true;
++		printf("SWEET RESET: reading LK's device tree at %#x\n", WP210_LKDTB_PA);
++		sweet_log_flush_now(1);
++		wp210_lk_reason();
++	}
++	if (wp210_rgu == 0) {
++		return;
++	}
++	uint32_t mode = *(volatile uint32_t *)(wp210_rgu + 0x00);
++	if (mode & 1u) {
++		printf("SWEET HB: watchdog found ON (mode %#x length %#x status %#x): switching it off\n", mode,
++		    *(volatile uint32_t *)(wp210_rgu + 0x04), *(volatile uint32_t *)(wp210_rgu + 0x0c));
++		*(volatile uint32_t *)(wp210_rgu + 0x00) = 0x22000000u | (mode & 0x00fffffeu);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		mode = *(volatile uint32_t *)(wp210_rgu + 0x00);
++	}
++	if (!sweet_display_dark) {
++		if (wp210_dark_at != 0) {
++			absolutetime_to_nanoseconds(now - wp210_dark_at, &dns);
++			printf("SWEET HB: display on again after %llu.%llu s\n", dns / NSEC_PER_SEC, (dns / 100000000u) % 10u);
++			wp210_dark_at = 0;
++		}
++		return;
++	}
++	if (wp210_dark_at == 0) {
++		wp210_dark_at = now;
++		wp210_hb_line = 0;
++	}
++	if (wp210_hb_secs <= 0 || now < wp210_hb_line) {
++		return;
++	}
++	nanoseconds_to_absolutetime((uint64_t)wp210_hb_secs * NSEC_PER_SEC, &step);
++	wp210_hb_line = now + step;
++	if (wp210_hb_spm == 0) {
++		wp210_hb_spm = ml_io_map(0x1c001000u, 0x1000);
++	}
++	uint32_t pc = wp210_hb_spm ? *(volatile uint32_t *)(wp210_hb_spm + 0x194) : 0;
++	uint32_t flag = wp210_hb_spm ? *(volatile uint32_t *)(wp210_hb_spm + 0x600) : 0;
++	absolutetime_to_nanoseconds(now - wp210_dark_at, &dns);
++	printf("SWEET HB: %llu.%llu s, dark %llu.%llu s: watchdog mode %#x status %#x nonrst %#x %#x | SPM pc %#x flag %#x | "
++	    "PMIC top %#x | Wi-Fi power %d up %d\n", ns / NSEC_PER_SEC, (ns / 100000000u) % 10u, dns / NSEC_PER_SEC,
++	    (dns / 100000000u) % 10u, mode, *(volatile uint32_t *)(wp210_rgu + 0x0c), *(volatile uint32_t *)(wp210_rgu + 0x20),
++	    *(volatile uint32_t *)(wp210_rgu + 0x24), pc, flag, wp210_topstatus, wf_power, wf_net_up);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 209c1fd..16935ab 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -51,6 +51,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+ static void sweet_log_start(void);
++static void sweet_sync_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_perf_init(void);
+@@ -1189,6 +1190,7 @@ sweet_ufs_init(void)
+ 		    done * UFS_BLOCK / 1024, ns / 1000000, ns ? done * UFS_BLOCK * 976563ull / ns : 0);
+ 	}
+ 	sweet_log_start();
++	sweet_sync_start();
+ 	sweet_dev_start();
+ 	sweet_sample_start();
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+@@ -1283,6 +1285,13 @@ sweet_log_kick(void)
+ static uint64_t sweet_log_flushed, sweet_log_seq;
+ static bool sweet_log_on, sweet_log_failed;
+ 
++/*
++ * 0292: set by AppleCLCD::setPower while the display is off. The phone has
++ * restarted by itself 65-85 s after the display went off, and the 10 s
++ * flushes lost the last seconds: in the dark the log is flushed every second.
++ */
++volatile int sweet_display_dark;
++
+ /* With sweet_ufs_lock held: the ring bytes not yet on storage, then the header. */
+ static int
+ sweet_log_flush_locked(void)
+@@ -1330,7 +1339,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, su.first_block + su.nblocks - SWEET_LOG_BLOCKS);
+ 	for (;;) {
+-		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
++		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (sweet_display_dark ? 1 : (int)sweet_log_secs));
+ 		if (sweet_log_failed) {
+ 			return;
+ 		}
+@@ -1406,6 +1415,55 @@ sweet_log_start(void)
+ 	}
+ }
+ 
++/*
++ * 0292: in this port nothing writes the root volume's cached changes back
++ * except reboot(2) (Apple's devices run APFS, which commits on its own
++ * timer), so a sudden restart loses them: the Wi-Fi switch turned on 110 s
++ * before the restart came back off. sync(2) every 30 s, and at once when
++ * the display goes dark. /dev/sweetctl: "sync" syncs now, "sync N" also
++ * sets the period (0: no periodic sync).
++ */
++extern int sync_internal(void);
++static int sweet_sync_chan;
++static uint32_t sweet_sync_secs = 30;
++static volatile int sweet_sync_req;
++
++void sweet_sync_kick(void);
++void
++sweet_sync_kick(void)
++{
++	sweet_sync_req = 1;
++	wakeup(&sweet_sync_chan);
++}
++
++static void __dead2
++sweet_sync_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t n = 0;
++	for (;;) {
++		(void)tsleep(&sweet_sync_chan, PZERO, "sweetsync", hz * (int)(sweet_sync_secs ? sweet_sync_secs : 3600));
++		if (sweet_sync_secs == 0 && !sweet_sync_req) {
++			continue;
++		}
++		sweet_sync_req = 0;
++		uint64_t t0 = mach_absolute_time(), ns;
++		(void)sync_internal();
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (++n <= 3 || ns > 2 * NSEC_PER_SEC) {
++			printf("SWEET SYNC: sync %u took %llu ms\n", n, ns / NSEC_PER_MSEC);
++		}
++	}
++}
++
++static void
++sweet_sync_start(void)
++{
++	thread_t thread;
++	if (su.writable && kernel_thread_start(sweet_sync_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ /*
+  * 0265: working from iOS alone, over SSH (USB networking), without booting
+  * Android for every log and every kernel:
+@@ -1724,6 +1782,7 @@ extern int wp210_torch(int on);
+ extern int wp210_tone(uint32_t mode, uint32_t ms);
+ extern int wp210_wifi(uint32_t stage);
+ extern void sweet_iolog_set(const char *names);
++extern int wp210_hb_secs;
+ 
+ static int
+ sweet_ctl_write(struct uio *uio)
+@@ -1778,6 +1837,25 @@ sweet_ctl_write(struct uio *uio)
+ 		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf; "wifi 21" (0287): Wi-Fi for iOS (en0, wifid, data) */
+ 		return wp210_wifi(arg);
+ 	}
++	if (wl == 4 && strncmp(p, "sync", 4) == 0) {
++		/* "sync" (0292): sync the volumes now; "sync N": and every N s from now on (0: no periodic sync) */
++		const char *q = word_end;
++		while (*q == ' ') {
++			q++;
++		}
++		if (*q >= '0' && *q <= '9') {
++			sweet_sync_secs = arg;
++		}
++		sweet_sync_kick();
++		printf("SWEET CTL: sync now; periodic sync every %u s%s\n", sweet_sync_secs, sweet_sync_secs ? "" : " (off)");
++		return 0;
++	}
++	if (wl == 2 && strncmp(p, "hb", 2) == 0) {
++		/* "hb N" (0292): standby heartbeat every N s while the display is off (0 stops) */
++		wp210_hb_secs = (int)arg;
++		printf("SWEET CTL: standby heartbeat every %u s%s\n", arg, arg ? "" : " (off)");
++		return 0;
++	}
+ 	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
+ 		/* "iolog NAME[,NAME]" (0275): trace these processes' IOKit lookups */
+ 		char *e = a;
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 1f31b5b..a1a29b5 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -556,6 +556,7 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" volatile int sweet_display_dark;     /* 0292, bsd/dev/sweet_ufs.c */
+ /*
+  * WP210 (0291): no system sleep. The port cannot suspend a CPU
+  * (SweetCPU::haltCPU panics), so a sleep would end in a panic, and the
+@@ -1916,6 +1917,21 @@ IOPMrootDomain::setProperties( OSObject * props_obj )
+ 
+ 	while ((key = (const OSSymbol *) iter->getNextObject()) &&
+ 	    (obj = dict->getObject(key))) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		{
++			/* 0292: root domain settings from user space (powerd): the first 60, and 100 more while the display is off */
++			static uint32_t sweet_set, sweet_set_dark;
++			bool dark = sweet_display_dark != 0;
++			if (++sweet_set <= 60 || (dark && ++sweet_set_dark <= 100)) {
++				OSSharedPtr<OSString> who(IOCopyLogNameForPID(proc_selfpid()), OSNoRetain);
++				OSNumber *sn = OSDynamicCast(OSNumber, obj);
++				OSBoolean *sb = OSDynamicCast(OSBoolean, obj);
++				IOLog("SWEET PM: %s sets root domain \"%s\" = %s%llu (%s)\n", who ? who->getCStringNoCopy() : "?",
++				    key->getCStringNoCopy(), sb ? (sb->isTrue() ? "true " : "false ") : sn ? "" : "(object) ",
++				    sn ? sn->unsigned64BitValue() : 0ULL, dark ? "display off" : "display on");
++			}
++		}
++#endif
+ 		if (key->isEqualTo(publish_simulated_battery_string.get())) {
+ 			if (OSDynamicCast(OSBoolean, obj)) {
+ 				publishResource(key, kOSBooleanTrue);
+diff --git a/iokit/Kernel/RootDomainUserClient.cpp b/iokit/Kernel/RootDomainUserClient.cpp
+index 5af17b3..dcb8924 100644
+--- a/iokit/Kernel/RootDomainUserClient.cpp
++++ b/iokit/Kernel/RootDomainUserClient.cpp
+@@ -38,6 +38,9 @@
+ #include <IOKit/pwr_mgt/IOPMLibDefs.h>
+ #include <IOKit/pwr_mgt/IOPMPrivate.h>
+ #include <sys/proc.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" volatile int sweet_display_dark;     /* 0292, bsd/dev/sweet_ufs.c */
++#endif
+ 
+ #define super IOUserClient2022
+ 
+@@ -505,6 +508,24 @@ RootDomainUserClient::externalMethodDispatched(OSObject * target, void * referen
+ 		return kIOReturnBadArgument;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * 0292: powerd's (and others') root domain calls: the first 100, then every
++	 * 100th; while the display is off (standby restarts), the first 300 there.
++	 */
++	{
++		static uint32_t sweet_calls, sweet_dark_calls;
++		uint32_t n = ++sweet_calls;
++		bool dark = sweet_display_dark != 0;
++		if (n <= 100 || n % 100 == 0 || (dark && ++sweet_dark_calls <= 300)) {
++			char name[32];
++			proc_selfname(name, (int)sizeof(name));
++			IOLog("SWEET PM: %s root domain call %u (%s) in0 %#llx -> %#x (call %u)\n", name, arguments->selector,
++			    dark ? "display off" : "display on", arguments->scalarInputCount ? arguments->scalarInput[0] : 0ULL,
++			    ret, n);
++		}
++	}
++#endif
+ 	return ret;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 93c949f..00e636c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -109,6 +109,10 @@ extern "C" void sweet_fbcon_mirror_row(uint32_t x, uint32_t y, const void *src,
+ extern "C" void sweet_fbcon_blank(bool blank);
+ extern "C" bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
+ extern "C" int sweet_fbcon_mtk_bl(uint32_t level);
++/* 0292 (bsd/dev/sweet_ufs.c): display off: log flushed every second, volumes synced */
++extern "C" volatile int sweet_display_dark;
++extern "C" void sweet_log_kick(void);
++extern "C" void sweet_sync_kick(void);
+ #include "../../../bsd/dev/sweet_gpu.h"
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ /* Read by bsd/dev/sweet_perf.c. */
+@@ -1500,6 +1504,11 @@ AppleCLCD::setPower(bool on)
+ 	}
+ 	IOLockUnlock(fPresentLock);
+ 	IOLog("SWEET FB: display %s\n", on ? "on" : "off");
++	sweet_display_dark = !on;
++	sweet_log_kick();
++	if (!on) {
++		sweet_sync_kick();
++	}
+ }
+ 
+ void
