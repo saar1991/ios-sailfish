@@ -32,18 +32,22 @@ index c279a3f..2347e97 100644
  	w[0] = 1;                                       /* version */
  	if (set) {
 diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
-index cfd1fbf..a4aacb1 100644
+index cfd1fbf..2cebc68 100644
 --- a/bsd/dev/sweet_keys.c
 +++ b/bsd/dev/sweet_keys.c
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,11 @@
  #include <sys/fcntl.h>
  #include <sys/uio.h>
  #include <sys/random.h>
 +#include <sys/kpi_mbuf.h>
++#include <sys/socket.h>
++#include <net/if.h>
++#include <net/kpi_interface.h>
++#include <netinet/in.h>
  
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-@@ -3159,7 +3160,7 @@ wf_mcu_on(int keep_awake)
+@@ -3159,7 +3164,7 @@ wf_mcu_on(int keep_awake)
  
  static vm_offset_t wf_pool;
  static uint8_t wf_seq;
@@ -52,7 +56,7 @@ index cfd1fbf..a4aacb1 100644
  static const uint8_t wf_txhw[5] = {0, 1, 2, 15, 16};
  
  static inline uint32_t
-@@ -3918,6 +3919,7 @@ out:
+@@ -3918,6 +3923,7 @@ out:
   *     EVENT_ID_SCAN_DONE (0x0d): every network heard is logged.
   */
  #define WF_MAX_BSS     48
@@ -60,7 +64,7 @@ index cfd1fbf..a4aacb1 100644
  
  struct wf_bss {
  	uint8_t bssid[6];
-@@ -3930,11 +3932,15 @@ struct wf_bss {
+@@ -3930,11 +3936,15 @@ struct wf_bss {
  	uint8_t nrates, rsn_len, dtim, ht, wmm;
  	uint8_t rates[16];                                        /* supported, then extended rates */
  	uint8_t rsn_ie[40];                                       /* RSN element body */
@@ -76,7 +80,7 @@ index cfd1fbf..a4aacb1 100644
  static void
  wf_rx_frame(const uint8_t *p, uint32_t n)
  {
-@@ -3989,6 +3995,7 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
+@@ -3989,6 +3999,7 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
  			rssi = (int)(MIN(r, 220u) >> 1) - 110;
  		}
  	}
@@ -84,7 +88,7 @@ index cfd1fbf..a4aacb1 100644
  	uint8_t ch = (uint8_t)((dw3 >> 8) & 0xffu), ssid_len = 0, rsn = 0;
  	uint8_t rates[16], nr = 0, rsnb[40], rsnl = 0, dtim = 0, ht = 0, wmm = 0;
  	const uint8_t *ssid = NULL, *ie = f + 36;
-@@ -4057,6 +4064,15 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
+@@ -4057,6 +4068,15 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
  	}
  	b->ht |= ht;
  	b->wmm |= wmm;
@@ -100,7 +104,7 @@ index cfd1fbf..a4aacb1 100644
  	if (ssid != NULL && ssid_len > 0 && b->ssid_len == 0) {
  		memcpy(b->ssid, ssid, ssid_len);
  		b->ssid_len = ssid_len;
-@@ -4196,6 +4212,26 @@ struct wf_join_state {
+@@ -4196,6 +4216,26 @@ struct wf_join_state {
  };
  static struct wf_join_state wf_js;
  
@@ -127,7 +131,7 @@ index cfd1fbf..a4aacb1 100644
  static inline void
  wf_put16(uint8_t *p, uint32_t v)
  {
-@@ -4309,6 +4345,8 @@ wf_join_rx(const uint8_t *p, uint32_t n)
+@@ -4309,6 +4349,8 @@ wf_join_rx(const uint8_t *p, uint32_t n)
  	if (trans) {                                                   /* 802.3: DA, SA, type */
  		if (fl >= 14 && f[12] == 0x88 && f[13] == 0x8e) {
  			wf_join_eapol(f + 14, fl - 14);
@@ -136,7 +140,7 @@ index cfd1fbf..a4aacb1 100644
  		} else if (++wf_js.data <= 8 && fl >= 14) {
  			printf("SWEET WIFI: data frame (802.3, %u bytes): type %#06x, %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x\n",
  			    fl, ((uint32_t)f[12] << 8) | f[13], f[6], f[7], f[8], f[9], f[10], f[11], f[0], f[1], f[2], f[3], f[4], f[5]);
-@@ -4344,7 +4382,7 @@ wf_join_rx(const uint8_t *p, uint32_t n)
+@@ -4344,7 +4386,7 @@ wf_join_rx(const uint8_t *p, uint32_t n)
  			uint32_t r = f[24] | ((uint32_t)f[25] << 8);
  			printf("SWEET WIFI: %s by the AP: reason %u\n", sub == 0xc ? "DEAUTHENTICATED" : "DISASSOCIATED", r);
  			wf_js.deauth = (int)r;
@@ -145,7 +149,7 @@ index cfd1fbf..a4aacb1 100644
  			wf_hexdump("management frame from the AP", f, MIN(fl, 64u));
  		}
  		return;
-@@ -4353,6 +4391,13 @@ wf_join_rx(const uint8_t *p, uint32_t n)
+@@ -4353,6 +4395,13 @@ wf_join_rx(const uint8_t *p, uint32_t n)
  		uint32_t h = 24u + ((sub & 8u) ? 2u : 0u) + (((sub & 8u) && (f[1] & 0x80u)) ? 4u : 0u);
  		if (fl >= h + 8 && f[h] == 0xaa && f[h + 1] == 0xaa && f[h + 2] == 3 && f[h + 6] == 0x88 && f[h + 7] == 0x8e) {
  			wf_join_eapol(f + h + 8, fl - h - 8);
@@ -159,7 +163,7 @@ index cfd1fbf..a4aacb1 100644
  		} else if (++wf_js.data <= 4) {
  			wf_hexdump("data frame (802.11)", f, MIN(fl, 64u));
  		}
-@@ -4915,7 +4960,7 @@ wf_eapol_msg4(const uint8_t *ptk, const uint8_t *m3, uint32_t l3, const uint8_t
+@@ -4915,7 +4964,7 @@ wf_eapol_msg4(const uint8_t *ptk, const uint8_t *m3, uint32_t l3, const uint8_t
   * security-frame TXD (nic_txd_v2_compose_security_frame): WTBL of the AP,
   * non-802.11 header (Ethernet II), MCU queue 1, the BSS's lowest basic rate */
  static int
@@ -168,7 +172,7 @@ index cfd1fbf..a4aacb1 100644
  {
  	static uint8_t pkt[WF_CMDBUF];                            /* only the Wi-Fi thread sends */
  	uint32_t dw[8], len = 32u + 14u + el;
-@@ -4926,7 +4971,7 @@ wf_send_eapol(const uint8_t *e, uint32_t el, const uint8_t *da, const uint8_t *s
+@@ -4926,7 +4975,7 @@ wf_send_eapol(const uint8_t *e, uint32_t el, const uint8_t *da, const uint8_t *s
  	dw[0] = len | (10u << 16) | (2u << 23) | (1u << 25);     /* bytes, ether-type offset (12 + 8) / 2, format command, MCU queue 1 */
  	dw[1] = WF_AP_WIDX | (1u << 15) | (1u << 31);            /* WTBL, non-802.11 header, Ethernet II, long format */
  	dw[2] = (30u << 16) | (1u << 31);                        /* 2 s lifetime, fixed rate */
@@ -177,7 +181,7 @@ index cfd1fbf..a4aacb1 100644
  	dw[5] = pid | (1u << 9);
  	dw[6] = (uint32_t)rate << 16;
  	memcpy(pkt, dw, 32);
-@@ -4983,7 +5028,7 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
+@@ -4983,7 +5032,7 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
  	static uint8_t m[512], out[256];
  	uint8_t ptk[48], snonce[32], anonce[32], gtk[32], gid = 0, rsc[8];
  	uint32_t gl = 0, l, n, info;
@@ -186,7 +190,7 @@ index cfd1fbf..a4aacb1 100644
  	uint64_t t0 = mach_absolute_time(), ns = 0;
  
  	read_random(snonce, sizeof(snonce));
-@@ -5006,10 +5051,11 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
+@@ -5006,10 +5055,11 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
  			have_ptk = l != 0;
  			printf("SWEET WIFI: WPA2 message 1 of 4 -> message 2%s\n", l ? "" : ": NOT BUILT");
  			if (l) {
@@ -199,7 +203,7 @@ index cfd1fbf..a4aacb1 100644
  			if (l == 0) {
  				printf("SWEET WIFI: WPA2 message 3 of 4 REJECTED: %s\n", why == 2 ? "MIC wrong: is the password right?" :
  				    why == 3 ? "ANonce changed" : why == 4 ? "key data not readable" : why == 5 ? "no group key" :
-@@ -5020,12 +5066,17 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
+@@ -5020,12 +5070,17 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
  				continue;
  			}
  			printf("SWEET WIFI: WPA2 message 3 of 4 checked (group key ID %u, %u bytes) -> message 4\n", gid, gl);
@@ -218,7 +222,7 @@ index cfd1fbf..a4aacb1 100644
  		} else {
  			printf("SWEET WIFI: EAPOL-Key key info %#x ignored\n", info);
  		}
-@@ -5036,27 +5087,23 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
+@@ -5036,27 +5091,23 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
  	if (done != 0) {
  		printf("SWEET WIFI: WPA2 handshake NOT completed (%s)\n", wf_js.deauth >= 0 ? "the AP deauthenticated us" :
  		    !have_ptk ? "no message 1" : why == 2 ? "wrong password?" : "no message 3");
@@ -259,7 +263,7 @@ index cfd1fbf..a4aacb1 100644
  		return -1;
  	}
  	for (i = 0; i < clen && conf[i] != '\n' && conf[i] != '\r' && slen < 32; i++) {
-@@ -5074,21 +5121,57 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+@@ -5074,21 +5125,57 @@ wf_join(uint8_t *evt, const uint8_t *mac)
  	}
  	memset(conf, 0, clen);
  	kfree_data(conf, WF_CONF_MAX);
@@ -327,7 +331,7 @@ index cfd1fbf..a4aacb1 100644
  		goto out_early;
  	}
  	uint8_t band = b->ch <= 14 ? 1 : 2;
-@@ -5155,6 +5238,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+@@ -5155,6 +5242,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
  	if (wf_e_cmd(evt, 0x13, c, 200, "STA record (state 1)", 100, 4) != 0) {
  		goto out_early;
  	}
@@ -335,7 +339,7 @@ index cfd1fbf..a4aacb1 100644
  
  	/* 3. channel */
  	memset(c, 0, 24);
-@@ -5165,7 +5249,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+@@ -5165,7 +5253,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
  	o = 4000;
  	memcpy(c + 12, &o, 4);
  	if (wf_send_cmd(0x1c, 1, c, 24, &seq) != 0) {
@@ -344,7 +348,7 @@ index cfd1fbf..a4aacb1 100644
  	}
  	wf_join_pump(evt, 2000, &wf_js.grant);
  	if (wf_js.grant != 0) {
-@@ -5286,7 +5370,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+@@ -5286,7 +5374,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
  	if (wf_send_cmd(0x13, 1, c, 200, &seq) != 0) {
  		goto release;
  	}
@@ -353,7 +357,7 @@ index cfd1fbf..a4aacb1 100644
  	rc = 0;
  
  release:
-@@ -5295,39 +5379,839 @@ release:
+@@ -5295,39 +5383,882 @@ release:
  	c[2] = 1;                                                 /* CMD_CH_ACTION_ABORT */
  	c[10] = 4;
  	(void)wf_send_cmd(0x1c, 1, c, 24, &seq);
@@ -463,6 +467,7 @@ index cfd1fbf..a4aacb1 100644
 +extern void sailfish_wlan_iokit_link(bool up);
 +extern void sailfish_wlan_iokit_input(mbuf_t m);
 +extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t len);
++extern void sailfish_wlan_iokit_name(char *buf, size_t n);
 +void wp210_wlan_output(mbuf_t m);
 +int wp210_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len);
 +#define WF_EV_POWER_CHANGED 1
@@ -1113,12 +1118,45 @@ index cfd1fbf..a4aacb1 100644
 +	return err;
 +}
 +
++/* the interface as iOS set it up: name, up or down, IPv4 addresses (configd's DHCP) */
++static void
++wf_ios_addr(char *out, size_t n)
++{
++	char name[16];
++	ifnet_t ifp = NULL;
++	ifaddr_t *list = NULL;
++	int o, any = 0;
++	sailfish_wlan_iokit_name(name, sizeof(name));
++	if (name[0] == 0 || ifnet_find_by_name(name, &ifp) != 0 || ifp == NULL) {
++		(void)snprintf(out, n, "no interface yet");
++		return;
++	}
++	o = snprintf(out, n, "%s %s", name, (ifnet_flags(ifp) & IFF_UP) ? "up" : "down");
++	if (ifnet_get_address_list_family(ifp, &list, AF_INET) == 0 && list != NULL) {
++		for (unsigned i = 0; list[i] != NULL && o > 0 && (size_t)o + 20 < n; i++) {
++			struct sockaddr_in sin;
++			memset(&sin, 0, sizeof(sin));
++			if (ifaddr_address(list[i], (struct sockaddr *)&sin, sizeof(sin)) == 0 && sin.sin_family == AF_INET) {
++				const uint8_t *a = (const uint8_t *)&sin.sin_addr;
++				o += snprintf(out + o, n - (size_t)o, ", IPv4 %u.%u.%u.%u", a[0], a[1], a[2], a[3]);
++				any = 1;
++			}
++		}
++		ifnet_free_address_list(list);
++	}
++	if (!any && o > 0 && (size_t)o + 20 < n) {
++		(void)snprintf(out + o, n - (size_t)o, ", no IPv4 address");
++	}
++	ifnet_release(ifp);
++}
++
 +/* the Wi-Fi thread for iOS: never returns */
 +static void __dead2
 +wf_ios(uint8_t *evt, const uint8_t *mac)
 +{
-+	uint64_t t0 = mach_absolute_time(), now = 0, next_status = 30000000000ULL, rejoin_at = 0;
++	uint64_t t0 = mach_absolute_time(), now = 0, next_status = 30000000000ULL, rejoin_at = 0, next_addr = 2000000000ULL;
 +	uint32_t rejoin_ms = 1000;
++	static char addr[96], addr_last[96];
 +	char ssid[33];
 +	uint32_t slen = 0;
 +	uint8_t pmk[32];
@@ -1199,11 +1237,20 @@ index cfd1fbf..a4aacb1 100644
 +				printf("SWEET WIFI: rejoin failed, next try in %u s\n", rejoin_ms / 1000);
 +			}
 +		}
++		if (now >= next_addr) {                               /* what configd made of it, when it changes */
++			next_addr = now + 2000000000ULL;
++			wf_ios_addr(addr, sizeof(addr));
++			if (strcmp(addr, addr_last) != 0) {
++				printf("SWEET WIFI: iOS interface: %s (after %llu s)\n", addr, now / 1000000000ULL);
++				strlcpy(addr_last, addr, sizeof(addr_last));
++				sweet_log_kick();
++			}
++		}
 +		if (now >= next_status) {
 +			next_status = now + 30000000000ULL;
 +			printf("SWEET WIFI: run %llu s: %s (%d dBm, %u beacons); to the AP %u frames (%u failed, %u dropped), to iOS %u "
-+			    "frames (%u dropped, %u own echoes)\n", now / 1000000000ULL, wf_net_up ? "connected" : "not connected",
-+			    wf_cur.rssi, wf_cur_bcn, wf_tx_n, wf_tx_fail, wf_tx_drop, wf_rx_n, wf_rx_drop, wf_rx_echo);
++			    "frames (%u dropped, %u own echoes); %s\n", now / 1000000000ULL, wf_net_up ? "connected" : "not connected",
++			    wf_cur.rssi, wf_cur_bcn, wf_tx_n, wf_tx_fail, wf_tx_drop, wf_rx_n, wf_rx_drop, wf_rx_echo, addr_last);
 +			sweet_log_kick();
 +		}
 +		if (!busy) {
@@ -1216,7 +1263,7 @@ index cfd1fbf..a4aacb1 100644
  static int
  wf_scan(uint32_t variant)
  {
-@@ -5540,6 +6424,9 @@ wf_scan(uint32_t variant)
+@@ -5540,6 +6471,9 @@ wf_scan(uint32_t variant)
  		rc = 0;
  		printf("SWEET WIFI: stage E done: settings loaded, scan %s, %u networks\n", done ? "complete" : "INCOMPLETE",
  		    wf_nbss);
@@ -1226,7 +1273,7 @@ index cfd1fbf..a4aacb1 100644
  		if (variant & 8u) {
  			(void)wf_join(evt, mac);                          /* 'wifi 13' (0285) */
  		}
-@@ -5580,7 +6467,7 @@ wp210_wifi(uint32_t stage)
+@@ -5580,7 +6514,7 @@ wp210_wifi(uint32_t stage)
  	if (wp210_gpio == 0 || wp210_pmif == 0) {
  		return ENXIO;
  	}
@@ -1249,10 +1296,18 @@ index 8a876c5..fa074ba 100644
  	}
  	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
 diff --git a/iokit/Kernel/arm/SailfishWLAN.cpp b/iokit/Kernel/arm/SailfishWLAN.cpp
-index 18a32de..b14b1dc 100644
+index 18a32de..0c4aa3f 100644
 --- a/iokit/Kernel/arm/SailfishWLAN.cpp
 +++ b/iokit/Kernel/arm/SailfishWLAN.cpp
-@@ -124,8 +124,10 @@ static SailfishWLAN *gWLAN;
+@@ -109,6 +109,7 @@ public:
+ 	void link(bool up);
+ 	void input(mbuf_t m);
+ 	void event(uint32_t code, const void *data, uint32_t len);
++	void name(char *buf, size_t n);
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOEthernetInterface *fNetif;
+@@ -124,8 +125,10 @@ static SailfishWLAN *gWLAN;
  bool
  SailfishWLAN::start(IOService *provider)
  {
@@ -1265,7 +1320,7 @@ index 18a32de..b14b1dc 100644
  		return false;
  	}
  	IOLog("SAILFISH WLAN: IOEthernetController start\n");
-@@ -142,8 +144,10 @@ SailfishWLAN::start(IOService *provider)
+@@ -142,8 +145,10 @@ SailfishWLAN::start(IOService *provider)
  	}
  	media->release();
  	setSelectedMedium(fMedium);     /* SIOCGIFMEDIA's current type: IO80211.framework lists 802.11 interfaces by it */
@@ -1278,3 +1333,40 @@ index 18a32de..b14b1dc 100644
  	gWLAN = this;
  	IOLog("SAILFISH WLAN: IOEthernetController started, waiting for the radio\n");
  	return true;
+@@ -263,6 +268,19 @@ SailfishWLAN::event(uint32_t code, const void *data, uint32_t len)
+ 	kev_post_msg(&ev);
+ }
+ 
++/* The BSD name (en0, ...), empty before the interface is attached. */
++void
++SailfishWLAN::name(char *buf, size_t n)
++{
++	if (n == 0) {
++		return;
++	}
++	buf[0] = 0;
++	if (fNetif) {
++		snprintf(buf, n, "%s%u", fNetif->getNamePrefix(), fNetif->getUnitNumber());
++	}
++}
++
+ void
+ SailfishWLAN::link(bool up)
+ {
+@@ -308,6 +326,16 @@ sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t len)
+ 	}
+ }
+ 
++extern "C" void
++sailfish_wlan_iokit_name(char *buf, size_t n)
++{
++	if (gWLAN) {
++		gWLAN->name(buf, n);
++	} else if (n) {
++		buf[0] = 0;
++	}
++}
++
+ extern "C" void
+ sailfish_wlan_iokit_input(mbuf_t m)
+ {
