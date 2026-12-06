@@ -1934,7 +1934,7 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Factor the a80211 handler and the mbuf queue to call a chip backend; start SailfishWLAN on the WP210 without a boot-arg (args-fbbuf1 is full).
   - Data path: RX 802.3 (header-translated) → mbuf → inputPacket; TX at first through TX15 as 802.3 frames with the security-frame TXD (later TX ring 0 + TXP).
 - **0285 `wifi 13` (log ab2803cc, 2026-12-06):** stages A-E as before; scan complete with 42 BSS (deco13 -56 dBm ch 2). Stage F was skipped: "no /private/var/mobile/wifi/wifi.conf" (wf_file_read failed, error code not printed; the file was most likely never created). Next: create the file and test 0286 (join + WPA2) directly.
-## 0287: Wi-Fi for iOS, `wifi 21` (xnu run 47617001522; 47616778389 was cancelled to add the address report)
+## 0287: Wi-Fi for iOS, `wifi 21` (xnu run 47617186948; 47616778389 and 47617001522 were cancelled to add the address report and frame log)
 - `wifi 21` = wifi 5 + variant bit 4 (stage limit raised to 36; 21-36 = 5-20 + iOS mode). After stage E the thread never returns and keeps driver own (no own back).
 - SailfishWLAN.cpp: start() also runs with `wp210keys` (no boot-arg needed, args-fbbuf1 is full) and does not hold IOKit busy on the WP210 (it attaches late, by hand).
 - sailfish_wlan.c: sailfish_wlan_output and sailfish_wlan_a80211 hand off to wp210_wlan_output / wp210_wlan_a80211 while `wp210_wlan_active`.
@@ -1946,5 +1946,6 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - wf_join_ex(ssid, PMK, BSSID hint, keep): rescans once if the network is not in the table; result 1 / 21 (have PTK and MIC failure or no msg 3) / 2; failures clean up (deauth if authenticated, BSS info disconnected, CMD 0x14 remove STA record). wf_join = the `wifi 13` test.
   - Apple80211: as the Pixel's; CURRENT_NETWORK from a copy of the joined BSS; scan records carry the beacon's elements (whole elements, ≤1024 bytes); hidden networks left out; one request at a time (mutex). A join to the network already joined (same SSID + PMK) answers 1 without reconnecting.
 - The interface as configd set it up is logged when it changes (checked every 2 s) and in every status line: "iOS interface: en0 up, IPv4 a.b.c.d" (SailfishWLAN::name + ifnet_find_by_name / ifnet_get_address_list_family). The phone has no ifconfig, so this is the DHCP check.
+- The first 12 frames each way are logged ("to the AP: frame N" / "to iOS: frame N": length, Ethernet type, MACs; IPv4 addresses, protocol, TCP/UDP ports), so DHCP (UDP 68 -> 67 and back) shows in the log.
 - Expected log lines: "iOS interface attached", "join from wifi.conf: CONNECTED", "link UP for iOS", then "Apple80211 get/set …" from wifid, "run N s: connected … to the AP X frames … to iOS Y frames".
 - Open risks: configd may not configure a late en0; wifid may power-cycle or disassociate; scans pause nothing now but take the radio off-channel.
