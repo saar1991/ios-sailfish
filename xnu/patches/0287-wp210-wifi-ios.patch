@@ -32,7 +32,7 @@ index c279a3f..2347e97 100644
  	w[0] = 1;                                       /* version */
  	if (set) {
 diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
-index cfd1fbf..2cebc68 100644
+index cfd1fbf..e4c281f 100644
 --- a/bsd/dev/sweet_keys.c
 +++ b/bsd/dev/sweet_keys.c
 @@ -30,6 +30,11 @@
@@ -357,7 +357,7 @@ index cfd1fbf..2cebc68 100644
  	rc = 0;
  
  release:
-@@ -5295,39 +5383,882 @@ release:
+@@ -5295,39 +5383,910 @@ release:
  	c[2] = 1;                                                 /* CMD_CH_ACTION_ABORT */
  	c[10] = 4;
  	(void)wf_send_cmd(0x1c, 1, c, 24, &seq);
@@ -492,10 +492,35 @@ index cfd1fbf..2cebc68 100644
 +} wf_req;
 +static unsigned wf_tx_n, wf_tx_drop, wf_tx_fail, wf_rx_n, wf_rx_drop, wf_rx_echo;
 +
++/* the first frames each way, for the log: Ethernet type and length; IPv4 addresses, protocol and ports */
++static void
++wf_frame_log(const char *dir, const uint8_t *e, uint32_t len, unsigned *count)
++{
++	char ip[80];
++	uint32_t et;
++	if (++*count > 12 || len < 14) {
++		return;
++	}
++	et = ((uint32_t)e[12] << 8) | e[13];
++	ip[0] = 0;
++	if (et == 0x0800 && len >= 34) {
++		uint32_t ihl = (e[14] & 0xfu) * 4u, proto = e[23];
++		int o = snprintf(ip, sizeof(ip), ", IPv4 %u.%u.%u.%u -> %u.%u.%u.%u protocol %u", e[26], e[27], e[28], e[29], e[30], e[31],
++		    e[32], e[33], proto);
++		if ((proto == 6 || proto == 17) && ihl >= 20 && len >= 14 + ihl + 4 && o > 0 && (size_t)o < sizeof(ip)) {
++			(void)snprintf(ip + o, sizeof(ip) - (size_t)o, " ports %u -> %u", ((uint32_t)e[14 + ihl] << 8) | e[15 + ihl],
++			    ((uint32_t)e[16 + ihl] << 8) | e[17 + ihl]);
++		}
++	}
++	printf("SWEET WIFI: %s frame %u: %u bytes, type %#06x, %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x%s\n", dir,
++	    *count, len, et, e[6], e[7], e[8], e[9], e[10], e[11], e[0], e[1], e[2], e[3], e[4], e[5], ip);
++}
++
 +/* an Ethernet frame from the AP to iOS */
 +static void
 +wf_ios_input(const uint8_t *e, uint32_t len)
 +{
++	static unsigned logged;
 +	mbuf_t m = NULL;
 +	if (len < 14 || len > 1600) {
 +		wf_rx_drop++;
@@ -517,6 +542,7 @@ index cfd1fbf..2cebc68 100644
 +	mbuf_setlen(m, len);
 +	mbuf_pkthdr_setlen(m, len);
 +	wf_rx_n++;
++	wf_frame_log("to iOS:", e, len, &logged);
 +	sailfish_wlan_iokit_input(m);
 +}
 +
@@ -566,6 +592,7 @@ index cfd1fbf..2cebc68 100644
 +wf_ios_tx(void)
 +{
 +	static uint8_t fr[1600];
++	static unsigned logged;
 +	int busy = 0;
 +	for (unsigned k = 0; k < 32 && wf_ifq_lock != NULL; k++) {
 +		mbuf_t m = NULL;
@@ -584,6 +611,7 @@ index cfd1fbf..2cebc68 100644
 +		if (wf_net_up && len >= 14 && len <= sizeof(fr) && mbuf_copydata(m, 0, len, fr) == 0 &&
 +		    wf_send_data(fr, (uint32_t)len) == 0) {
 +			wf_tx_n++;
++			wf_frame_log("to the AP:", fr, (uint32_t)len, &logged);
 +		} else {
 +			wf_tx_fail++;
 +		}
@@ -1263,7 +1291,7 @@ index cfd1fbf..2cebc68 100644
  static int
  wf_scan(uint32_t variant)
  {
-@@ -5540,6 +6471,9 @@ wf_scan(uint32_t variant)
+@@ -5540,6 +6499,9 @@ wf_scan(uint32_t variant)
  		rc = 0;
  		printf("SWEET WIFI: stage E done: settings loaded, scan %s, %u networks\n", done ? "complete" : "INCOMPLETE",
  		    wf_nbss);
@@ -1273,7 +1301,7 @@ index cfd1fbf..2cebc68 100644
  		if (variant & 8u) {
  			(void)wf_join(evt, mac);                          /* 'wifi 13' (0285) */
  		}
-@@ -5580,7 +6514,7 @@ wp210_wifi(uint32_t stage)
+@@ -5580,7 +6542,7 @@ wp210_wifi(uint32_t stage)
  	if (wp210_gpio == 0 || wp210_pmif == 0) {
  		return ENXIO;
  	}
