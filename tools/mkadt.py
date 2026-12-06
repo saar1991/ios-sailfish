@@ -290,14 +290,17 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False, wp210=False):
             ('canvas-width', u32(750 if iphone8 else 1125)),
             ('canvas-height', u32(1334 if iphone8 else 2436)),
         ])] + ([
-        # Wi-Fi (bsd/dev/sailfish_wlan.c, QCA6174 on PCIe): launchd starts
-        # wifid only if the tree has a node named wlan; SailfishWLAN (the
-        # interface's controller) matches this nub.
+        # Wi-Fi (bsd/dev/sailfish_wlan.c, QCA6174 on PCIe; on the WP210 the
+        # MT6895's Wi-Fi in bsd/dev/sweet_keys.c behind the same SailfishWLAN):
+        # launchd starts wifid only if the tree has a node named wlan (without
+        # it the WP210's Settings showed Wi-Fi off, 0287). No kernel driver
+        # matches the node. The WP210 images use notes/adt/wp210-bigfirst-wlan.adt
+        # (tools/adt-add-wlan.py on wp210-bigfirst.adt: same seed and phandles).
         node('wlan', [
             ph(),
             ('device_type', cstr('wlan')),
             ('compatible', cstr('wlan-pcie,sailfish')),
-        ])] if pixel1 else []))
+        ])] if pixel1 or wp210 else []))
 
     fbcon = node('sweet-fbcon', [
         ph(),
