@@ -1,0 +1,1280 @@
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index c279a3f..2347e97 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -2735,10 +2735,18 @@ static mbuf_t wl_ifq[WL_IFQ];
+ static uint32_t wl_ifq_head, wl_ifq_count;
+ 
+ void sailfish_wlan_output(mbuf_t m);
++/* 0287: SailfishWLAN also fronts the WP210's MediaTek Wi-Fi (bsd/dev/sweet_keys.c) */
++extern int wp210_wlan_active;
++extern void wp210_wlan_output(mbuf_t m);
++extern int wp210_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len);
+ 
+ void
+ sailfish_wlan_output(mbuf_t m)
+ {
++	if (wp210_wlan_active) {
++		wp210_wlan_output(m);
++		return;
++	}
+ 	lck_mtx_lock(wl_ifq_lock);
+ 	if (wl_ifq_count == WL_IFQ || !wl_net_up) {
+ 		lck_mtx_unlock(wl_ifq_lock);
+@@ -2843,6 +2851,9 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 	uint32_t n = 0;
+ 	int err = EOPNOTSUPP;
+ 	bool up = wl_net_up;
++	if (wp210_wlan_active) {
++		return wp210_wlan_a80211(set, type, val, data, len);
++	}
+ 	bzero(w, sizeof(w));
+ 	w[0] = 1;                                       /* version */
+ 	if (set) {
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index cfd1fbf..a4aacb1 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -30,6 +30,7 @@
+ #include <sys/fcntl.h>
+ #include <sys/uio.h>
+ #include <sys/random.h>
++#include <sys/kpi_mbuf.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -3159,7 +3160,7 @@ wf_mcu_on(int keep_awake)
+ 
+ static vm_offset_t wf_pool;
+ static uint8_t wf_seq;
+-static uint32_t wf_var;                                     /* 'wifi N', N >= 5: N - 5; bit 0 no domain, 1 no NVRAM, 2 no PHY action, 3 join (0285) */
++static uint32_t wf_var;                                     /* 'wifi N', N >= 5: N - 5; bit 0 no domain, 1 no NVRAM, 2 no PHY action, 3 join (0285), 4 Wi-Fi for iOS (0287) */
+ static const uint8_t wf_txhw[5] = {0, 1, 2, 15, 16};
+ 
+ static inline uint32_t
+@@ -3918,6 +3919,7 @@ out:
+  *     EVENT_ID_SCAN_DONE (0x0d): every network heard is logged.
+  */
+ #define WF_MAX_BSS     48
++#define WF_IE_MAX      1024                                 /* the room in an Apple80211 scan record */
+ 
+ struct wf_bss {
+ 	uint8_t bssid[6];
+@@ -3930,11 +3932,15 @@ struct wf_bss {
+ 	uint8_t nrates, rsn_len, dtim, ht, wmm;
+ 	uint8_t rates[16];                                        /* supported, then extended rates */
+ 	uint8_t rsn_ie[40];                                       /* RSN element body */
++	uint16_t ie_len;                                          /* 0287: the elements, for iOS's scan records */
++	uint8_t ie[WF_IE_MAX];
+ };
+ static struct wf_bss wf_bss_tab[WF_MAX_BSS];
+ static unsigned wf_nbss, wf_bss_lost, wf_frames_mgmt, wf_frames_other;
+ static uint8_t wf_cmdpl[1500];                             /* command payload (stage E) */
+ 
++static int wf_rx_rssi = -127;                               /* 0287: of the last beacon or probe response */
++
+ static void
+ wf_rx_frame(const uint8_t *p, uint32_t n)
+ {
+@@ -3989,6 +3995,7 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
+ 			rssi = (int)(MIN(r, 220u) >> 1) - 110;
+ 		}
+ 	}
++	wf_rx_rssi = rssi;                                        /* 0287: for the connected AP's signal */
+ 	uint8_t ch = (uint8_t)((dw3 >> 8) & 0xffu), ssid_len = 0, rsn = 0;
+ 	uint8_t rates[16], nr = 0, rsnb[40], rsnl = 0, dtim = 0, ht = 0, wmm = 0;
+ 	const uint8_t *ssid = NULL, *ie = f + 36;
+@@ -4057,6 +4064,15 @@ wf_rx_frame(const uint8_t *p, uint32_t n)
+ 	}
+ 	b->ht |= ht;
+ 	b->wmm |= wmm;
++	if (ssid != NULL && ssid_len > 0) {                       /* 0287: the elements of a frame that names the network, whole ones */
++		uint32_t avail = cnt - off - 36, keep = 0;
++		const uint8_t *q = f + 36;
++		while (keep + 2u <= avail && keep + 2u + q[keep + 1] <= avail && keep + 2u + q[keep + 1] <= WF_IE_MAX) {
++			keep += 2u + q[keep + 1];
++		}
++		b->ie_len = (uint16_t)keep;
++		memcpy(b->ie, q, keep);
++	}
+ 	if (ssid != NULL && ssid_len > 0 && b->ssid_len == 0) {
+ 		memcpy(b->ssid, ssid, ssid_len);
+ 		b->ssid_len = ssid_len;
+@@ -4196,6 +4212,26 @@ struct wf_join_state {
+ };
+ static struct wf_join_state wf_js;
+ 
++/* Wi-Fi for iOS (0287): SailfishWLAN (iokit/Kernel/arm/SailfishWLAN.cpp) shows this Wi-Fi to iOS as an
++ * Apple80211 interface; bsd/dev/sailfish_wlan.c hands its output and Apple80211 requests here */
++int wp210_wlan_active;
++static int wf_net_up;                                       /* connected with keys: data frames go to iOS */
++static struct wf_cur {
++	uint8_t bssid[6], ch, band, ssid_len, ssid[32];
++	int16_t rssi;
++	uint16_t mrate, cap;
++	uint8_t kck[16], kek[16], replay[8];                      /* for group-key handshakes */
++	uint8_t pmk[32];                                          /* for rejoins */
++	uint8_t rsnie[22];                                        /* as in the association request */
++} wf_cur;
++static struct wf_bss wf_cur_bss;                            /* the joined network, as the scan heard it */
++static unsigned wf_cur_bcn;                                 /* beacons from it while connected */
++static void wf_ios_input(const uint8_t *e, uint32_t len);
++static void wf_leave(int deauth);
++static int wf_scan_once(uint8_t *evt);
++static void wf_ios_eapol(uint8_t *evt);
++static uint8_t wf_mac[6];
++
+ static inline void
+ wf_put16(uint8_t *p, uint32_t v)
+ {
+@@ -4309,6 +4345,8 @@ wf_join_rx(const uint8_t *p, uint32_t n)
+ 	if (trans) {                                                   /* 802.3: DA, SA, type */
+ 		if (fl >= 14 && f[12] == 0x88 && f[13] == 0x8e) {
+ 			wf_join_eapol(f + 14, fl - 14);
++		} else if (wf_net_up) {
++			wf_ios_input(f, fl);                              /* 0287 */
+ 		} else if (++wf_js.data <= 8 && fl >= 14) {
+ 			printf("SWEET WIFI: data frame (802.3, %u bytes): type %#06x, %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x\n",
+ 			    fl, ((uint32_t)f[12] << 8) | f[13], f[6], f[7], f[8], f[9], f[10], f[11], f[0], f[1], f[2], f[3], f[4], f[5]);
+@@ -4344,7 +4382,7 @@ wf_join_rx(const uint8_t *p, uint32_t n)
+ 			uint32_t r = f[24] | ((uint32_t)f[25] << 8);
+ 			printf("SWEET WIFI: %s by the AP: reason %u\n", sub == 0xc ? "DEAUTHENTICATED" : "DISASSOCIATED", r);
+ 			wf_js.deauth = (int)r;
+-		} else {
++		} else if (wf_js.mgmt <= 8) {
+ 			wf_hexdump("management frame from the AP", f, MIN(fl, 64u));
+ 		}
+ 		return;
+@@ -4353,6 +4391,13 @@ wf_join_rx(const uint8_t *p, uint32_t n)
+ 		uint32_t h = 24u + ((sub & 8u) ? 2u : 0u) + (((sub & 8u) && (f[1] & 0x80u)) ? 4u : 0u);
+ 		if (fl >= h + 8 && f[h] == 0xaa && f[h + 1] == 0xaa && f[h + 2] == 3 && f[h + 6] == 0x88 && f[h + 7] == 0x8e) {
+ 			wf_join_eapol(f + h + 8, fl - h - 8);
++		} else if (wf_net_up && fl >= h + 8 && fl - h - 8 <= 1500 && f[h] == 0xaa && f[h + 1] == 0xaa && f[h + 2] == 3) {
++			static uint8_t eth[1514];                         /* 0287: 802.11 + LLC/SNAP -> Ethernet */
++			memcpy(eth, f + 4, 6);
++			memcpy(eth + 6, f + ((f[1] & 2u) ? 16 : 10), 6);
++			memcpy(eth + 12, f + h + 6, 2);
++			memcpy(eth + 14, f + h + 8, fl - h - 8);
++			wf_ios_input(eth, fl - h - 8 + 14);
+ 		} else if (++wf_js.data <= 4) {
+ 			wf_hexdump("data frame (802.11)", f, MIN(fl, 64u));
+ 		}
+@@ -4915,7 +4960,7 @@ wf_eapol_msg4(const uint8_t *ptk, const uint8_t *m3, uint32_t l3, const uint8_t
+  * security-frame TXD (nic_txd_v2_compose_security_frame): WTBL of the AP,
+  * non-802.11 header (Ethernet II), MCU queue 1, the BSS's lowest basic rate */
+ static int
+-wf_send_eapol(const uint8_t *e, uint32_t el, const uint8_t *da, const uint8_t *sa, uint16_t rate, uint8_t pid)
++wf_send_eapol(const uint8_t *e, uint32_t el, const uint8_t *da, const uint8_t *sa, uint16_t rate, uint8_t pid, int protect)
+ {
+ 	static uint8_t pkt[WF_CMDBUF];                            /* only the Wi-Fi thread sends */
+ 	uint32_t dw[8], len = 32u + 14u + el;
+@@ -4926,7 +4971,7 @@ wf_send_eapol(const uint8_t *e, uint32_t el, const uint8_t *da, const uint8_t *s
+ 	dw[0] = len | (10u << 16) | (2u << 23) | (1u << 25);     /* bytes, ether-type offset (12 + 8) / 2, format command, MCU queue 1 */
+ 	dw[1] = WF_AP_WIDX | (1u << 15) | (1u << 31);            /* WTBL, non-802.11 header, Ethernet II, long format */
+ 	dw[2] = (30u << 16) | (1u << 31);                        /* 2 s lifetime, fixed rate */
+-	dw[3] = 30u << 11;
++	dw[3] = (30u << 11) | (protect ? 2u : 0u);               /* 0287: protected once the keys are in */
+ 	dw[5] = pid | (1u << 9);
+ 	dw[6] = (uint32_t)rate << 16;
+ 	memcpy(pkt, dw, 32);
+@@ -4983,7 +5028,7 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
+ 	static uint8_t m[512], out[256];
+ 	uint8_t ptk[48], snonce[32], anonce[32], gtk[32], gid = 0, rsc[8];
+ 	uint32_t gl = 0, l, n, info;
+-	int have_ptk = 0, done = -1, why = 0;
++	int have_ptk = 0, done = -1, why = 0, msg3 = 0;
+ 	uint64_t t0 = mach_absolute_time(), ns = 0;
+ 
+ 	read_random(snonce, sizeof(snonce));
+@@ -5006,10 +5051,11 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
+ 			have_ptk = l != 0;
+ 			printf("SWEET WIFI: WPA2 message 1 of 4 -> message 2%s\n", l ? "" : ": NOT BUILT");
+ 			if (l) {
+-				(void)wf_send_eapol(out, l, bssid, mac, rate, ++*pid);
++				(void)wf_send_eapol(out, l, bssid, mac, rate, ++*pid, wf_net_up);
+ 			}
+ 		} else if ((info & 0x1c8u) == 0x1c8u && have_ptk) {   /* msg 3: pairwise, install, ack, MIC */
+ 			l = wf_eapol_msg4(ptk, m, n, anonce, gtk, &gl, &gid, rsc, out, &why);
++			msg3 = 1;
+ 			if (l == 0) {
+ 				printf("SWEET WIFI: WPA2 message 3 of 4 REJECTED: %s\n", why == 2 ? "MIC wrong: is the password right?" :
+ 				    why == 3 ? "ANonce changed" : why == 4 ? "key data not readable" : why == 5 ? "no group key" :
+@@ -5020,12 +5066,17 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
+ 				continue;
+ 			}
+ 			printf("SWEET WIFI: WPA2 message 3 of 4 checked (group key ID %u, %u bytes) -> message 4\n", gid, gl);
+-			(void)wf_send_eapol(out, l, bssid, mac, rate, ++*pid);
++			(void)wf_send_eapol(out, l, bssid, mac, rate, ++*pid, wf_net_up);
+ 			wf_join_pump(evt, 50, NULL);
+ 			done = wf_add_key(1, 0, ptk + 32, 16, NULL, WF_AP_WIDX, bssid);
+ 			if (done == 0) {
+ 				done = wf_add_key(0, gid, gtk, gl, rsc, 4, bssid);
+ 			}
++			if (done == 0) {                                  /* 0287: for group-key handshakes */
++				memcpy(wf_cur.kck, ptk, 16);
++				memcpy(wf_cur.kek, ptk + 16, 16);
++				memcpy(wf_cur.replay, m + WF_EK_REPLAY, 8);
++			}
+ 		} else {
+ 			printf("SWEET WIFI: EAPOL-Key key info %#x ignored\n", info);
+ 		}
+@@ -5036,27 +5087,23 @@ wf_handshake(uint8_t *evt, const uint8_t *bssid, const uint8_t *mac, const uint8
+ 	if (done != 0) {
+ 		printf("SWEET WIFI: WPA2 handshake NOT completed (%s)\n", wf_js.deauth >= 0 ? "the AP deauthenticated us" :
+ 		    !have_ptk ? "no message 1" : why == 2 ? "wrong password?" : "no message 3");
++		return have_ptk && (why == 2 || !msg3) ? 21 : 2;      /* 21: wrong password (as ASSOCIATE_RESULT) */
+ 	}
+-	return done;
++	return 0;
+ }
+ 
++/* wifi.conf: line 1 the network name, line 2 the WPA2 password -> PMK; 0 if both are usable */
+ static int
+-wf_join(uint8_t *evt, const uint8_t *mac)
+-{
+-	static const uint8_t rate_val[14] = {2, 4, 11, 22, 44, 66, 12, 18, 24, 36, 48, 72, 96, 108};
+-	static const uint8_t rate_code[14] = {0x00, 0x01, 0x02, 0x03, 0, 0, 0x4b, 0x4f, 0x4a, 0x4e, 0x49, 0x4d, 0x48, 0x4c};
+-	uint8_t *conf = NULL, *c = wf_cmdpl, frm[256], seq = 0, pid = 0, pmk[32], rsnie[22];
+-	uint32_t clen = 0, slen = 0, plen = 0, i, k, group = 0, caps = 0, o;
+-	char ssid[33], pw[64];
+-	int have_pmk = 0;
+-	int ccmp = 0, psk = 0, rc = -1;
+-	struct wf_bss *b = NULL;
+-
+-	memset(&wf_js, 0, sizeof(wf_js));
+-	wf_js.grant = wf_js.auth = wf_js.assoc = wf_js.deauth = wf_js.eapol_ready = -1;
+-	wf_checkpoint("Wi-Fi stage F: join");
+-	if (wf_file_read(WF_CONF_PATH, &conf, &clen, WF_CONF_MAX) != 0) {
+-		printf("SWEET WIFI: no %s (line 1: network name, line 2: password): not joining\n", WF_CONF_PATH);
++wf_conf_read(char *ssid, uint32_t *slenp, uint8_t *pmk)
++{
++	uint8_t *conf = NULL;
++	uint32_t clen = 0, slen = 0, plen = 0, i;
++	char pw[64];
++	int error = wf_file_read(WF_CONF_PATH, &conf, &clen, WF_CONF_MAX);
++	*slenp = 0;
++	ssid[0] = 0;
++	if (error != 0) {
++		printf("SWEET WIFI: no %s (error %d; line 1: network name, line 2: password)\n", WF_CONF_PATH, error);
+ 		return -1;
+ 	}
+ 	for (i = 0; i < clen && conf[i] != '\n' && conf[i] != '\r' && slen < 32; i++) {
+@@ -5074,21 +5121,57 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	}
+ 	memset(conf, 0, clen);
+ 	kfree_data(conf, WF_CONF_MAX);
+-	if (plen >= 8 && plen <= 63) {
+-		wf_pbkdf2_sha1((const uint8_t *)pw, plen, (const uint8_t *)ssid, slen, pmk);   /* 0286 */
+-		have_pmk = 1;
++	*slenp = slen;
++	printf("SWEET WIFI: wifi.conf: \"%s\", password %u characters%s\n", ssid, plen, plen >= 8 && plen <= 63 ? "" :
++	    ": not a WPA2 password");
++	if (slen == 0 || plen < 8 || plen > 63) {
++		memset(pw, 0, sizeof(pw));
++		return -1;
+ 	}
++	wf_pbkdf2_sha1((const uint8_t *)pw, plen, (const uint8_t *)ssid, slen, pmk);
+ 	memset(pw, 0, sizeof(pw));
+-	printf("SWEET WIFI: join \"%s\" (password %u characters%s)\n", ssid, plen, plen >= 8 && plen <= 63 ? "" : ": not a WPA2 password");
+-	for (k = 0; k < wf_nbss; k++) {
+-		struct wf_bss *t = &wf_bss_tab[k];
+-		if (t->ssid_len == slen && memcmp(t->ssid, ssid, slen) == 0 && (t->ch <= 14 || (t->ch >= 36 && t->ch <= 177)) &&
+-		    (b == NULL || t->rssi > b->rssi)) {
+-			b = t;
++	return 0;
++}
++
++/*
++ * Join the network ssid (BSSID hint if not zero) with the PMK: 1 connected
++ * (keys in), 21 wrong password, 2 failed. keep: stay connected (iOS);
++ * else watch 15 s and leave (the stage F test).
++ */
++static int
++wf_join_ex(uint8_t *evt, const uint8_t *mac, const char *ssid, uint32_t slen, const uint8_t *pmk, const uint8_t *hint, int keep)
++{
++	static const uint8_t rate_val[14] = {2, 4, 11, 22, 44, 66, 12, 18, 24, 36, 48, 72, 96, 108};
++	static const uint8_t rate_code[14] = {0x00, 0x01, 0x02, 0x03, 0, 0, 0x4b, 0x4f, 0x4a, 0x4e, 0x49, 0x4d, 0x48, 0x4c};
++	static const uint8_t any[6];
++	uint8_t *c = wf_cmdpl, frm[256], seq = 0, pid = 0, rsnie[22];
++	uint32_t i, k, group = 0, caps = 0, o;
++	int ccmp = 0, psk = 0, rc = -1, result = 2, sta = 0;
++	struct wf_bss *b = NULL;
++
++	memset(&wf_js, 0, sizeof(wf_js));
++	wf_js.grant = wf_js.auth = wf_js.assoc = wf_js.deauth = wf_js.eapol_ready = -1;
++	memcpy(wf_mac, mac, 6);
++	wf_checkpoint("Wi-Fi stage F: join");
++	printf("SWEET WIFI: join \"%.*s\"\n", (int)slen, ssid);
++	for (int pass = 0; pass < 2 && b == NULL; pass++) {
++		if (pass == 1) {
++			if (!keep) {
++				break;
++			}
++			(void)wf_scan_once(evt);                          /* not in the last scan: look again */
++		}
++		for (k = 0; k < wf_nbss; k++) {
++			struct wf_bss *t = &wf_bss_tab[k];
++			if (t->ssid_len == slen && memcmp(t->ssid, ssid, slen) == 0 && (t->ch <= 14 || (t->ch >= 36 && t->ch <= 177)) &&
++			    (hint == NULL || memcmp(hint, any, 6) == 0 || memcmp(hint, t->bssid, 6) == 0) &&
++			    (b == NULL || t->rssi > b->rssi)) {
++				b = t;
++			}
+ 		}
+ 	}
+ 	if (b == NULL) {
+-		printf("SWEET WIFI: \"%s\" was not heard in the scan\n", ssid);
++		printf("SWEET WIFI: \"%.*s\" was not heard in the scan\n", (int)slen, ssid);
+ 		goto out_early;
+ 	}
+ 	uint8_t band = b->ch <= 14 ? 1 : 2;
+@@ -5155,6 +5238,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	if (wf_e_cmd(evt, 0x13, c, 200, "STA record (state 1)", 100, 4) != 0) {
+ 		goto out_early;
+ 	}
++	sta = 1;
+ 
+ 	/* 3. channel */
+ 	memset(c, 0, 24);
+@@ -5165,7 +5249,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	o = 4000;
+ 	memcpy(c + 12, &o, 4);
+ 	if (wf_send_cmd(0x1c, 1, c, 24, &seq) != 0) {
+-		goto out_early;
++		goto release;
+ 	}
+ 	wf_join_pump(evt, 2000, &wf_js.grant);
+ 	if (wf_js.grant != 0) {
+@@ -5286,7 +5370,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+ 	if (wf_send_cmd(0x13, 1, c, 200, &seq) != 0) {
+ 		goto release;
+ 	}
+-	printf("SWEET WIFI: ASSOCIATED with \"%s\" (association ID %u): waiting for the WPA2 handshake\n", ssid, wf_js.aid);
++	printf("SWEET WIFI: ASSOCIATED with \"%.*s\" (association ID %u): waiting for the WPA2 handshake\n", (int)slen, ssid, wf_js.aid);
+ 	rc = 0;
+ 
+ release:
+@@ -5295,39 +5379,839 @@ release:
+ 	c[2] = 1;                                                 /* CMD_CH_ACTION_ABORT */
+ 	c[10] = 4;
+ 	(void)wf_send_cmd(0x1c, 1, c, 24, &seq);
++	wf_cur.mrate = mrate;
+ 	if (rc == 0) {
+-		if (!have_pmk) {
+-			wf_join_pump(evt, 5000, &wf_js.deauth);
+-		} else if (wf_handshake(evt, b->bssid, mac, pmk, rsnie, sizeof(rsnie), mrate, &pid) == 0) {
+-			printf("SWEET WIFI: CONNECTED to \"%s\" with WPA2: keys installed; watching the network for 15 s\n", ssid);
+-			wf_js.data = 0;
+-			wf_join_pump(evt, 15000, &wf_js.deauth);
+-			printf("SWEET WIFI: %u data frames received while connected\n", wf_js.data);
+-		}
+-		if (wf_js.eapol1_len) {
++		int hs = wf_handshake(evt, b->bssid, mac, pmk, rsnie, sizeof(rsnie), mrate, &pid);
++		if (hs == 0) {
++			result = 1;
++			memcpy(wf_cur.bssid, b->bssid, 6);
++			wf_cur.ch = b->ch;
++			wf_cur.band = band;
++			wf_cur.rssi = b->rssi;
++			wf_cur.cap = b->cap;
++			if ((const uint8_t *)ssid != wf_cur.ssid) {
++				memset(wf_cur.ssid, 0, sizeof(wf_cur.ssid));
++				memcpy(wf_cur.ssid, ssid, slen);
++			}
++			wf_cur.ssid_len = (uint8_t)slen;
++			memcpy(&wf_cur_bss, b, sizeof(wf_cur_bss));       /* CURRENT_NETWORK for iOS */
++			if (wf_cur.pmk != pmk) {
++				memcpy(wf_cur.pmk, pmk, 32);
++			}
++			memcpy(wf_cur.rsnie, rsnie, sizeof(rsnie));
++			printf("SWEET WIFI: CONNECTED to \"%.*s\" with WPA2: keys installed%s\n", (int)slen, ssid, keep ? "" :
++			    "; watching the network for 15 s");
++			if (!keep) {
++				wf_js.data = 0;
++				wf_join_pump(evt, 15000, &wf_js.deauth);
++				printf("SWEET WIFI: %u data frames received while connected\n", wf_js.data);
++			}
++		} else {
++			result = hs;
++		}
++		if (!keep && wf_js.eapol1_len) {
+ 			wf_hexdump("first EAPOL-Key message", wf_js.eapol1, wf_js.eapol1_len);
+ 		}
+-		/* no data path yet (0287): leave politely */
+-		memset(frm, 0, 26);
+-		frm[0] = 0xc0;
+-		memcpy(frm + 4, b->bssid, 6);
+-		memcpy(frm + 10, mac, 6);
+-		memcpy(frm + 16, b->bssid, 6);
+-		frm[24] = 3;                                          /* reason: leaving */
+-		(void)wf_send_mgmt(frm, 26, mrate, ++pid);
+-		wf_join_pump(evt, 300, NULL);
++		if (!keep || result != 1) {
++			wf_leave(1);
++			wf_join_pump(evt, 300, NULL);
++		}
++	} else if (sta) {
++		wf_leave(wf_js.auth == 0);
+ 	}
+-	memset(pmk, 0, sizeof(pmk));
+ 	printf("SWEET WIFI: stage F %s: channel %s, authentication %d, association %d (ID %u), %u EAPOL frames, %u other data frames, "
+-	    "%u management frames from the AP, %u TX done, %u other events, %u sleepy notifications%s\n", rc == 0 ? "done" : "FAILED",
+-	    wf_js.grant == 0 ? "granted" : "not granted", wf_js.auth, wf_js.assoc, wf_js.aid, wf_js.eapol, wf_js.data, wf_js.mgmt,
+-	    wf_js.txdone, wf_js.events, wf_js.sleepy, wf_js.deauth >= 0 ? ", then deauthenticated by the AP" : "");
+-	return rc;
++	    "%u management frames from the AP, %u TX done, %u other events, %u sleepy notifications%s\n", result == 1 ? "CONNECTED" :
++	    "FAILED", wf_js.grant == 0 ? "granted" : "not granted", wf_js.auth, wf_js.assoc, wf_js.aid, wf_js.eapol, wf_js.data,
++	    wf_js.mgmt, wf_js.txdone, wf_js.events, wf_js.sleepy, wf_js.deauth >= 0 ? ", then deauthenticated by the AP" : "");
++	return result;
+ out_early:
++	return 2;
++}
++
++/* the stage F test ('wifi 13'): join the network in wifi.conf, 15 s, leave */
++static int
++wf_join(uint8_t *evt, const uint8_t *mac)
++{
++	char ssid[33];
++	uint32_t slen = 0;
++	uint8_t pmk[32];
++	if (wf_conf_read(ssid, &slen, pmk) != 0) {
++		printf("SWEET WIFI: not joining\n");
++		return -1;
++	}
++	int r = wf_join_ex(evt, mac, ssid, slen, pmk, NULL, 0);
+ 	memset(pmk, 0, sizeof(pmk));
++	return r;
++}
++
++
++/*
++ * Wi-Fi for iOS (0287, 'wifi 21'): after stage E the Wi-Fi thread stays,
++ * as sailfish_wlan.c's wl_run does for the Pixel: SailfishWLAN publishes the
++ * interface with our MAC (configd names it en0; wifid and the Settings page
++ * use it through Apple80211 requests, answered by wp210_wlan_a80211), the
++ * network in wifi.conf is joined at once if there is one, and then the
++ * thread serves iOS: frames from iOS (wp210_wlan_output) go to the AP as
++ * 802.3 frames on the command ring (TXD as for EAPOL, protected once the
++ * keys are in), frames from the AP (802.3 after the hardware's header
++ * translation) go to iOS, wifid's scans, joins, leaves and power requests
++ * run here, group-key handshakes are answered, and a lost connection is
++ * rejoined with backoff. The driver keeps the chip's ownership (no sleep).
++ */
++extern bool sailfish_wlan_iokit_attach(const uint8_t *mac);
++extern void sailfish_wlan_iokit_link(bool up);
++extern void sailfish_wlan_iokit_input(mbuf_t m);
++extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t len);
++void wp210_wlan_output(mbuf_t m);
++int wp210_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len);
++#define WF_EV_POWER_CHANGED 1
++#define WF_EV_SSID_CHANGED  2
++#define WF_EV_BSSID_CHANGED 3
++#define WF_EV_LINK_CHANGED  4
++#define WF_EV_ASSOC_DONE    9
++#define WF_EV_SCAN_DONE     10
++#define WF_NOISE_DBM        (-95)
++#define WF_IFQ              128u
++#define WF_ASR_LEN          0x48c
++
++static lck_mtx_t *wf_ifq_lock, *wf_a80211_lock;
++static mbuf_t wf_ifq[WF_IFQ];
++static uint32_t wf_ifq_head, wf_ifq_count;
++static int wf_run_chan;
++static volatile int wf_ready, wf_power = 1, wf_joining, wf_scan_req;
++static volatile uint32_t wf_join_result, wf_scan_next;
++static struct wf_req {
++	int join, leave, power_set, power_on, have_pmk;
++	uint8_t ssid_len, ssid[32], bssid[6], pass_len, pass[64], pmk[32];
++} wf_req;
++static unsigned wf_tx_n, wf_tx_drop, wf_tx_fail, wf_rx_n, wf_rx_drop, wf_rx_echo;
++
++/* an Ethernet frame from the AP to iOS */
++static void
++wf_ios_input(const uint8_t *e, uint32_t len)
++{
++	mbuf_t m = NULL;
++	if (len < 14 || len > 1600) {
++		wf_rx_drop++;
++		return;
++	}
++	if (memcmp(e + 6, wf_mac, 6) == 0) {                      /* our own broadcast, repeated by the AP */
++		wf_rx_echo++;
++		return;
++	}
++	if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 || mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 ||
++	    !(mbuf_flags(m) & MBUF_EXT) || mbuf_maxlen(m) < len) {
++		if (m != NULL) {
++			mbuf_freem(m);
++		}
++		wf_rx_drop++;
++		return;
++	}
++	memcpy(mbuf_data(m), e, len);
++	mbuf_setlen(m, len);
++	mbuf_pkthdr_setlen(m, len);
++	wf_rx_n++;
++	sailfish_wlan_iokit_input(m);
++}
++
++/* iOS's frames (SailfishWLAN::outputPacket via sailfish_wlan_output): queued for the Wi-Fi thread */
++void
++wp210_wlan_output(mbuf_t m)
++{
++	lck_mtx_lock(wf_ifq_lock);
++	if (wf_ifq_count == WF_IFQ || !wf_net_up) {
++		lck_mtx_unlock(wf_ifq_lock);
++		mbuf_freem(m);
++		wf_tx_drop++;
++		return;
++	}
++	wf_ifq[(wf_ifq_head + wf_ifq_count++) % WF_IFQ] = m;
++	lck_mtx_unlock(wf_ifq_lock);
++	thread_wakeup(&wf_run_chan);
++}
++
++/* a data frame (802.3) to the AP: as wf_send_eapol, protected, no fixed rate (the WTBL's rate control) */
++static int
++wf_send_data(const uint8_t *fr, uint32_t flen)
++{
++	static uint8_t pkt[WF_CMDBUF];                            /* only the Wi-Fi thread sends */
++	uint32_t dw[8], len = 32u + flen;
++	if (flen < 14 || len > sizeof(pkt)) {
++		return -1;
++	}
++	memset(dw, 0, sizeof(dw));
++	dw[0] = len | (10u << 16) | (2u << 23) | (1u << 25);
++	dw[1] = WF_AP_WIDX | (1u << 15) | (1u << 31);
++	dw[2] = 30u << 16;                                        /* 2 s lifetime */
++	dw[3] = (15u << 11) | 2u;                                 /* 15 transmissions, protected */
++	if (wf_tx_n < 8) {
++		dw[5] = (100u + wf_tx_n) | (1u << 9);             /* TX status for the first frames */
++	}
++	memcpy(pkt, dw, 32);
++	memcpy(pkt + 32, fr, flen);
++	wf_cmd_quiet = 1;
++	int r = wf_cmd_send(pkt, len);
++	wf_cmd_quiet = 0;
++	return r;
++}
++
++/* frames from iOS to the AP, up to 32; 1 if there were any */
++static int
++wf_ios_tx(void)
++{
++	static uint8_t fr[1600];
++	int busy = 0;
++	for (unsigned k = 0; k < 32 && wf_ifq_lock != NULL; k++) {
++		mbuf_t m = NULL;
++		lck_mtx_lock(wf_ifq_lock);
++		if (wf_ifq_count) {
++			m = wf_ifq[wf_ifq_head];
++			wf_ifq_head = (wf_ifq_head + 1) % WF_IFQ;
++			wf_ifq_count--;
++		}
++		lck_mtx_unlock(wf_ifq_lock);
++		if (m == NULL) {
++			break;
++		}
++		busy = 1;
++		size_t len = mbuf_pkthdr_len(m);
++		if (wf_net_up && len >= 14 && len <= sizeof(fr) && mbuf_copydata(m, 0, len, fr) == 0 &&
++		    wf_send_data(fr, (uint32_t)len) == 0) {
++			wf_tx_n++;
++		} else {
++			wf_tx_fail++;
++		}
++		mbuf_freem(m);
++	}
++	return busy;
++}
++
++/* link state for iOS, as wl_link_changed: interface link, then SSID, BSSID and LINK_CHANGED events */
++static void
++wf_link_changed(int up, int involuntary)
++{
++	uint8_t ev[32];
++	int32_t rssi = up ? wf_cur.rssi : 0;
++	uint16_t snr = up ? (uint16_t)(wf_cur.rssi - WF_NOISE_DBM) : 0, noise = (uint16_t)WF_NOISE_DBM;
++	uint32_t reason = involuntary ? 4u : 0u;
++	memset(ev, 0, sizeof(ev));
++	wf_net_up = up;
++	sailfish_wlan_iokit_link(up != 0);
++	ev[0] = (uint8_t)!up;
++	memcpy(ev + 4, &rssi, 4);
++	memcpy(ev + 8, &snr, 2);
++	memcpy(ev + 10, &noise, 2);
++	ev[16] = (uint8_t)involuntary;
++	memcpy(ev + 20, &reason, 4);
++	sailfish_wlan_iokit_event(WF_EV_SSID_CHANGED, NULL, 0);
++	sailfish_wlan_iokit_event(WF_EV_BSSID_CHANGED, NULL, 0);
++	sailfish_wlan_iokit_event(WF_EV_LINK_CHANGED, ev, sizeof(ev));
++	printf("SWEET WIFI: link %s for iOS%s\n", up ? "UP" : "down", involuntary ? " (lost)" : "");
++	sweet_log_kick();
++}
++
++/* RX while serving iOS: beacons and probe responses to the BSS table (scans), the rest as while joining */
++static void
++wf_ios_rx(const uint8_t *p, uint32_t n, int *scan_done)
++{
++	uint32_t dw0, cnt = 0, off;
++	int trans = 0;
++	if (n < 8) {
++		return;
++	}
++	memcpy(&dw0, p, 4);
++	uint32_t pt = dw0 >> 27, sw = (dw0 >> 16) & 0x380fu;
++	if (pt == 7 && sw == 0x3800 && n >= 48 && p[28] == 0x0d) {   /* EVENT_ID_SCAN_DONE */
++		if (scan_done != NULL) {
++			*scan_done = 1;
++		}
++		return;
++	}
++	if ((pt == 2 || (pt == 7 && sw == 0x3801)) && (off = wf_rx_locate(p, n, &cnt, &trans)) != 0 && !trans &&
++	    cnt - off >= 24 && ((p[off] >> 2) & 3u) == 0 && (((p[off] >> 4) & 0xfu) == 8 || ((p[off] >> 4) & 0xfu) == 5)) {
++		wf_rx_frame(p, n);
++		if (wf_net_up && memcmp(p + off + 16, wf_cur.bssid, 6) == 0) {
++			wf_cur_bcn++;
++			if (wf_rx_rssi > -127) {
++				wf_cur.rssi = (int16_t)((3 * wf_cur.rssi + wf_rx_rssi) / 4);
++			}
++		}
++		return;
++	}
++	wf_join_rx(p, n);
++}
++
++/* one scan for iOS (as stage E's): the BSS table refilled; RX keeps flowing meanwhile */
++static int
++wf_scan_once(uint8_t *evt)
++{
++	static uint8_t scan_seq = 1;
++	uint8_t *cmd = wf_cmdpl, seq = 0;
++	uint64_t t0 = mach_absolute_time(), ns = 0, done_ns = 0;
++	int done = 0;
++	memset(cmd, 0, 1188);
++	cmd[0] = ++scan_seq;
++	cmd[2] = 1;
++	cmd[3] = 1;
++	cmd[6] = 2;
++	cmd[7] = 1;
++	memset(cmd + 1112, 0xff, 6);
++	memset(wf_bss_tab, 0, sizeof(wf_bss_tab));
++	wf_nbss = wf_bss_lost = wf_frames_mgmt = wf_frames_other = 0;
++	wf_cmd_quiet = 1;
++	int r = wf_send_cmd(0x03, 1, cmd, 1188, &seq);
++	wf_cmd_quiet = 0;
++	if (r != 0) {
++		return -1;
++	}
++	while (ns < 15000000000ULL && !(done && ns - done_ns > 300000000ULL)) {
++		int got = 0;
++		for (uint32_t ring = 0; ring < 4; ring++) {
++			int n = wf_ring_recv(ring, evt, WF_RXLEN, 0);
++			if (n >= 0) {
++				int d = 0;
++				got = 1;
++				wf_ios_rx(evt, MIN((uint32_t)n, WF_RXLEN), &d);
++				if (d && !done) {
++					done = 1;
++					done_ns = ns;
++				}
++			}
++		}
++		if (wf_net_up) {                                      /* connected: still served during the scan */
++			got |= wf_ios_tx();
++			if (wf_js.eapol_ready >= 0) {
++				wf_ios_eapol(evt);
++			}
++		}
++		if (!got) {
++			delay(1000);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	}
++	printf("SWEET WIFI: scan for iOS: %u networks in %llu ms%s\n", wf_nbss, ns / 1000000ULL, done ? "" : " (no scan-done event)");
++	return (int)wf_nbss;
++}
++
++/* leave the AP: deauthentication if associated, BSS info disconnected, STA record removed */
++static void
++wf_leave(int deauth)
++{
++	uint8_t frm[26], *c = wf_cmdpl, seq = 0;
++	if (deauth) {
++		memset(frm, 0, sizeof(frm));
++		frm[0] = 0xc0;
++		memcpy(frm + 4, wf_js.bssid, 6);
++		memcpy(frm + 10, wf_mac, 6);
++		memcpy(frm + 16, wf_js.bssid, 6);
++		frm[24] = 3;                                          /* reason: leaving */
++		(void)wf_send_mgmt(frm, 26, wf_cur.mrate, 60);
++	}
++	wf_cmd_quiet = 1;
++	memset(c, 0, 116);
++	c[1] = 1;                                                 /* MEDIA_STATE_DISCONNECTED */
++	c[58] = 4;
++	c[90] = 4;
++	(void)wf_send_cmd(0x12, 1, c, 116, &seq);
++	memset(c, 0, 4);                                          /* CMD_ID_REMOVE_STA_RECORD: STA record 0 of BSS 0 */
++	(void)wf_send_cmd(0x14, 1, c, 4, &seq);
++	wf_cmd_quiet = 0;
++	wf_net_up = 0;
++}
++
++/* a GTK KDE in unwrapped key data */
++static int
++wf_gtk_kde(const uint8_t *kd, uint32_t len, uint8_t *gtk, uint32_t *gl, uint8_t *gid)
++{
++	for (uint32_t i = 0; i + 2 <= len; ) {
++		uint32_t id = kd[i], l = kd[i + 1];
++		if ((id == 0xdd && l == 0) || i + 2 + l > len) {
++			break;
++		}
++		if (id == 0xdd && l >= 6 + 16 && kd[i + 2] == 0 && kd[i + 3] == 0x0f && kd[i + 4] == 0xac && kd[i + 5] == 1) {
++			*gid = kd[i + 6] & 3u;
++			*gl = MIN(l - 6u, 32u);
++			memcpy(gtk, kd + i + 8, *gl);
++			return 0;
++		}
++		i += 2 + l;
++	}
+ 	return -1;
+ }
+ 
++/* an EAPOL-Key frame while connected: group-key handshake (as wl_rekey), or a pairwise rekey (4-way again) */
++static void
++wf_ios_eapol(uint8_t *evt)
++{
++	static uint8_t m[512], kd[256], out[128];
++	uint8_t gtk[32], gid = 0, pid = 70;
++	uint32_t n = MIN(wf_js.eapol_len, (uint32_t)sizeof(m)), info, kdl, gl = 0, l;
++	memcpy(m, wf_js.eapol_last, n);
++	wf_js.eapol_ready = -1;
++	if (n < WF_EK_DATA || m[1] != 3) {
++		return;
++	}
++	info = ((uint32_t)m[WF_EK_INFO] << 8) | m[WF_EK_INFO + 1];
++	kdl = ((uint32_t)m[WF_EK_KDLEN] << 8) | m[WF_EK_KDLEN + 1];
++	if ((info & 0x1c8u) == 0x88u) {                           /* pairwise message 1: the AP rekeys the PTK */
++		printf("SWEET WIFI: pairwise rekey by the AP\n");
++		wf_js.eapol_ready = 1;                                /* the handshake takes this message */
++		if (wf_handshake(evt, wf_cur.bssid, wf_mac, wf_cur.pmk, wf_cur.rsnie, sizeof(wf_cur.rsnie), wf_cur.mrate,
++		    &pid) != 0) {
++			wf_js.deauth = 0;                                 /* treat as lost: rejoin */
++		}
++		return;
++	}
++	if ((info & 0x1c8u) != 0x180u || !(info & 0x1000u) || WF_EK_DATA + kdl > n) { /* group: MIC, ack, encrypted data */
++		printf("SWEET WIFI: EAPOL-Key key info %#x ignored while connected\n", info);
++		return;
++	}
++	if (wf_eapol_check_mic(wf_cur.kck, m, WF_EK_DATA + kdl) != 0 || memcmp(m + WF_EK_REPLAY, wf_cur.replay, 8) <= 0 ||
++	    kdl < 24 || kdl > sizeof(kd) + 8 || wf_aes_unwrap(wf_cur.kek, m + WF_EK_DATA, kdl, kd) != 0 ||
++	    wf_gtk_kde(kd, kdl - 8, gtk, &gl, &gid) != 0) {
++		printf("SWEET WIFI: group-key message 1 REJECTED (MIC, replay counter or key data)\n");
++		memset(kd, 0, sizeof(kd));
++		return;
++	}
++	memset(kd, 0, sizeof(kd));
++	memcpy(wf_cur.replay, m + WF_EK_REPLAY, 8);
++	l = wf_eapol_build(out, m[0], 0x0302u, m + WF_EK_REPLAY, NULL, NULL, 0, wf_cur.kck); /* secure, MIC, version 2 */
++	(void)wf_send_eapol(out, l, wf_cur.bssid, wf_mac, wf_cur.mrate, pid, 1);
++	(void)wf_add_key(0, gid, gtk, gl, m + WF_EK_RSC, 4, wf_cur.bssid);
++	memset(gtk, 0, sizeof(gtk));
++	printf("SWEET WIFI: group key renewed (key ID %u)\n", gid);
++}
++
++/* wifid's requests (wf_req), as wl_requests: power, leave, join; outcomes as events */
++static void
++wf_requests(uint8_t *evt)
++{
++	struct wf_req q;
++	lck_mtx_lock(wf_ifq_lock);
++	q = wf_req;
++	memset(&wf_req, 0, sizeof(wf_req));
++	lck_mtx_unlock(wf_ifq_lock);
++	if (q.power_set && q.power_on != wf_power) {
++		wf_power = q.power_on;                                /* the radio stays on; off only leaves and refuses */
++		q.leave = q.leave || !wf_power;
++		printf("SWEET WIFI: radio %s for iOS\n", wf_power ? "on" : "off");
++		sailfish_wlan_iokit_event(WF_EV_POWER_CHANGED, NULL, 0);
++	}
++	uint8_t pmk[32];
++	int same = 0;
++	if (q.join) {
++		static const uint8_t any[6];
++		printf("SWEET WIFI: join for iOS: \"%.*s\", %s\n", q.ssid_len, q.ssid, q.have_pmk ? "key given" : "password given");
++		if (q.have_pmk) {
++			memcpy(pmk, q.pmk, 32);
++		} else {
++			wf_pbkdf2_sha1(q.pass, q.pass_len, q.ssid, q.ssid_len, pmk);
++		}
++		same = wf_net_up && !q.leave && q.ssid_len == wf_cur.ssid_len && memcmp(q.ssid, wf_cur.ssid, q.ssid_len) == 0 &&
++		    memcmp(pmk, wf_cur.pmk, 32) == 0 && (memcmp(q.bssid, any, 6) == 0 || memcmp(q.bssid, wf_cur.bssid, 6) == 0);
++	}
++	if ((q.leave || q.join) && wf_net_up && !same) {
++		printf("SWEET WIFI: leaving \"%.*s\" (asked by iOS)\n", wf_cur.ssid_len, wf_cur.ssid);
++		wf_link_changed(0, 0);
++		wf_leave(1);
++	}
++	if (q.join) {
++		uint32_t res = 2;
++		if (same) {
++			res = 1;                                          /* already there: no reconnection */
++			printf("SWEET WIFI: already connected to that network\n");
++		} else if (wf_power) {
++			wf_joining = 1;
++			res = (uint32_t)wf_join_ex(evt, wf_mac, (const char *)q.ssid, q.ssid_len, pmk, q.bssid, 1);
++			wf_joining = 0;
++		}
++		memset(pmk, 0, sizeof(pmk));
++		printf("SWEET WIFI: join for iOS: result %u (%s)\n", res, res == 1 ? "joined" : res == 21 ? "wrong password" : "failed");
++		wf_join_result = res;
++		sailfish_wlan_iokit_event(WF_EV_ASSOC_DONE, NULL, 0);
++		if (res == 1) {
++			wf_link_changed(1, 0);                            /* after ASSOC_DONE, as wifid expects */
++		}
++	}
++	memset(&q, 0, sizeof(q));
++}
++
++/* Apple80211 requests (see sailfish_wlan_a80211, whose numbering and layouts these follow) */
++#define A80211_SSID             1
++#define A80211_AUTH_TYPE        2
++#define A80211_CHANNEL          4
++#define A80211_POWERSAVE        5
++#define A80211_BSSID            9
++#define A80211_SCAN_REQ         10
++#define A80211_SCAN_RESULT      11
++#define A80211_CAPS             12
++#define A80211_STATE            13
++#define A80211_PHY_MODE         14
++#define A80211_OP_MODE          15
++#define A80211_RSSI             16
++#define A80211_NOISE            17
++#define A80211_POWER            19
++#define A80211_ASSOCIATE        20
++#define A80211_ASSOCIATE_RESULT 21
++#define A80211_DISASSOCIATE     22
++#define A80211_SUP_CHANNELS     27
++#define A80211_DRIVER_VERSION   43
++#define A80211_HARDWARE_VERSION 44
++#define A80211_SCAN_REQ_MULTI   86
++#define A80211_CURRENT_NETWORK  103
++#define A80211_HW_CHANNELS      254
++
++static const uint8_t wf_chans[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112,
++	                           116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
++
++static void
++wf_a80211_chan(uint32_t *w, uint32_t ch)
++{
++	w[0] = 1;
++	w[1] = ch;
++	w[2] = 0x2u | (ch <= 14 ? 0x8u | 0x80u : 0x10u);         /* 20 MHz, 2.4 GHz (active) / 5 GHz */
++}
++
++/* apple80211_scan_result of b into r (WF_ASR_LEN bytes, zeroed), as wl_a80211_asr */
++static void
++wf_a80211_asr(uint8_t *r, const struct wf_bss *b)
++{
++	int16_t rssi = b->rssi, noise = WF_NOISE_DBM, snr = (int16_t)(b->rssi - WF_NOISE_DBM);
++	r[0] = 1;
++	wf_a80211_chan((uint32_t *)(void *)(r + 4), b->ch);
++	memcpy(r + 0x12, &noise, 2);
++	memcpy(r + 0x14, &snr, 2);
++	memcpy(r + 0x16, &rssi, 2);
++	memcpy(r + 0x18, &b->bint, 2);
++	memcpy(r + 0x1a, &b->cap, 2);
++	memcpy(r + 0x1c, b->bssid, 6);
++	r[0x60] = b->ssid_len;
++	memcpy(r + 0x61, b->ssid, b->ssid_len);
++	for (uint32_t i = 0; i < b->nrates && r[0x22] < 15; i++) {
++		uint32_t mbps = (b->rates[i] & 0x7fu) / 2;
++		if (mbps) {
++			memcpy(r + 0x24 + 4 * r[0x22]++, &mbps, 4);
++		}
++	}
++	memcpy(r + 0x8a, &b->ie_len, 2);
++	memcpy(r + 0x8c, b->ie, b->ie_len);
++}
++
++static int
++wf_ssid_hidden(const struct wf_bss *e)
++{
++	for (uint32_t i = 0; i < e->ssid_len; i++) {
++		if (e->ssid[i] != 0) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++static int
++wf_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
++{
++	static uint8_t seen[2][512];
++	static uint8_t r[WF_ASR_LEN];
++	static uint32_t w[2 + 3 * 128];
++	uint8_t *b = (uint8_t *)w;
++	uint32_t n = 0;
++	int err = EOPNOTSUPP, up = wf_net_up;
++	memset(w, 0, sizeof(w));
++	w[0] = 1;                                                 /* version */
++	if (set) {
++		switch (type) {
++		case A80211_SCAN_REQ:
++		case A80211_SCAN_REQ_MULTI:
++			err = wf_ready && wf_power ? 0 : EBUSY;
++			wf_scan_req = !err;
++			thread_wakeup(&wf_run_chan);
++			break;
++		case A80211_ASSOCIATE: {                          /* {version, mode, auth, ssid len @12, ssid @16, bssid @48, key len @60, cipher @64, key @72} */
++			static uint8_t a[0x88];
++			uint32_t sl, kl, kc;
++			if (*len < sizeof(a) || (err = copyin(data, a, sizeof(a))) != 0) {
++				err = err ? err : EINVAL;
++				break;
++			}
++			memcpy(&sl, a + 12, 4);
++			memcpy(&kl, a + 60, 4);
++			memcpy(&kc, a + 64, 4);
++			printf("SWEET WIFI: iOS join request: name of %u bytes, %s BSSID, key of %u bytes, cipher %u\n", sl,
++			    (a[48] | a[49] | a[50] | a[51] | a[52] | a[53]) ? "a given" : "any", kl, kc);
++			err = EINVAL;
++			if (sl && sl <= 32 && ((kc == 10 && kl >= 8 && kl <= 63) || (kc == 6 && kl == 32)) && wf_ready) {
++				lck_mtx_lock(wf_ifq_lock);
++				memset(&wf_req.ssid, 0, sizeof(wf_req.ssid));
++				wf_req.join = 1;
++				wf_req.ssid_len = (uint8_t)sl;
++				memcpy(wf_req.ssid, a + 16, sl);
++				memcpy(wf_req.bssid, a + 48, 6);
++				wf_req.have_pmk = kc == 6;
++				wf_req.pass_len = kc == 10 ? (uint8_t)kl : 0;
++				memcpy(kc == 6 ? wf_req.pmk : wf_req.pass, a + 72, kl);
++				lck_mtx_unlock(wf_ifq_lock);
++				wf_join_result = 0;
++				err = 0;
++				thread_wakeup(&wf_run_chan);
++			}
++			memset(a, 0, sizeof(a));
++			break;
++		}
++		case A80211_DISASSOCIATE:
++			lck_mtx_lock(wf_ifq_lock);
++			wf_req.leave = 1;
++			lck_mtx_unlock(wf_ifq_lock);
++			thread_wakeup(&wf_run_chan);
++			err = 0;
++			break;
++		case A80211_POWER:                                /* {version, radios, state[4]} */
++			if (*len < 24 || (err = copyin(data, w, 24)) != 0) {
++				err = err ? err : EINVAL;
++				break;
++			}
++			lck_mtx_lock(wf_ifq_lock);
++			wf_req.power_set = 1;
++			wf_req.power_on = w[2] != 0;
++			lck_mtx_unlock(wf_ifq_lock);
++			thread_wakeup(&wf_run_chan);
++			err = 0;
++			break;
++		default:
++			break;
++		}
++	} else {
++		switch (type) {
++		case A80211_SSID:                                 /* raw bytes, length in req_len */
++			if (up) {
++				n = wf_cur.ssid_len;
++				memcpy(b, wf_cur.ssid, n);
++				*len = n < *len ? n : *len;
++			}
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_BSSID:
++			memcpy(b, wf_cur.bssid, 6);
++			n = up ? 6 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_CHANNEL:
++			wf_a80211_chan(&w[1], wf_cur.ch);
++			n = up ? 16 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_CAPS: {                               /* AES, AES-CCM, PM, short slot/preamble, WPA2, WME, SGI20 */
++			static const uint8_t has[] = {2, 3, 6, 9, 10, 14, 17, 19};
++			for (unsigned i = 0; i < sizeof(has); i++) {
++				b[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
++			}
++			n = 13;
++			break;
++		}
++		case A80211_STATE:                                /* RUN (4) associated, AUTH (2) joining, else INIT */
++			*val = up ? 4 : wf_joining ? 2 : 0;
++			err = 0;
++			break;
++		case A80211_ASSOCIATE_RESULT:
++			*val = (int32_t)wf_join_result;
++			err = 0;
++			break;
++		case A80211_AUTH_TYPE:                            /* {version, lower (open), upper (WPA2-PSK), extended} */
++			w[1] = 1;
++			w[2] = 8;
++			n = up ? 16 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_OP_MODE:
++			*val = 1;
++			err = 0;
++			break;
++		case A80211_POWERSAVE:
++			*val = 0;
++			err = 0;
++			break;
++		case A80211_PHY_MODE:                             /* {version, supported (11a/b/g), active} */
++			w[1] = 0x2u | 0x4u | 0x8u;
++			w[2] = up ? (wf_cur.ch <= 14 ? 0x8u : 0x2u) : 0;
++			n = 12;
++			break;
++		case A80211_RSSI:
++		case A80211_NOISE:
++			w[1] = 1;
++			w[3] = w[7] = w[8] = w[12] = (uint32_t)(type == A80211_NOISE ? WF_NOISE_DBM : wf_cur.rssi);
++			n = up ? 13 * 4 : 0;
++			err = up ? 0 : ENXIO;
++			break;
++		case A80211_POWER:
++			w[1] = 1;
++			w[2] = (uint32_t)wf_power;
++			n = 6 * 4;
++			break;
++		case A80211_SUP_CHANNELS:
++		case A80211_HW_CHANNELS:
++			w[1] = sizeof(wf_chans);
++			for (unsigned i = 0; i < sizeof(wf_chans); i++) {
++				wf_a80211_chan(&w[2 + 3 * i], wf_chans[i]);
++			}
++			n = 8 + 12 * (uint32_t)sizeof(wf_chans);
++			break;
++		case A80211_DRIVER_VERSION:
++		case A80211_HARDWARE_VERSION:
++			memset(b, 0, 256);
++			strlcpy((char *)b, type == A80211_DRIVER_VERSION ? "wp210: MT6895 connsys Wi-Fi (bsd/dev/sweet_keys.c)" :
++			    "MT6895 / MT6637", 256);
++			n = 256;
++			break;
++		case A80211_SCAN_RESULT:                          /* next record of the last scan, EIO after the last */
++			err = EIO;
++			for (uint32_t i = wf_scan_next; i < wf_nbss; i++) {
++				const struct wf_bss *e = &wf_bss_tab[i];
++				wf_scan_next = i + 1;
++				if (e->ssid_len == 0 || wf_ssid_hidden(e) || e->ch > 177) {
++					continue;                         /* hidden networks: not for iOS */
++				}
++				memset(r, 0, sizeof(r));
++				wf_a80211_asr(r, e);
++				err = copyout(r, data, *len < sizeof(r) ? *len : sizeof(r));
++				break;
++			}
++			break;
++		case A80211_CURRENT_NETWORK: {                    /* the joined network as a scan record */
++			static struct wf_bss cb;
++			err = ENXIO;
++			if (up) {
++				memcpy(&cb, &wf_cur_bss, sizeof(cb));
++				cb.rssi = wf_cur.rssi;
++				memset(r, 0, sizeof(r));
++				wf_a80211_asr(r, &cb);
++				err = copyout(r, data, *len < sizeof(r) ? *len : sizeof(r));
++			}
++			break;
++		}
++		default:
++			break;
++		}
++	}
++	if (n) {
++		err = copyout(w, data, n < *len ? n : *len);
++	}
++	if (seen[set ? 1 : 0][type & 0x1ffu] < 2 && type != A80211_SCAN_RESULT) {
++		seen[set ? 1 : 0][type & 0x1ffu]++;
++		printf("SWEET WIFI: Apple80211 %s %u val %d len %u -> %d\n", set ? "set" : "get", type, *val, *len, err);
++	}
++	return err;
++}
++
++/* bsd/dev/sailfish_wlan.c's sailfish_wlan_a80211 while 'wifi 21' runs: one request at a time */
++int
++wp210_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
++{
++	lck_mtx_lock(wf_a80211_lock);
++	int err = wf_a80211(set, type, val, data, len);
++	lck_mtx_unlock(wf_a80211_lock);
++	return err;
++}
++
++/* the Wi-Fi thread for iOS: never returns */
++static void __dead2
++wf_ios(uint8_t *evt, const uint8_t *mac)
++{
++	uint64_t t0 = mach_absolute_time(), now = 0, next_status = 30000000000ULL, rejoin_at = 0;
++	uint32_t rejoin_ms = 1000;
++	char ssid[33];
++	uint32_t slen = 0;
++	uint8_t pmk[32];
++
++	lck_grp_t *grp = lck_grp_alloc_init("wp210_wlan", LCK_GRP_ATTR_NULL);
++	memcpy(wf_mac, mac, 6);
++	wf_ifq_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	wf_a80211_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	wf_js.deauth = wf_js.eapol_ready = -1;
++	wp210_wlan_active = 1;
++	wf_ready = 1;
++	if (sailfish_wlan_iokit_attach(mac)) {
++		printf("SWEET WIFI: iOS interface attached (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n", mac[0], mac[1], mac[2], mac[3], mac[4],
++		    mac[5]);
++	} else {
++		printf("SWEET WIFI: no SailfishWLAN IOKit service: iOS will not see the Wi-Fi\n");
++	}
++	sailfish_wlan_iokit_event(WF_EV_SCAN_DONE, NULL, 0);
++	if (wf_conf_read(ssid, &slen, pmk) == 0) {
++		wf_joining = 1;
++		uint32_t res = (uint32_t)wf_join_ex(evt, mac, ssid, slen, pmk, NULL, 1);
++		wf_joining = 0;
++		printf("SWEET WIFI: join from wifi.conf: %s\n", res == 1 ? "CONNECTED" : res == 21 ? "wrong password" : "failed");
++		if (res == 1) {
++			wf_link_changed(1, 0);
++		}
++	}
++	memset(pmk, 0, sizeof(pmk));
++	sweet_log_kick();
++	for (;;) {
++		int busy = wf_ios_tx();                               /* frames from iOS */
++		/* frames and events from the chip */
++		for (uint32_t ring = 0; ring < 4; ring++) {
++			for (unsigned k = 0; k < 32; k++) {
++				int n = wf_ring_recv(ring, evt, WF_RXLEN, 0);
++				if (n < 0) {
++					break;
++				}
++				busy = 1;
++				wf_ios_rx(evt, MIN((uint32_t)n, WF_RXLEN), NULL);
++			}
++		}
++		if (wf_js.eapol_ready >= 0 && wf_net_up) {
++			wf_ios_eapol(evt);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &now);
++		if (wf_js.deauth >= 0) {                              /* the AP dropped us */
++			wf_js.deauth = -1;
++			if (wf_net_up) {
++				wf_link_changed(0, 1);
++				wf_leave(0);
++				rejoin_ms = 1000;
++				rejoin_at = now + 1000000000ULL;
++			}
++		}
++		if (wf_req.join || wf_req.leave || wf_req.power_set) {
++			rejoin_at = 0;
++			wf_requests(evt);
++		}
++		if (wf_scan_req) {
++			wf_scan_req = 0;
++			if (wf_power) {
++				(void)wf_scan_once(evt);
++			}
++			wf_scan_next = 0;
++			sailfish_wlan_iokit_event(WF_EV_SCAN_DONE, NULL, 0);
++		}
++		if (rejoin_at && now >= rejoin_at && wf_power) {
++			wf_joining = 1;
++			uint32_t res = (uint32_t)wf_join_ex(evt, mac, (const char *)wf_cur.ssid, wf_cur.ssid_len, wf_cur.pmk, NULL, 1);
++			wf_joining = 0;
++			if (res == 1) {
++				rejoin_at = 0;
++				wf_link_changed(1, 0);
++			} else {
++				rejoin_ms = rejoin_ms < 16000 ? 2 * rejoin_ms : 30000;
++				rejoin_at = now + (uint64_t)rejoin_ms * 1000000ULL;
++				printf("SWEET WIFI: rejoin failed, next try in %u s\n", rejoin_ms / 1000);
++			}
++		}
++		if (now >= next_status) {
++			next_status = now + 30000000000ULL;
++			printf("SWEET WIFI: run %llu s: %s (%d dBm, %u beacons); to the AP %u frames (%u failed, %u dropped), to iOS %u "
++			    "frames (%u dropped, %u own echoes)\n", now / 1000000000ULL, wf_net_up ? "connected" : "not connected",
++			    wf_cur.rssi, wf_cur_bcn, wf_tx_n, wf_tx_fail, wf_tx_drop, wf_rx_n, wf_rx_drop, wf_rx_echo);
++			sweet_log_kick();
++		}
++		if (!busy) {
++			(void)assert_wait_timeout((event_t)&wf_run_chan, THREAD_UNINT, 1, NSEC_PER_MSEC);
++			(void)thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
+ static int
+ wf_scan(uint32_t variant)
+ {
+@@ -5540,6 +6424,9 @@ wf_scan(uint32_t variant)
+ 		rc = 0;
+ 		printf("SWEET WIFI: stage E done: settings loaded, scan %s, %u networks\n", done ? "complete" : "INCOMPLETE",
+ 		    wf_nbss);
++		if (variant & 16u) {
++			wf_ios(evt, mac);                                 /* 'wifi 21' (0287): Wi-Fi for iOS, does not return */
++		}
+ 		if (variant & 8u) {
+ 			(void)wf_join(evt, mac);                          /* 'wifi 13' (0285) */
+ 		}
+@@ -5580,7 +6467,7 @@ wp210_wifi(uint32_t stage)
+ 	if (wp210_gpio == 0 || wp210_pmif == 0) {
+ 		return ENXIO;
+ 	}
+-	if (stage < 1 || stage > 20) {                        /* 6, 7, 8 (0282): stage E without domain / NVRAM / both; 9-12 (0284): 5-8 without the PHY action; 13-20 (0285): 5-12 and join */
++	if (stage < 1 || stage > 36) {                        /* 6, 7, 8 (0282): stage E without domain / NVRAM / both; 9-12 (0284): 5-8 without the PHY action; 13-20 (0285): 5-12 and join; 21-36 (0287): 5-20 and Wi-Fi for iOS */
+ 		return EINVAL;
+ 	}
+ 	if (wf_busy) {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 8a876c5..fa074ba 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1706,7 +1706,7 @@ sweet_ctl_write(struct uio *uio)
+ 		return sweet_slot_update(arg <= 2 ? (int)arg : 0);
+ 	}
+ 	if (wl == 4 && strncmp(p, "wifi", 4) == 0) {
+-		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf */
++		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf; "wifi 21" (0287): Wi-Fi for iOS (en0, wifid, data) */
+ 		return wp210_wifi(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
+diff --git a/iokit/Kernel/arm/SailfishWLAN.cpp b/iokit/Kernel/arm/SailfishWLAN.cpp
+index 18a32de..b14b1dc 100644
+--- a/iokit/Kernel/arm/SailfishWLAN.cpp
++++ b/iokit/Kernel/arm/SailfishWLAN.cpp
+@@ -124,8 +124,10 @@ static SailfishWLAN *gWLAN;
+ bool
+ SailfishWLAN::start(IOService *provider)
+ {
+-	int on = 0;
+-	if (!PE_parse_boot_argn("sailfishwlan", &on, sizeof(on)) || !on) {
++	int on = 0, wp210 = 0;
++	/* 0287: also the WP210's MediaTek Wi-Fi (bsd/dev/sweet_keys.c), which attaches when 'wifi 21' brings it up */
++	(void)PE_parse_boot_argn("wp210keys", &wp210, sizeof(wp210));
++	if ((!PE_parse_boot_argn("sailfishwlan", &on, sizeof(on)) || !on) && !wp210) {
+ 		return false;
+ 	}
+ 	IOLog("SAILFISH WLAN: IOEthernetController start\n");
+@@ -142,8 +144,10 @@ SailfishWLAN::start(IOService *provider)
+ 	}
+ 	media->release();
+ 	setSelectedMedium(fMedium);     /* SIOCGIFMEDIA's current type: IO80211.framework lists 802.11 interfaces by it */
+-	fBusy = true;
+-	adjustBusy(1);          /* until attach(): configd waits for IOKit quiet */
++	if (!wp210) {           /* the WP210 attaches later, by hand: never hold IOKit busy for it */
++		fBusy = true;
++		adjustBusy(1);  /* until attach(): configd waits for IOKit quiet */
++	}
+ 	gWLAN = this;
+ 	IOLog("SAILFISH WLAN: IOEthernetController started, waiting for the radio\n");
+ 	return true;
