@@ -1,0 +1,130 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index e4c281f..42d02e0 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -4228,6 +4228,7 @@ static struct wf_cur {
+ 	uint8_t pmk[32];                                          /* for rejoins */
+ 	uint8_t rsnie[22];                                        /* as in the association request */
+ } wf_cur;
++static unsigned wf_txs_ok, wf_txs_fail, wf_txs_tries, wf_absent_n; /* 0288: TX status and BSS absence events, counted */
+ static struct wf_bss wf_cur_bss;                            /* the joined network, as the scan heard it */
+ static unsigned wf_cur_bcn;                                 /* beacons from it while connected */
+ static void wf_ios_input(const uint8_t *e, uint32_t len);
+@@ -4324,9 +4325,21 @@ wf_join_rx(const uint8_t *p, uint32_t n)
+ 			uint16_t sn, rate;
+ 			memcpy(&sn, e + 2, 2);
+ 			memcpy(&rate, e + 6, 2);
+-			printf("SWEET WIFI: TX done: PID %u, status %u (%s), WTBL %u, %u tries, sequence %u, rate %#x\n", e[0], e[1],
+-			    e[1] == 0 ? "acknowledged" : "NOT acknowledged", e[4], e[5], sn, rate);
+ 			wf_js.txdone++;
++			if (e[1] == 0) {
++				wf_txs_ok++;
++				wf_txs_tries += e[5];
++			} else {
++				wf_txs_fail++;
++			}
++			/* 0288: the firmware reports every frame of the command ring (its own PIDs after ours):
++			 * while connected only the first ones and the first failures are printed, the rest counted */
++			if (!wf_net_up || wf_js.txdone <= 16 || (e[1] != 0 && wf_txs_fail <= 20)) {
++				printf("SWEET WIFI: TX done: PID %u, status %u (%s), WTBL %u, %u tries, sequence %u, rate %#x\n", e[0],
++				    e[1], e[1] == 0 ? "acknowledged" : "NOT acknowledged", e[4], e[5], sn, rate);
++			}
++		} else if (eid == 0x11 && wf_net_up) {                 /* EVENT_ID_BSS_ABSENCE_PRESENCE (off channel): counted */
++			wf_absent_n++;
+ 		} else if (eid == 0x0c) {
+ 			wf_hexdump("STA record activated (event 0xc)", p, n);
+ 		} else if (++wf_js.events <= 16) {
+@@ -6275,9 +6288,11 @@ wf_ios(uint8_t *evt, const uint8_t *mac)
+ 		}
+ 		if (now >= next_status) {
+ 			next_status = now + 30000000000ULL;
+-			printf("SWEET WIFI: run %llu s: %s (%d dBm, %u beacons); to the AP %u frames (%u failed, %u dropped), to iOS %u "
+-			    "frames (%u dropped, %u own echoes); %s\n", now / 1000000000ULL, wf_net_up ? "connected" : "not connected",
+-			    wf_cur.rssi, wf_cur_bcn, wf_tx_n, wf_tx_fail, wf_tx_drop, wf_rx_n, wf_rx_drop, wf_rx_echo, addr_last);
++			printf("SWEET WIFI: run %llu s: %s (%d dBm, %u beacons); to the AP %u frames (%u failed, %u dropped; %u acknowledged, "
++			    "%u.%u tries on average, %u NOT acknowledged), to iOS %u frames (%u dropped, %u own echoes); %u absence events; %s\n",
++			    now / 1000000000ULL, wf_net_up ? "connected" : "not connected", wf_cur.rssi, wf_cur_bcn, wf_tx_n, wf_tx_fail,
++			    wf_tx_drop, wf_txs_ok, wf_txs_ok ? wf_txs_tries / wf_txs_ok : 0, wf_txs_ok ? (wf_txs_tries * 10 / wf_txs_ok) % 10 : 0,
++			    wf_txs_fail, wf_rx_n, wf_rx_drop, wf_rx_echo, wf_absent_n, addr_last);
+ 			sweet_log_kick();
+ 		}
+ 		if (!busy) {
+@@ -6562,6 +6577,70 @@ wp210_wifi(uint32_t stage)
+ 	return 0;
+ }
+ 
++/*
++ * Wi-Fi at boot (0288): if /var/mobile/wifi/autostart exists (create it once
++ * with touch, remove it to stop), 'wifi 21' starts by itself 30 s after the
++ * data volume shows the file: time to remove it over SSH should a boot go
++ * wrong. Without the file nothing changes.
++ */
++#define WF_AUTOSTART_PATH "/private/var/mobile/wifi/autostart"
++static int wf_autostart_chan;
++
++static int
++wf_autostart_present(void)
++{
++	vnode_t root = vfs_rootvnode(), vp = NULLVP;              /* before the root mount: none (and no lookup) */
++	if (root == NULLVP) {
++		return 0;
++	}
++	vnode_put(root);
++	if (vnode_lookup(WF_AUTOSTART_PATH, 0, &vp, vfs_context_kernel()) != 0) {
++		return 0;
++	}
++	vnode_put(vp);
++	return 1;
++}
++
++static void
++wf_autostart_wait(unsigned ms)
++{
++	(void)assert_wait_timeout((event_t)&wf_autostart_chan, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++wf_autostart_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	wf_autostart_wait(10000);                                 /* this starts before the root volume is mounted */
++	for (unsigned i = 0; i < 300 && !wf_autostart_present(); i++) {   /* up to 10 minutes for the data volume */
++		wf_autostart_wait(2000);
++	}
++	if (!wf_autostart_present()) {
++		return;                                               /* no file: Wi-Fi only by 'wifi N' */
++	}
++	printf("SWEET WIFI: %s found: Wi-Fi starts in 30 s (remove the file to stop it)\n", WF_AUTOSTART_PATH);
++	for (unsigned i = 0; i < 15; i++) {
++		wf_autostart_wait(2000);
++		if (!wf_autostart_present()) {
++			printf("SWEET WIFI: %s removed: no Wi-Fi start\n", WF_AUTOSTART_PATH);
++			return;
++		}
++	}
++	int r = wp210_wifi(21);
++	printf("SWEET WIFI: Wi-Fi started at boot ('wifi 21'): %s (%d)\n", r == 0 ? "ok" : "not started", r);
++}
++
++static void
++wf_autostart_start(void)
++{
++	thread_t t;
++	if (kernel_thread_start(wf_autostart_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++
+ static const uint8_t mt6375_bank_addr[6] = {0x4e, 0x34, 0x1a, 0x4a, 0x64, 0x3f};
+ 
+ static int
+@@ -8010,6 +8089,7 @@ sweet_keys_init(void)
+ 		int tpprobe = 0;
+ 		wp210_keys_init();
+ 		wp210_usb_probe_start();
++		wf_autostart_start();                                 /* 0288: Wi-Fi at boot if /var/mobile/wifi/autostart exists */
+ 		PE_halt_restart = wp210_halt_restart;
+ 		(void)PE_parse_boot_argn("wp210tpprobe", &tpprobe, sizeof(tpprobe));
+ 		if (tpprobe) {
