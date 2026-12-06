@@ -1,0 +1,126 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 127016d..2b4472f 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -465,6 +465,11 @@ wp210_lk_params(const char *what, const char *s, size_t len, bool lines)
+ 			kl++;
+ 		}
+ 		count++;
++		if (nn + kl + 2 >= 380) {
++			printf("SWEET RESET: LK %s names:%s\n", what, names);       /* 0294: console lines end near 490 chars */
++			nn = 0;
++			names[0] = 0;
++		}
+ 		if (nn + kl + 2 < sizeof(names)) {
+ 			names[nn++] = ' ';
+ 			memcpy(names + nn, s + st, kl);
+@@ -537,76 +542,42 @@ wp210_print_text(const char *tag, const char *s, uint32_t n, unsigned max_lines)
+ 			continue;
+ 		}
+ 		char line[200];
+-		uint32_t m = MIN(len, (uint32_t)sizeof(line) - 1);
++		uint32_t m = MIN(len, (uint32_t)sizeof(line) - 1), good = 0;
+ 		for (uint32_t k = 0; k < m; k++) {
+ 			char c = s[st + k];
++			good += (c >= 0x20 && c < 0x7f);
+ 			line[k] = (c >= 0x20 && c < 0x7f) ? c : '.';
+ 		}
+ 		line[m] = 0;
++		if (m < 3 || good * 4 < m * 3) {
++			continue;                                       /* binary, not text */
++		}
+ 		printf("%s%s\n", tag, line);
+ 		lines++;
+ 	}
+ 	return lines;
+ }
+ 
+-static void
+-wp210_words(const char *what, uint64_t pa, unsigned count)
+-{
+-	vm_size_t sz = round_page((pa & PAGE_MASK) + count * 4u);
+-	vm_offset_t m = ml_io_map_unmappable(pa & ~(uint64_t)PAGE_MASK, sz, VM_WIMG_WCOMB);
+-	const uint8_t *w = (const uint8_t *)m + (pa & PAGE_MASK);
+-	char line[300];
+-	size_t n = 0;
+-	unsigned shown = 0;
+-	for (unsigned i = 0; i < count; i++) {
+-		uint32_t v = wp210_le32(w + 4 * i);
+-		if (v == 0) {
+-			continue;
+-		}
+-		if (n > sizeof(line) - 20) {
+-			printf("SWEET RESET: %s:%s\n", what, line);
+-			n = 0;
+-		}
+-		n += (size_t)snprintf(line + n, sizeof(line) - n, " %03x=%08x", 4 * i, v);
+-		shown++;
+-	}
+-	printf("SWEET RESET: %s:%s%s\n", what, n ? line : "", shown ? "" : " all zero");
+-	ml_io_unmap(m, sz);
+-}
+-
+ static void
+ wp210_bootlogs(void)
+ {
+-	vm_size_t sz = WP210_LOGSTORE_DRAM_LEN;
+-	vm_offset_t m = ml_io_map_unmappable(WP210_LOGSTORE_DRAM_PA, sz, VM_WIMG_WCOMB);
+-	const uint8_t *b = (const uint8_t *)m;
+-	uint32_t h[8];
+-	for (int i = 0; i < 8; i++) {
+-		h[i] = wp210_le32(b + 4 * i);
+-	}
+-	printf("SWEET RESET: log_store at %#x: sig %#x size %#x preloader %#x+%#x (flag %#x) LK %#x+%#x (flag %#x)\n",
+-	    WP210_LOGSTORE_DRAM_PA, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+-	unsigned pl = 0, lk = 0;
+-	if (h[2] >= 32 && h[2] < sz && h[3] <= sz - h[2]) {
+-		pl = wp210_print_text("SWEET PL: ", (const char *)b + h[2], h[3], 2500);
+-	}
+-	if (h[5] >= 32 && h[5] < sz && h[6] <= sz - h[5]) {
+-		lk = wp210_print_text("SWEET LK: ", (const char *)b + h[5], h[6], 2500);
+-	}
+-	if (pl == 0 && lk == 0) {
+-		printf("SWEET RESET: log_store layout not recognised: its first 8 KiB as text\n");
+-		(void)wp210_print_text("SWEET PL?: ", (const char *)b + 32, 8192 - 32, 400);
+-	}
+-	printf("SWEET RESET: log_store: %u preloader lines, %u LK lines\n", pl, lk);
++	/*
++	 * 0294: the buffer is not page aligned (0x7ffbf000; a 16 KiB-page unmap
++	 * of the unaligned address panicked in 0293) and its first 32 bytes are
++	 * zero here, the preloader's text right behind: print every text line
++	 * of the 256 KiB. The SRAM header and ram_console are left alone.
++	 */
++	uint64_t base = WP210_LOGSTORE_DRAM_PA & ~(uint64_t)PAGE_MASK;
++	uint32_t off = (uint32_t)(WP210_LOGSTORE_DRAM_PA - base);
++	vm_size_t sz = round_page(off + WP210_LOGSTORE_DRAM_LEN);
++	vm_offset_t m = ml_io_map_unmappable(base, sz, VM_WIMG_WCOMB);
++	const uint8_t *b = (const uint8_t *)m + off;
++	printf("SWEET RESET: log_store at %#x: first words %#x %#x %#x %#x %#x %#x %#x %#x\n", WP210_LOGSTORE_DRAM_PA,
++	    wp210_le32(b), wp210_le32(b + 4), wp210_le32(b + 8), wp210_le32(b + 12), wp210_le32(b + 16),
++	    wp210_le32(b + 20), wp210_le32(b + 24), wp210_le32(b + 28));
++	unsigned n = wp210_print_text("SWEET PL: ", (const char *)b, WP210_LOGSTORE_DRAM_LEN, 5000);
++	printf("SWEET RESET: log_store: %u lines\n", n);
+ 	ml_io_unmap(m, sz);
+-	sweet_log_flush_now(1);
+-	if (wp210_logstore_pa != 0) {
+-		wp210_words("log_store SRAM header", wp210_logstore_pa, 24);
+-		sweet_log_flush_now(1);
+-	}
+-	if (wp210_ramcon_pa != 0) {
+-		wp210_words("ram_console", wp210_ramcon_pa, 96);
+-	}
+ }
+ 
+ static void
+@@ -666,6 +637,11 @@ wp210_lk_reason(void)
+ 				if (chosen && depth == 2 && nameoff < size_strings) {
+ 					const char *name = (const char *)(fdt + off_strings + nameoff);
+ 					size_t nl = strnlen(name, size_strings - nameoff);
++					if (pn + nl + 16 >= 380) {
++						printf("SWEET RESET: LK /chosen:%s\n", props);
++						pn = 0;
++						props[0] = 0;
++					}
+ 					if (pn + nl + 16 < sizeof(props)) {
+ 						pn += (size_t)snprintf(props + pn, sizeof(props) - pn, " %.*s(%u)", (int)nl, name, len);
+ 					} else {
