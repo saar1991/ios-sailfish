@@ -1932,3 +1932,4 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
 - For the WP210:
   - Factor the a80211 handler and the mbuf queue to call a chip backend; start SailfishWLAN on the WP210 without a boot-arg (args-fbbuf1 is full).
   - Data path: RX 802.3 (header-translated) → mbuf → inputPacket; TX at first through TX15 as 802.3 frames with the security-frame TXD (later TX ring 0 + TXP).
+- **0285 `wifi 13` (log ab2803cc, 2026-12-06):** stages A-E as before; scan complete with 42 BSS (deco13 -56 dBm ch 2). Stage F was skipped: "no /private/var/mobile/wifi/wifi.conf" (wf_file_read failed, error code not printed; the file was most likely never created). Next: create the file and test 0286 (join + WPA2) directly.
