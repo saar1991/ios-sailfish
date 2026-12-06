@@ -1975,4 +1975,22 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - With en0's service saved in preferences.plist, DHCP should follow at every boot without the configd step.
 - Next for Wi-Fi (later): interrupts instead of 1 ms polling; the data ring (TX ring 0 + TXP) instead of the command ring; HT/VHT for more than 54M; firmware power save. Then sound.
 - **args-fbbuf2.txt** = args-fbbuf1.txt without `wp210auto=90` (586 chars). The lag and input round (0257-0273) is finished, and the scripted input (Home, swipes, app launches 90 s after every boot) got in the way of real use. Use it from the 0288 image on; args-fbbuf1.txt brings the test back. Today's log (Wi-Fi active): touch→frame 14-25 ms typical (outliers 78-112), frame→panel ~8-11 ms, gestures 25-59 frames/s while moving. Same as 0270-0272, so no regression from Wi-Fi polling.
+- **0288 result (log b4de65ff, 2026-12-06 18:50): autostart works; no connect at boot; joined from Settings but no IP.**
+  - "autostart found" then "Wi-Fi started at boot ('wifi 21'): ok"; stage E 22 networks; attach.
+  - **wifi.conf join failed:** our first authentication → the AP sent **DISASSOCIATED reason 8** (it still held the association from before the reboot). wf_js.deauth was set, so the association loop (which runs only while `deauth < 0`) never sent the request: "association not answered", then deauth and FAILED.
+  - The TX status line works (counts only).
+  - The user joined deco13 in Settings: ASSOCIATE with the PMK → joined (ID 3), keys in, link UP (`SAILFISH WLAN: link up`). But **0 frames from iOS** for the 55 s that followed (not even IPv6): en0 up, no IPv4. Settings showed the spinner.
+  - en0 had been set up by configd at attach (3 SIOCSIFFLAGS; the en0 service from the configd restart exists now) while the link was down. **IPConfiguration never reacted to the later link-up.** Read through: IONetworkController::setLinkStatus → LinkUp event → IONetworkInterface::inputEvent → ifnet_event(KEV_DL_LINK_ON) → dlil_event_internal → kev_post_msg; configd eventmon KEV_DL_LINK_ON → link_update_status(SIOCGIFXMEDIA) → Link key; IPConfiguration link_key_changed → inet_attach_interface + config_method_media → dhcp_check_link_with_status (would even INIT-REBOOT with the saved deco13 lease). Every step looks right on paper.
+  - **A configd restart (link up) gave an IP at once again (user, 19:00).** So the service is fine; only the late link-up is lost somewhere.
+  - wifip2pd is relaunched every ~10 s (crash loop?), harmless so far.
+- **0289 (xnu run 47676680915):**
+  - Join: a deauthentication (reason 3) to the AP before authenticating. A deauth/disassoc that arrives before our authentication succeeds is ignored ("ended our previous session … ignored").
+  - **wf_ios joins wifi.conf's network BEFORE attaching the interface** (one retry after 2 s), then attaches with the link already up (`sailfish_wlan_iokit_attach_link(mac, up)` → setLinkStatus(Valid|Active) before attachInterface), then the Apple80211 events. That is the order that worked. Joined or not, it attaches.
+  - Traces (`SWEET NET:`, bounded):
+    - en0 ioctls from any process (bsd/net/if.c ifioctl done:), all but frequent reads, plus configd's media reads;
+    - en0 KEV_DL events as posted (dlil ifnet_event) with result;
+    - en0 dlil_output: the first 20, then errors;
+    - BPF binds/writes on en0 (bpf.c);
+    - Apple80211 requests now name the caller (4 per type).
+  - Test: boot with autostart (expect IP without any step); then Wi-Fi off/on in Settings (a link-up after link-down) to see in the traces whether configd reacts.
 
