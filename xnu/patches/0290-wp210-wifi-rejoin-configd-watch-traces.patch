@@ -1,0 +1,803 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index f6e04fa..b8b63ec 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -36,6 +36,7 @@
+ #include <net/if.h>
+ #include <net/kpi_interface.h>
+ #include <netinet/in.h>
++#include <sys/signal.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -5488,6 +5489,8 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+  * translation) go to iOS, wifid's scans, joins, leaves and power requests
+  * run here, group-key handshakes are answered, and a lost connection is
+  * rejoined with backoff. The driver keeps the chip's ownership (no sleep).
++ * 0290: the network is joined again when iOS turns the radio back on; a
++ * link-up configd does not read restarts configd; scan results from a copy.
+  */
+ extern bool sailfish_wlan_iokit_attach_link(const uint8_t *mac, bool up);
+ extern void sailfish_wlan_iokit_link(bool up);
+@@ -5517,6 +5520,43 @@ static struct wf_req {
+ 	uint8_t ssid_len, ssid[32], bssid[6], pass_len, pass[64], pmk[32];
+ } wf_req;
+ static unsigned wf_tx_n, wf_tx_drop, wf_tx_fail, wf_rx_n, wf_rx_drop, wf_rx_echo;
++/*
++ * 0290: when iOS turns the radio back on, the network it was on is joined
++ * again (wf_remember: wifid itself finds no password for its known networks
++ * and only offers them), else the one in wifi.conf.
++ */
++static int wf_remember, wf_power_join;
++static volatile int wf_own_join;                            /* a join iOS did not ask for: STATE stays INIT for wifid */
++/*
++ * 0290: configd's KernelEventMonitor reads the link (SIOCGIFXMEDIA, counted
++ * in bsd/net/if.c) right after a link event, then its DHCP starts. A link-up
++ * after en0 is attached went unseen (its DHCP never started until configd
++ * restarted): 7 s after a link-up that configd did not read, configd is
++ * restarted (launchd starts it again; it reads the link as it starts), at
++ * most once a minute. 'wifi 40' turns that off, 'wifi 41' on again.
++ */
++static int wf_cfg_restart = 1, wf_cfg_watch_on, wf_cfg_xmedia0, wf_cfg_restarts;
++static uint64_t wf_cfg_watch_ns, wf_cfg_up_ns, wf_cfg_last_ns;
++extern int sweet_en0_cfg_xmedia;
++extern pid_t sweet_configd_pid;
++extern void sweet_kev_report(const char *why);
++/*
++ * 0290: iOS's scan results come from a copy of the last scan, so that they
++ * do not empty while the next scan refills the table; a scan request within
++ * 10 s of a scan is answered from the copy at once, every other time (the
++ * Settings page showed no networks for the 4-6 s of every scan).
++ */
++static struct wf_bss wf_res_tab[WF_MAX_BSS];
++static unsigned wf_res_n, wf_res_quick;
++static uint64_t wf_res_ns;
++
++static uint64_t
++wf_uptime_ns(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
+ 
+ /* the first frames each way, for the log: Ethernet type and length; IPv4 addresses, protocol and ports */
+ static void
+@@ -5654,8 +5694,16 @@ wf_link_changed(int up, int involuntary)
+ 	int32_t rssi = up ? wf_cur.rssi : 0;
+ 	uint16_t snr = up ? (uint16_t)(wf_cur.rssi - WF_NOISE_DBM) : 0, noise = (uint16_t)WF_NOISE_DBM;
+ 	uint32_t reason = involuntary ? 4u : 0u;
++	int was_up = wf_net_up;
+ 	memset(ev, 0, sizeof(ev));
+ 	wf_net_up = up;
++	if (!up) {
++		wf_cfg_watch_ns = 0;
++	} else if (!was_up && wf_cfg_watch_on) {                  /* 0290: does configd read the link that came up? */
++		wf_cfg_xmedia0 = sweet_en0_cfg_xmedia;
++		wf_cfg_up_ns = wf_uptime_ns();
++		wf_cfg_watch_ns = wf_cfg_up_ns + 7000000000ULL;
++	}
+ 	sailfish_wlan_iokit_link(up != 0);
+ 	ev[0] = (uint8_t)!up;
+ 	memcpy(ev + 4, &rssi, 4);
+@@ -5851,16 +5899,25 @@ wf_requests(uint8_t *evt)
+ 	q = wf_req;
+ 	memset(&wf_req, 0, sizeof(wf_req));
+ 	lck_mtx_unlock(wf_ifq_lock);
++	if (q.leave && !q.power_set) {
++		wf_remember = 0;                                      /* left on purpose: not rejoined at the next radio-on */
++	}
+ 	if (q.power_set && q.power_on != wf_power) {
+ 		wf_power = q.power_on;                                /* the radio stays on; off only leaves and refuses */
+ 		q.leave = q.leave || !wf_power;
+ 		printf("SWEET WIFI: radio %s for iOS\n", wf_power ? "on" : "off");
+ 		sailfish_wlan_iokit_event(WF_EV_POWER_CHANGED, NULL, 0);
++		if (!wf_power && wf_net_up) {
++			wf_remember = 1;                                  /* 0290: joined again when the radio is back on */
++		}
++		wf_power_join = wf_power;
+ 	}
+ 	uint8_t pmk[32];
+ 	int same = 0;
+ 	if (q.join) {
+ 		static const uint8_t any[6];
++		wf_remember = 0;
++		wf_power_join = 0;                                    /* iOS chose the network itself */
+ 		printf("SWEET WIFI: join for iOS: \"%.*s\", %s\n", q.ssid_len, q.ssid, q.have_pmk ? "key given" : "password given");
+ 		if (q.have_pmk) {
+ 			memcpy(pmk, q.pmk, 32);
+@@ -6068,8 +6125,8 @@ wf_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
+ 			n = 13;
+ 			break;
+ 		}
+-		case A80211_STATE:                                /* RUN (4) associated, AUTH (2) joining, else INIT */
+-			*val = up ? 4 : wf_joining ? 2 : 0;
++		case A80211_STATE:                                /* RUN (4) associated, AUTH (2) joining for iOS, else INIT */
++			*val = up ? 4 : wf_joining && !wf_own_join ? 2 : 0;
+ 			err = 0;
+ 			break;
+ 		case A80211_ASSOCIATE_RESULT:
+@@ -6124,8 +6181,8 @@ wf_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
+ 			break;
+ 		case A80211_SCAN_RESULT:                          /* next record of the last scan, EIO after the last */
+ 			err = EIO;
+-			for (uint32_t i = wf_scan_next; i < wf_nbss; i++) {
+-				const struct wf_bss *e = &wf_bss_tab[i];
++			for (uint32_t i = wf_scan_next; i < wf_res_n; i++) {
++				const struct wf_bss *e = &wf_res_tab[i];
+ 				wf_scan_next = i + 1;
+ 				if (e->ssid_len == 0 || wf_ssid_hidden(e) || e->ch > 177) {
+ 					continue;                         /* hidden networks: not for iOS */
+@@ -6205,6 +6262,91 @@ wf_ios_addr(char *out, size_t n)
+ 	ifnet_release(ifp);
+ }
+ 
++/* 0290: the radio is on again for iOS: join the network it was on, else the one in wifi.conf */
++static uint32_t
++wf_power_on_join(uint8_t *evt, const uint8_t *mac)
++{
++	char ssid[33];
++	uint32_t slen = 0, res = 2;
++	uint8_t pmk[32];
++	wf_joining = 1;
++	wf_own_join = 1;
++	if (wf_remember && wf_cur.ssid_len) {
++		printf("SWEET WIFI: radio on: joining \"%.*s\" again\n", wf_cur.ssid_len, wf_cur.ssid);
++		res = (uint32_t)wf_join_ex(evt, mac, (const char *)wf_cur.ssid, wf_cur.ssid_len, wf_cur.pmk, NULL, 1);
++	} else if (wf_conf_read(ssid, &slen, pmk) == 0) {
++		printf("SWEET WIFI: radio on: joining \"%s\" (wifi.conf)\n", ssid);
++		res = (uint32_t)wf_join_ex(evt, mac, ssid, slen, pmk, NULL, 1);
++	} else {
++		wf_joining = 0;
++		wf_own_join = 0;
++		return 2;
++	}
++	memset(pmk, 0, sizeof(pmk));
++	wf_joining = 0;
++	wf_own_join = 0;
++	printf("SWEET WIFI: radio on: %s\n", res == 1 ? "CONNECTED" : res == 21 ? "wrong password" : "not connected");
++	if (res == 1) {
++		wf_link_changed(1, 0);
++	}
++	return res;
++}
++
++/* 0290: configd, killed so that launchd starts it again (it reads every link as it starts) */
++static int
++wf_restart_configd(pid_t pid)
++{
++	proc_t p;
++	int ok;
++	if (pid <= 1 || (p = proc_find(pid)) == PROC_NULL) {
++		return -1;
++	}
++	ok = strcmp(proc_best_name(p), "configd") == 0;
++	proc_rele(p);
++	if (!ok) {
++		return -1;
++	}
++	proc_signal(pid, SIGKILL);
++	return 0;
++}
++
++/* 0290: 7 s after a link-up: did configd read the link? If not, its DHCP waits: restart it */
++static void
++wf_cfg_check(void)
++{
++	uint64_t t = wf_uptime_ns();
++	pid_t pid = sweet_configd_pid;
++	if (!wf_net_up) {
++		return;
++	}
++	if (sweet_en0_cfg_xmedia != wf_cfg_xmedia0) {
++		printf("SWEET WIFI: configd read the link after it came up (%d reads): its DHCP can start\n",
++		    sweet_en0_cfg_xmedia - wf_cfg_xmedia0);
++		return;
++	}
++	printf("SWEET WIFI: configd did NOT read the link in the %llu ms since it came up: its DHCP would wait\n",
++	    (t - wf_cfg_up_ns) / 1000000ULL);
++	sweet_kev_report("a link-up configd did not read");
++	if (!wf_cfg_restart) {
++		printf("SWEET WIFI: configd restarts are off ('wifi 41' turns them on)\n");
++		return;
++	}
++	if (wf_cfg_restarts >= 30 || (wf_cfg_last_ns != 0 && t - wf_cfg_last_ns < 60000000000ULL)) {
++		printf("SWEET WIFI: configd was restarted %d times, the last %llu s ago: not again now\n", wf_cfg_restarts,
++		    wf_cfg_last_ns ? (t - wf_cfg_last_ns) / 1000000000ULL : 0ULL);
++		return;
++	}
++	if (wf_restart_configd(pid) != 0) {
++		printf("SWEET WIFI: configd (pid %d) not found: not restarted\n", pid);
++		return;
++	}
++	wf_cfg_restarts++;
++	wf_cfg_last_ns = t;
++	printf("SWEET WIFI: configd (pid %d) stopped so that launchd starts it again and it sees the link (restart %d)\n", pid,
++	    wf_cfg_restarts);
++	sweet_log_kick();
++}
++
+ /* the Wi-Fi thread for iOS: never returns */
+ static void __dead2
+ wf_ios(uint8_t *evt, const uint8_t *mac)
+@@ -6253,6 +6395,7 @@ wf_ios(uint8_t *evt, const uint8_t *mac)
+ 	if (joined == 1) {
+ 		wf_link_changed(1, 0);                                /* the Apple80211 events for wifid (the link is up already) */
+ 	}
++	wf_cfg_watch_on = 1;                                      /* 0290: later link-ups are watched (configd) */
+ 	sweet_log_kick();
+ 	for (;;) {
+ 		int busy = wf_ios_tx();                               /* frames from iOS */
+@@ -6284,12 +6427,36 @@ wf_ios(uint8_t *evt, const uint8_t *mac)
+ 			rejoin_at = 0;
+ 			wf_requests(evt);
+ 		}
++		if (wf_power_join) {                                  /* 0290: the radio is on again */
++			wf_power_join = 0;
++			if (wf_power && !wf_net_up && wf_power_on_join(evt, mac) != 1 && wf_remember) {
++				rejoin_ms = 2000;                             /* then as after a lost connection */
++				rejoin_at = now + 2000000000ULL;
++			}
++		}
++		if (wf_cfg_watch_ns != 0 && wf_uptime_ns() >= wf_cfg_watch_ns) {
++			wf_cfg_watch_ns = 0;
++			wf_cfg_check();
++		}
+ 		if (wf_scan_req) {
+ 			wf_scan_req = 0;
+-			if (wf_power) {
++			if (wf_power && !wf_res_quick && wf_res_n > 0 && wf_uptime_ns() - wf_res_ns < 10000000000ULL) {
++				wf_res_quick = 1;                             /* 0290: the last scan's networks at once */
++				lck_mtx_lock(wf_a80211_lock);
++				wf_scan_next = 0;
++				lck_mtx_unlock(wf_a80211_lock);
++			} else if (wf_power) {
+ 				(void)wf_scan_once(evt);
++				wf_res_quick = 0;
++				lck_mtx_lock(wf_a80211_lock);
++				memcpy(wf_res_tab, wf_bss_tab, sizeof(wf_res_tab));
++				wf_res_n = wf_nbss;
++				wf_res_ns = wf_uptime_ns();
++				wf_scan_next = 0;
++				lck_mtx_unlock(wf_a80211_lock);
++			} else {
++				wf_scan_next = 0;
+ 			}
+-			wf_scan_next = 0;
+ 			sailfish_wlan_iokit_event(WF_EV_SCAN_DONE, NULL, 0);
+ 		}
+ 		if (rejoin_at && now >= rejoin_at && wf_power) {
+@@ -6585,6 +6752,11 @@ wp210_wifi(uint32_t stage)
+ 	if (wp210_gpio == 0 || wp210_pmif == 0) {
+ 		return ENXIO;
+ 	}
++	if (stage == 40 || stage == 41) {                     /* 0290: configd restarts for link-ups it does not read */
++		wf_cfg_restart = stage == 41;
++		printf("SWEET WIFI: configd restarts %s\n", wf_cfg_restart ? "on" : "off");
++		return 0;
++	}
+ 	if (stage < 1 || stage > 36) {                        /* 6, 7, 8 (0282): stage E without domain / NVRAM / both; 9-12 (0284): 5-8 without the PHY action; 13-20 (0285): 5-12 and join; 21-36 (0287): 5-20 and Wi-Fi for iOS */
+ 		return EINVAL;
+ 	}
+@@ -8068,6 +8240,8 @@ wp210_usb_thread(void *arg, wait_result_t result)
+  * text stays on the screen and in the sweetlog.
+  */
+ extern int (*PE_halt_restart)(unsigned int type);
++extern void sweet_log_flush_now(int wait);
++extern int get_preemption_level(void);
+ 
+ static int
+ wp210_halt_restart(unsigned int type)
+@@ -8084,6 +8258,9 @@ wp210_halt_restart(unsigned int type)
+ 		return -1;
+ 	}
+ 	printf("SWEET REBOOT: PSCI %s\n", type == 1 ? "SYSTEM_RESET" : "SYSTEM_OFF");
++	if (ml_get_interrupts_enabled() && get_preemption_level() == 0) {
++		sweet_log_flush_now(0);                       /* 0290: the last lines too, if storage is free */
++	}
+ 	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "memory");
+ 	printf("SWEET REBOOT: PSCI call returned %#llx\n", x0);
+ 	return -1;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index fa074ba..ca0bde0 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1268,56 +1268,94 @@ sweet_log_kick(void)
+ 	wakeup(&sweet_log_chan);
+ }
+ 
+-static void
+-sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
++static uint64_t sweet_log_flushed, sweet_log_seq;
++static bool sweet_log_on, sweet_log_failed;
++
++/* With sweet_ufs_lock held: the ring bytes not yet on storage, then the header. */
++static int
++sweet_log_flush_locked(void)
+ {
+ 	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
+-	uint64_t flushed = 0, seq = 0;
+ 	void *bounce = (void *)(su.dma + DMA_BOUNCE);
++	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	if (total == sweet_log_flushed) {
++		return 0;
++	}
++	uint64_t pos = total - sweet_log_flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : sweet_log_flushed;
++	int error = 0;
++
++	while (pos < total && !error) {
++		uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
++		uint32_t blk = off / UFS_BLOCK;
++		uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
++		uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
++		    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
++		memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
++		error = ufs_write_blocks(base + 1 + blk, n);
++		pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
++	}
++	if (!error) {
++		struct sweet_log_header h = {
++			.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++			.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++sweet_log_seq,
++		};
++		bzero(bounce, UFS_BLOCK);
++		memcpy(bounce, &h, sizeof(h));
++		error = ufs_write_blocks(base, 1);
++	}
++	if (!error) {
++		error = ufs_sync_cache();
++	}
++	if (!error) {
++		sweet_log_flushed = total;
++	}
++	return error;
++}
+ 
++static void
++sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
++{
+ 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+-	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
++	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, su.first_block + su.nblocks - SWEET_LOG_BLOCKS);
+ 	for (;;) {
+ 		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
+-		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+-		if (total == flushed) {
+-			continue;
++		if (sweet_log_failed) {
++			return;
+ 		}
+-		uint64_t pos = total - flushed >= SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : flushed;
+-		int error = 0;
+-
+ 		lck_mtx_lock(&sweet_ufs_lock);
+-		while (pos < total && !error) {
+-			uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE);
+-			uint32_t blk = off / UFS_BLOCK;
+-			uint64_t need = ((uint64_t)off % UFS_BLOCK + (total - pos) + UFS_BLOCK - 1) / UFS_BLOCK;
+-			uint32_t n = (uint32_t)MIN(MIN(need, (uint64_t)(SWEET_LOG_SIZE / UFS_BLOCK - blk)),
+-			    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
+-			memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
+-			error = ufs_write_blocks(base + 1 + blk, n);
+-			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
+-		}
+-		if (!error) {
+-			struct sweet_log_header h = {
+-				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
+-				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++seq,
+-			};
+-			bzero(bounce, UFS_BLOCK);
+-			memcpy(bounce, &h, sizeof(h));
+-			error = ufs_write_blocks(base, 1);
+-		}
+-		if (!error) {
+-			error = ufs_sync_cache();
+-		}
++		int error = sweet_log_flush_locked();
+ 		lck_mtx_unlock(&sweet_ufs_lock);
+ 		if (error) {
++			sweet_log_failed = true;
+ 			printf("SWEET LOG: write failed (%d), stopping\n", error);
+ 			return;
+ 		}
+-		flushed = total;
+ 	}
+ }
+ 
++/*
++ * 0290: the log on storage now, in the caller's thread: before a restart
++ * (reboot_kernel, PE_halt_restart), whose last seconds the 10 s flushes
++ * missed. wait 0: only if the lock is free (no sleeping).
++ */
++void sweet_log_flush_now(int wait);
++void
++sweet_log_flush_now(int wait)
++{
++	if (!sweet_log_on || sweet_log_failed) {
++		return;
++	}
++	if (wait) {
++		lck_mtx_lock(&sweet_ufs_lock);
++	} else if (!lck_mtx_try_lock(&sweet_ufs_lock)) {
++		return;
++	}
++	if (sweet_log_flush_locked() != 0) {
++		sweet_log_failed = true;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
++
+ static void
+ sweet_log_start(void)
+ {
+@@ -1333,6 +1371,7 @@ sweet_log_start(void)
+ 		sweet_log_secs = SWEET_LOG_SECS;
+ 	}
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
++		sweet_log_on = true;
+ 		thread_deallocate(thread);
+ 	}
+ }
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index 849316c..f055de2 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8286,6 +8286,95 @@ kev_msg_post(struct kev_msg *event_msg)
+ 	return kev_post_msg(event_msg);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <net/net_kev.h>
++/*
++ * WP210 (0290): does configd's KernelEventMonitor get the Wi-Fi link events?
++ * A link-up of en0 (bsd/dev/sweet_keys.c) that configd never reads leaves its
++ * DHCP waiting until configd restarts. For the first link events of en0
++ * while the WP210 Wi-Fi runs: how many event sockets took them, which were
++ * full, and how many events configd's sockets still hold unread;
++ * sweet_kev_report() lists configd's event sockets (and any with a backlog).
++ */
++extern int wp210_wlan_active;
++#define SWEET_KEV_N 64
++static struct sweet_kev_sock {
++	pid_t pid;
++	int ok;
++	u_int32_t records, bytes, hiwat, vendor, cls, sub;
++} sweet_kev_buf[SWEET_KEV_N];
++static int _Atomic sweet_kev_busy;
++static int sweet_kev_traced;
++
++static u_int32_t
++sweet_kev_records(struct socket *so)
++{
++	u_int32_t n = 0;
++	for (struct mbuf *m = so->so_rcv.sb_mb; m != NULL && n < 1000000; m = m->m_nextpkt) {
++		n++;
++	}
++	return n;
++}
++
++static void
++sweet_kev_take(struct kern_event_pcb *ev_pcb, unsigned i, int ok)
++{
++	struct socket *so = ev_pcb->evp_socket;
++	sweet_kev_buf[i].pid = so->last_pid;
++	sweet_kev_buf[i].ok = ok;
++	sweet_kev_buf[i].records = sweet_kev_records(so);
++	sweet_kev_buf[i].bytes = so->so_rcv.sb_cc;
++	sweet_kev_buf[i].hiwat = so->so_rcv.sb_hiwat;
++	sweet_kev_buf[i].vendor = ev_pcb->evp_vendor_code_filter;
++	sweet_kev_buf[i].cls = ev_pcb->evp_class_filter;
++	sweet_kev_buf[i].sub = ev_pcb->evp_subclass_filter;
++}
++
++/* configd's sockets, and any socket that dropped the event or holds many unread */
++static void
++sweet_kev_show(unsigned n)
++{
++	char name[MAXCOMLEN + 1];
++	for (unsigned i = 0; i < n; i++) {
++		const struct sweet_kev_sock *k = &sweet_kev_buf[i];
++		name[0] = 0;
++		proc_name(k->pid, name, (int)sizeof(name));
++		if (strcmp(name, "configd") != 0 && k->ok && k->records < 32) {
++			continue;
++		}
++		printf("SWEET KEV:   %s[%d]%s: %u events unread (%u bytes, room for %u), filter vendor %u class %u subclass %u\n",
++		    name, k->pid, k->ok ? "" : " DROPPED IT (socket full)", k->records, k->bytes, k->hiwat, k->vendor, k->cls, k->sub);
++	}
++}
++
++void sweet_kev_report(const char *why);
++void
++sweet_kev_report(const char *why)
++{
++	struct kern_event_pcb *ev_pcb;
++	unsigned n = 0, all = 0;
++	if (!os_atomic_cmpxchg(&sweet_kev_busy, 0, 1, acquire)) {
++		return;
++	}
++	lck_rw_lock_shared(&kev_rwlock);
++	LIST_FOREACH(ev_pcb, &kern_event_head, evp_link) {
++		lck_mtx_lock(&ev_pcb->evp_mtx);
++		if (ev_pcb->evp_socket->so_pcb != NULL) {
++			all++;
++			if (n < SWEET_KEV_N) {
++				sweet_kev_take(ev_pcb, n++, 1);
++			}
++		}
++		lck_mtx_unlock(&ev_pcb->evp_mtx);
++	}
++	lck_rw_done(&kev_rwlock);
++	printf("SWEET KEV: %s: %u event sockets; events posted %llu, dropped %llu (sockets full), %llu (no memory)\n", why, all,
++	    kevtstat.kes_posted, kevtstat.kes_fullsock, kevtstat.kes_nomem);
++	sweet_kev_show(n);
++	os_atomic_store(&sweet_kev_busy, 0, release);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ static int
+ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ {
+@@ -8355,6 +8444,15 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 	ev->event_code   = event_msg->event_code;
+ 
+ 	m->m_len = total_size;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	unsigned sk_n = 0, sk_all = 0, sk_drop = 0;
++	u_int32_t sk_code = ev->event_code, sk_id = ev->id;     /* ev goes with m */
++	int sk_trace = wp210_wlan_active && wait == M_WAIT && sweet_kev_traced < 24 && ev->vendor_code == KEV_VENDOR_APPLE &&
++	    ev->kev_class == KEV_NETWORK_CLASS && ev->kev_subclass == KEV_DL_SUBCLASS &&
++	    (ev->event_code == KEV_DL_LINK_ON || ev->event_code == KEV_DL_LINK_OFF) && total_size >= KEV_MSG_HEADER_SIZE + 24 &&
++	    ev->event_data[1] == 0 && strncmp((const char *)&ev->event_data[2], "en", 3) == 0 &&
++	    os_atomic_cmpxchg(&sweet_kev_busy, 0, 1, acquire);
++#endif
+ 	lck_rw_lock_shared(&kev_rwlock);
+ 	for (ev_pcb = LIST_FIRST(&kern_event_head);
+ 	    ev_pcb;
+@@ -8392,9 +8490,15 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 			m_free(m);
+ 			lck_mtx_unlock(&ev_pcb->evp_mtx);
+ 			lck_rw_done(&kev_rwlock);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			if (sk_trace) {
++				os_atomic_store(&sweet_kev_busy, 0, release);
++			}
++#endif
+ 			return ENOMEM;
+ 		}
+-		if (sbappendrecord(&ev_pcb->evp_socket->so_rcv, m2)) {
++		int appended = sbappendrecord(&ev_pcb->evp_socket->so_rcv, m2);
++		if (appended) {
+ 			/*
+ 			 * We use "m" for the socket stats as it would be
+ 			 * unsafe to use "m2"
+@@ -8407,10 +8511,28 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 		} else {
+ 			os_atomic_inc(&kevtstat.kes_fullsock, relaxed);
+ 		}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (sk_trace) {
++			sk_all++;
++			sk_drop += appended ? 0u : 1u;
++			if (sk_n < SWEET_KEV_N) {
++				sweet_kev_take(ev_pcb, sk_n++, appended);
++			}
++		}
++#endif
+ 		lck_mtx_unlock(&ev_pcb->evp_mtx);
+ 	}
+ 	m_free(m);
+ 	lck_rw_done(&kev_rwlock);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sk_trace) {
++		sweet_kev_traced++;
++		printf("SWEET KEV: en0 link %s (event %u) went to %u event sockets, %u of them full\n",
++		    sk_code == KEV_DL_LINK_ON ? "ON" : "OFF", sk_id, sk_all, sk_drop);
++		sweet_kev_show(sk_n);
++		os_atomic_store(&sweet_kev_busy, 0, release);
++	}
++#endif
+ 
+ 	return 0;
+ }
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index fde499c..8127e5c 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1832,6 +1832,59 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/clock.h>
++/*
++ * WP210 (0290): process exits, per name the first 3 and every 50th (lskdd
++ * and wifip2pd were started again every few seconds before the phone
++ * restarted by itself): status or signal, and the exit reason.
++ */
++static LCK_GRP_DECLARE(sweet_exit_grp, "sweet_exit");
++static LCK_MTX_DECLARE(sweet_exit_lock, &sweet_exit_grp);
++static void
++sweet_exit_note(proc_t p, int rv)
++{
++	static struct {
++		char name[MAXCOMLEN + 1];
++		uint32_t n;
++	} tab[64];
++	static unsigned used;
++	static uint32_t other;
++	uint32_t n;
++	uint64_t ms;
++	unsigned i;
++	char why[48], reason[160];
++	lck_mtx_lock(&sweet_exit_lock);
++	for (i = 0; i < used && strncmp(tab[i].name, p->p_comm, MAXCOMLEN) != 0; i++) {
++	}
++	if (i == used && used < 64) {
++		strlcpy(tab[used].name, p->p_comm, sizeof(tab[used].name));
++		tab[used].n = 0;
++		used++;
++	}
++	n = i < used ? ++tab[i].n : ++other;
++	lck_mtx_unlock(&sweet_exit_lock);
++	if (n > 3 && n % 50 != 0) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++	ms /= 1000000ULL;
++	if (WIFSIGNALED(rv)) {
++		(void)snprintf(why, sizeof(why), "signal %d", WTERMSIG(rv));
++	} else {
++		(void)snprintf(why, sizeof(why), "status %d", WEXITSTATUS(rv));
++	}
++	reason[0] = 0;
++	if (PROC_HAS_EXITREASON(p)) {
++		char *desc = exit_reason_get_string_desc(p->p_exit_reason);
++		(void)snprintf(reason, sizeof(reason), ", reason namespace %u code %#llx%s%s", p->p_exit_reason->osr_namespace,
++		    p->p_exit_reason->osr_code, desc != NULL ? ": " : "", desc != NULL ? desc : "");
++	}
++	printf("SWEET EXIT: %llu.%llu s %s[%d] %s (exit %u of that name)%s\n", ms / 1000ULL, (ms % 1000ULL) / 100ULL, p->p_comm,
++	    proc_getpid(p), why, n, reason);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ void
+ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ {
+@@ -1845,6 +1898,9 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	int kr = 0;
+ 	int create_corpse = FALSE;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_exit_note(p, rv);
++#endif
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 20d9d47..11ae226 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -173,12 +173,34 @@ extern int vm_swapfile_create_thread_running;
+ extern int vm_swapfile_gc_thread_running;
+ extern uint32_t cl_sparse_push_error;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * WP210 (0290): who restarts the phone (it restarted by itself in standby):
++ * the caller of reboot_kernel and its parent, in the persistent log at once
++ * (its 10 s flushes miss the last seconds before a restart).
++ */
++extern void sweet_log_flush_now(int wait);
++static void
++sweet_reboot_note(int howto, const char *message)
++{
++	proc_t sp = current_proc();
++	printf("SWEET REBOOT: reboot_kernel(howto %#x%s%s%s%s) from %s[%d], parent pid %d%s%s\n", (unsigned int)howto,
++	    (howto & RB_HALT) ? " halt" : "", (howto & RB_PANIC) ? " panic" : "", (howto & RB_QUICK) ? " quick" : "",
++	    (howto & RB_NOSYNC) ? " nosync" : "", sp != PROC_NULL ? proc_best_name(sp) : "?", sp != PROC_NULL ? proc_pid(sp) : -1,
++	    sp != PROC_NULL ? proc_ppid(sp) : -1, message != NULL ? ": " : "", message != NULL ? message : "");
++	sweet_log_flush_now(1);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ int
+ reboot_kernel(int howto, char *message)
+ {
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_reboot_note(howto, message);
++#endif
+ 	if ((howto & (RB_PANIC | RB_QUICK)) == (RB_PANIC | RB_QUICK)) {
+ 		panic_kernel(howto, message);
+ 	}
+diff --git a/bsd/net/if.c b/bsd/net/if.c
+index a4ea5de..5194ede 100644
+--- a/bsd/net/if.c
++++ b/bsd/net/if.c
+@@ -3181,18 +3181,38 @@ ifioctl_get_media(struct ifnet *ifp, struct socket *so, u_long cmd, caddr_t data
+  * attribute used on those routines.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/clock.h>
+ /*
+  * WP210 (0289): ioctls on the Wi-Fi interface en0 (bsd/dev/sweet_keys.c), to
+  * see what configd (IPConfiguration) and wifid do with it: all but the
+  * frequent reads, plus configd's media reads (its link status). Bounded.
++ * 0290: without the Apple80211 requests (logged by sweet_keys.c; they used up
++ * the bound), with the time since boot and the link status a media read
++ * returned; configd's extended media reads (KernelEventMonitor reading the
++ * link after a link event) are counted for sweet_keys.c, which restarts
++ * configd when a link-up goes unseen.
+  */
+ extern int wp210_wlan_active;
++int sweet_en0_cfg_xmedia;               /* configd's SIOCGIFXMEDIA on en0 */
++pid_t sweet_configd_pid;                /* configd, as seen on en0 */
+ static void
+-sweet_en0_ioctl_log(const char *ifname, u_long cmd, struct proc *p, int error)
++sweet_en0_ioctl_log(const char *ifname, u_long cmd, caddr_t data, struct proc *p, int error)
+ {
+ 	static int logged;
+-	bool media = false;
+-	if (!wp210_wlan_active || logged >= 800 || strncmp(ifname, "en0", IFNAMSIZ) != 0) {
++	bool media = false, configd;
++	char st[48];
++	uint64_t ms;
++	if (!wp210_wlan_active || strncmp(ifname, "en0", IFNAMSIZ) != 0) {
++		return;
++	}
++	configd = strcmp(proc_name_address(p), "configd") == 0;
++	if (configd) {
++		sweet_configd_pid = proc_pid(p);
++		if ((cmd == SIOCGIFXMEDIA32 || cmd == SIOCGIFXMEDIA64) && error == 0) {
++			sweet_en0_cfg_xmedia++;
++		}
++	}
++	if (logged >= 2500) {
+ 		return;
+ 	}
+ 	switch (cmd) {
+@@ -3202,6 +3222,8 @@ sweet_en0_ioctl_log(const char *ifname, u_long cmd, struct proc *p, int error)
+ 	case SIOCGIFXMEDIA64:
+ 		media = true;
+ 		break;
++	case 0x802869c8UL:                      /* SIOCSA80211 */
++	case 0xc02869c9UL:                      /* SIOCGA80211 */
+ 	case SIOCGIFFLAGS:
+ 	case SIOCGIFEFLAGS:
+ 	case SIOCGIFMTU:
+@@ -3221,12 +3243,20 @@ sweet_en0_ioctl_log(const char *ifname, u_long cmd, struct proc *p, int error)
+ 	default:
+ 		break;
+ 	}
+-	if (media && strcmp(proc_name_address(p), "configd") != 0) {
++	if (media && !configd) {
+ 		return;
+ 	}
++	st[0] = 0;
++	if (media && error == 0) {
++		int status = ((struct ifmediareq32 *)(void *)data)->ifm_status;
++		(void)snprintf(st, sizeof(st), " (link %s)", !(status & IFM_AVALID) ? "unknown" :
++		    (status & IFM_ACTIVE) ? "ACTIVE" : "inactive");
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
++	ms /= 1000000ULL;
+ 	logged++;
+-	printf("SWEET NET: en0 ioctl %#lx ('%c' %lu) from %s[%d] -> %d\n", cmd, (char)IOCGROUP(cmd), cmd & 0xff,
+-	    proc_name_address(p), proc_pid(p), error);
++	printf("SWEET NET: %llu.%llu s en0 ioctl %#lx ('%c' %lu) from %s[%d] -> %d%s\n", ms / 1000ULL, (ms % 1000ULL) / 100ULL, cmd,
++	    (char)IOCGROUP(cmd), cmd & 0xff, proc_name_address(p), proc_pid(p), error, st);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+@@ -3620,7 +3650,7 @@ done:
+ 		kfree_type(struct ifstat, ifs);
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-	sweet_en0_ioctl_log(ifname[0] != '\0' ? ifname : (ifp != NULL ? if_name(ifp) : ""), cmd, p, error);
++	sweet_en0_ioctl_log(ifname[0] != '\0' ? ifname : (ifp != NULL ? if_name(ifp) : ""), cmd, data, p, error);
+ #endif
+ 
+ 	if (if_verbose) {
