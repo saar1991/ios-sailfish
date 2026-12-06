@@ -1,0 +1,338 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 42d02e0..f6e04fa 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -27,6 +27,7 @@
+ #include <vm/vm_kern.h>
+ #include <kern/kalloc.h>
+ #include <sys/vnode.h>
++#include <sys/proc.h>
+ #include <sys/fcntl.h>
+ #include <sys/uio.h>
+ #include <sys/random.h>
+@@ -5274,7 +5275,16 @@ wf_join_ex(uint8_t *evt, const uint8_t *mac, const char *ssid, uint32_t slen, co
+ 		goto release;
+ 	}
+ 
+-	/* 4. authentication */
++	/* 4. authentication; first a deauthentication (0289): after a reboot the AP may still hold our previous
++	 * association and answers the new authentication by ending it (0288: reason 8, and the join gave up) */
++	memset(frm, 0, sizeof(frm));
++	frm[0] = 0xc0;
++	memcpy(frm + 4, b->bssid, 6);
++	memcpy(frm + 10, mac, 6);
++	memcpy(frm + 16, b->bssid, 6);
++	frm[24] = 3;                                              /* reason: leaving */
++	(void)wf_send_mgmt(frm, 26, mrate, ++pid);
++	wf_join_pump(evt, 100, NULL);
+ 	memset(frm, 0, sizeof(frm));
+ 	frm[0] = 0xb0;
+ 	memcpy(frm + 4, b->bssid, 6);
+@@ -5292,6 +5302,10 @@ wf_join_ex(uint8_t *evt, const uint8_t *mac, const char *ssid, uint32_t slen, co
+ 		wf_join_pump(evt, 300, NULL);
+ 		goto release;
+ 	}
++	if (wf_js.deauth >= 0) {                                  /* 0289: it ended the old session, not this one */
++		printf("SWEET WIFI: the AP ended our previous session (reason %d) before authenticating us: ignored\n", wf_js.deauth);
++		wf_js.deauth = -1;
++	}
+ 
+ 	/* 5. association request */
+ 	memset(frm, 0, sizeof(frm));
+@@ -5475,7 +5489,7 @@ wf_join(uint8_t *evt, const uint8_t *mac)
+  * run here, group-key handshakes are answered, and a lost connection is
+  * rejoined with backoff. The driver keeps the chip's ownership (no sleep).
+  */
+-extern bool sailfish_wlan_iokit_attach(const uint8_t *mac);
++extern bool sailfish_wlan_iokit_attach_link(const uint8_t *mac, bool up);
+ extern void sailfish_wlan_iokit_link(bool up);
+ extern void sailfish_wlan_iokit_input(mbuf_t m);
+ extern void sailfish_wlan_iokit_event(uint32_t code, const void *data, uint32_t len);
+@@ -6141,9 +6155,10 @@ wf_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
+ 	if (n) {
+ 		err = copyout(w, data, n < *len ? n : *len);
+ 	}
+-	if (seen[set ? 1 : 0][type & 0x1ffu] < 2 && type != A80211_SCAN_RESULT) {
++	if (seen[set ? 1 : 0][type & 0x1ffu] < 4 && type != A80211_SCAN_RESULT) {
+ 		seen[set ? 1 : 0][type & 0x1ffu]++;
+-		printf("SWEET WIFI: Apple80211 %s %u val %d len %u -> %d\n", set ? "set" : "get", type, *val, *len, err);
++		printf("SWEET WIFI: Apple80211 %s %u val %d len %u -> %d (%s)\n", set ? "set" : "get", type, *val, *len, err,
++		    proc_best_name(current_proc()));
+ 	}
+ 	return err;
+ }
+@@ -6208,23 +6223,36 @@ wf_ios(uint8_t *evt, const uint8_t *mac)
+ 	wf_js.deauth = wf_js.eapol_ready = -1;
+ 	wp210_wlan_active = 1;
+ 	wf_ready = 1;
+-	if (sailfish_wlan_iokit_attach(mac)) {
+-		printf("SWEET WIFI: iOS interface attached (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n", mac[0], mac[1], mac[2], mac[3], mac[4],
+-		    mac[5]);
+-	} else {
+-		printf("SWEET WIFI: no SailfishWLAN IOKit service: iOS will not see the Wi-Fi\n");
+-	}
+-	sailfish_wlan_iokit_event(WF_EV_SCAN_DONE, NULL, 0);
++	/*
++	 * 0289: the network in wifi.conf is joined before iOS sees the interface,
++	 * so that the interface appears with its link up: configd's DHCP started
++	 * at once that way (0287 + configd restart), but ignored a link that came
++	 * up after it had set the interface up (0288). Joined or not, the
++	 * interface is attached after one retry.
++	 */
++	uint32_t joined = 0;
+ 	if (wf_conf_read(ssid, &slen, pmk) == 0) {
+ 		wf_joining = 1;
+-		uint32_t res = (uint32_t)wf_join_ex(evt, mac, ssid, slen, pmk, NULL, 1);
+-		wf_joining = 0;
+-		printf("SWEET WIFI: join from wifi.conf: %s\n", res == 1 ? "CONNECTED" : res == 21 ? "wrong password" : "failed");
+-		if (res == 1) {
+-			wf_link_changed(1, 0);
++		joined = (uint32_t)wf_join_ex(evt, mac, ssid, slen, pmk, NULL, 1);
++		if (joined == 2) {
++			printf("SWEET WIFI: join from wifi.conf failed: once more in 2 s\n");
++			wf_join_pump(evt, 2000, NULL);
++			joined = (uint32_t)wf_join_ex(evt, mac, ssid, slen, pmk, NULL, 1);
+ 		}
++		wf_joining = 0;
++		printf("SWEET WIFI: join from wifi.conf: %s\n", joined == 1 ? "CONNECTED" : joined == 21 ? "wrong password" : "failed");
+ 	}
+ 	memset(pmk, 0, sizeof(pmk));
++	if (sailfish_wlan_iokit_attach_link(mac, joined == 1)) {
++		printf("SWEET WIFI: iOS interface attached (MAC %02x:%02x:%02x:%02x:%02x:%02x), link %s\n", mac[0], mac[1], mac[2], mac[3],
++		    mac[4], mac[5], joined == 1 ? "up" : "down");
++	} else {
++		printf("SWEET WIFI: no SailfishWLAN IOKit service: iOS will not see the Wi-Fi\n");
++	}
++	sailfish_wlan_iokit_event(WF_EV_SCAN_DONE, NULL, 0);
++	if (joined == 1) {
++		wf_link_changed(1, 0);                                /* the Apple80211 events for wifid (the link is up already) */
++	}
+ 	sweet_log_kick();
+ 	for (;;) {
+ 		int busy = wf_ios_tx();                               /* frames from iOS */
+diff --git a/bsd/net/bpf.c b/bsd/net/bpf.c
+index d2e8444..b106bb9 100644
+--- a/bsd/net/bpf.c
++++ b/bsd/net/bpf.c
+@@ -232,6 +232,20 @@ static int      bpf_allocbufs(struct bpf_d *);
+ static errno_t  bpf_attachd(struct bpf_d *d, struct bpf_if *bp);
+ static int      bpf_detachd(struct bpf_d *d);
+ static void     bpf_freed(struct bpf_d *);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* WP210 (0289): BPF (the DHCP client's) on the Wi-Fi interface en0 (bsd/dev/sweet_keys.c), bounded */
++extern int wp210_wlan_active;
++static void
++sweet_bpf_log(const char *what, const char *ifname, int error)
++{
++	static int logged;
++	if (wp210_wlan_active && logged < 60 && strncmp(ifname, "en0", IFNAMSIZ) == 0) {
++		logged++;
++		printf("SWEET NET: BPF %s en0 by %s[%d] -> %d\n", what, proc_best_name(current_proc()), proc_pid(current_proc()), error);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ static int      bpf_movein(struct uio *, int,
+     struct mbuf **, struct sockaddr *, int *);
+ static int      bpf_setif(struct bpf_d *, ifnet_t ifp, bool, bool, bool);
+@@ -1503,6 +1517,9 @@ bpfwrite(dev_t dev, struct uio *uio, __unused int ioflag)
+ 		error = dlil_output(ifp, PF_INET, m, NULL,
+ 		    (struct sockaddr *)dst_buf, 0, NULL);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_bpf_log("write on", if_name(ifp), error);
++#endif
+ 
+ 	lck_mtx_lock(bpf_mlock);
+ 	if (error != 0) {
+@@ -2044,6 +2061,9 @@ bpfioctl(dev_t dev, u_long cmd, caddr_t addr, __unused int flags,
+ 		} else {
+ 			error = bpf_setif(d, ifp, true, false, false);
+ 		}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_bpf_log("bound to", ifr.ifr_name, error);
++#endif
+ 		break;
+ 	}
+ 
+diff --git a/bsd/net/dlil.c b/bsd/net/dlil.c
+index ddc5f41..a7fcee7 100644
+--- a/bsd/net/dlil.c
++++ b/bsd/net/dlil.c
+@@ -6524,6 +6524,38 @@ done:
+ 	return dlil_post_complete_msg(update_generation ? ifp : NULL, event);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* WP210 (0289): the Wi-Fi interface en0's link events and output (bsd/dev/sweet_keys.c), bounded */
++extern int wp210_wlan_active;
++static void
++sweet_en0_event_log(ifnet_t ifp, struct kern_event_msg *event, int result)
++{
++	static int logged;
++	if (wp210_wlan_active && logged < 100 && strcmp(if_name(ifp), "en0") == 0 && event->kev_class == KEV_NETWORK_CLASS &&
++	    event->kev_subclass == KEV_DL_SUBCLASS) {
++		logged++;
++		printf("SWEET NET: en0 event %u%s posted -> %d (by %s)\n", event->event_code,
++		    event->event_code == KEV_DL_LINK_ON ? " (LINK_ON)" : event->event_code == KEV_DL_LINK_OFF ? " (LINK_OFF)" : "", result,
++		    proc_best_name(current_proc()));
++	}
++}
++
++static void
++sweet_en0_output_log(ifnet_t ifp, protocol_family_t pf, int raw, errno_t retval)
++{
++	static int logged, failed;
++	if (!wp210_wlan_active || ifp == NULL || strcmp(if_name(ifp), "en0") != 0) {
++		return;
++	}
++	if (logged < 20 || (retval != 0 && failed < 40)) {
++		logged++;
++		failed += retval != 0;
++		printf("SWEET NET: en0 output %d: family %u%s by %s -> %d\n", logged, pf, raw ? " raw" : "",
++		    proc_best_name(current_proc()), retval);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ errno_t
+ ifnet_event(ifnet_t ifp, struct kern_event_msg *event)
+ {
+@@ -6544,6 +6576,9 @@ ifnet_event(ifnet_t ifp, struct kern_event_msg *event)
+ 	kev_msg.dv[1].data_length = 0;
+ 
+ 	result = dlil_event_internal(ifp, &kev_msg, TRUE);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_en0_event_log(ifp, event, result);
++#endif
+ 
+ 	return result;
+ }
+@@ -7117,6 +7152,9 @@ cleanup:
+ 		rtfree(rt);
+ 		rt = NULL;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_en0_output_log(ifp, proto_family, raw, retval);
++#endif
+ 
+ 	return retval;
+ }
+diff --git a/bsd/net/if.c b/bsd/net/if.c
+index b53c9d8..a4ea5de 100644
+--- a/bsd/net/if.c
++++ b/bsd/net/if.c
+@@ -3180,6 +3180,56 @@ ifioctl_get_media(struct ifnet *ifp, struct socket *so, u_long cmd, caddr_t data
+  * consume too much stack space; this is the reason for the "noinline"
+  * attribute used on those routines.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * WP210 (0289): ioctls on the Wi-Fi interface en0 (bsd/dev/sweet_keys.c), to
++ * see what configd (IPConfiguration) and wifid do with it: all but the
++ * frequent reads, plus configd's media reads (its link status). Bounded.
++ */
++extern int wp210_wlan_active;
++static void
++sweet_en0_ioctl_log(const char *ifname, u_long cmd, struct proc *p, int error)
++{
++	static int logged;
++	bool media = false;
++	if (!wp210_wlan_active || logged >= 800 || strncmp(ifname, "en0", IFNAMSIZ) != 0) {
++		return;
++	}
++	switch (cmd) {
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64:
++	case SIOCGIFXMEDIA32:
++	case SIOCGIFXMEDIA64:
++		media = true;
++		break;
++	case SIOCGIFFLAGS:
++	case SIOCGIFEFLAGS:
++	case SIOCGIFMTU:
++	case SIOCGIFPHYS:
++	case SIOCGIFTYPE:
++	case SIOCGIFFUNCTIONALTYPE:
++	case SIOCGIFDEVMTU:
++	case SIOCGIFLINKQUALITYMETRIC:
++	case SIOCGIFLOG:
++	case SIOCGIFEXPENSIVE:
++	case SIOCGIFINTERFACESTATE:
++	case SIOCGIFSTATUS:
++	case SIOCGIFDESC:
++	case SIOCGIFNETSIGNATURE:
++	case SIOCGIFXFLAGS:
++		return;
++	default:
++		break;
++	}
++	if (media && strcmp(proc_name_address(p), "configd") != 0) {
++		return;
++	}
++	logged++;
++	printf("SWEET NET: en0 ioctl %#lx ('%c' %lu) from %s[%d] -> %d\n", cmd, (char)IOCGROUP(cmd), cmd & 0xff,
++	    proc_name_address(p), proc_pid(p), error);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ int
+ ifioctl(struct socket *so, u_long cmd, caddr_t data, struct proc *p)
+ {
+@@ -3569,6 +3619,9 @@ done:
+ 	if (ifs != NULL) {
+ 		kfree_type(struct ifstat, ifs);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_en0_ioctl_log(ifname[0] != '\0' ? ifname : (ifp != NULL ? if_name(ifp) : ""), cmd, p, error);
++#endif
+ 
+ 	if (if_verbose) {
+ 		if (ifname[0] == '\0') {
+diff --git a/iokit/Kernel/arm/SailfishWLAN.cpp b/iokit/Kernel/arm/SailfishWLAN.cpp
+index 0c4aa3f..d47357e 100644
+--- a/iokit/Kernel/arm/SailfishWLAN.cpp
++++ b/iokit/Kernel/arm/SailfishWLAN.cpp
+@@ -105,7 +105,7 @@ public:
+ 	IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
+ 	IONetworkInterface *createInterface(void) APPLE_KEXT_OVERRIDE;
+ 
+-	void attach(const uint8_t *mac);
++	void attach(const uint8_t *mac, bool up);
+ 	void link(bool up);
+ 	void input(mbuf_t m);
+ 	void event(uint32_t code, const void *data, uint32_t len);
+@@ -228,11 +228,12 @@ SailfishWLAN::createInterface(void)
+ 
+ /* The radio knows its MAC address (or failed: mac NULL): publish the interface, release IOKit. */
+ void
+-SailfishWLAN::attach(const uint8_t *mac)
++SailfishWLAN::attach(const uint8_t *mac, bool up)
+ {
+ 	if (mac) {
+ 		memcpy(fMac.bytes, mac, sizeof(fMac.bytes));
+-		setLinkStatus(kIONetworkLinkValid, fMedium);
++		/* 0289: the WP210 attaches with its link up if it joined first (configd's DHCP needs that) */
++		setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, fMedium, up ? WLAN_SPEED : 0);
+ 		if (attachInterface((IONetworkInterface **)&fNetif, true)) {
+ 			IOLog("SAILFISH WLAN: IO80211Interface attached\n");
+ 		} else {
+@@ -306,7 +307,17 @@ sailfish_wlan_iokit_attach(const uint8_t *mac)
+ 	if (!gWLAN) {
+ 		return false;
+ 	}
+-	gWLAN->attach(mac);
++	gWLAN->attach(mac, false);
++	return true;
++}
++
++extern "C" bool
++sailfish_wlan_iokit_attach_link(const uint8_t *mac, bool up)
++{
++	if (!gWLAN) {
++		return false;
++	}
++	gWLAN->attach(mac, up);
+ 	return true;
+ }
+ 
