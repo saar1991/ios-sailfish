@@ -1,0 +1,63 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index a3b3216..57b3db4 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -734,7 +734,31 @@ wp210_lk_reason(void)
+  * PSC status set is written back and RCS_IRQ_DONE written, as Linux does.
+  * "keyirq 0": the PSC enable bits 0-3 cleared; "keyirq 1": restored.
+  */
+-volatile int wp210_keyack;
++/*
++ * 0301: test G (0300, "keyack 1") did not reset: answering the MT6363's key
++ * interrupts is the fix, so it is on by default ("keyack 0" for tests).
++ * Status 0x91b bit 0 = power key pressed, bit 3 = released (enable 0x9);
++ * 0x91c bit 1 stays set (a level source, enable 0x3) and is left alone.
++ */
++volatile int wp210_keyack = 1;
++static uint32_t wp210_keyack_logged;
++
++/* 0301: the key interrupt status (0x91b) written back and RCS_IRQ_DONE, if anything is pending */
++static void
++wp210_key_irq_ack(const char *why)
++{
++	uint32_t s0 = 0, a0 = 0;
++	if (wp210_pmif == 0 || wp210_pmic_rd(4, 0x91b, &s0) != 0 || s0 == 0) {
++		return;
++	}
++	(void)wp210_pmic_wr(4, 0x91b, s0);
++	(void)wp210_pmic_wr(4, 0x41b, 1);
++	(void)wp210_pmic_rd(4, 0x91b, &a0);
++	if (wp210_keyack_logged < 20) {
++		wp210_keyack_logged++;
++		printf("SWEET PSC: %s: key interrupt status %#x acknowledged, now %#x\n", why, s0, a0);
++	}
++}
+ volatile int wp210_keyirq_req = -1;
+ static uint32_t wp210_psc_con0_saved = 0x100;   /* 0x100: not saved yet */
+ 
+@@ -968,7 +992,12 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 				printf("SWEET KEYS: %llu.%03llu s wp210 PMIC TOPSTATUS %#x -> %#x (changed bits %#x)\n",
+ 				    kns / NSEC_PER_SEC, (kns / NSEC_PER_MSEC) % 1000, top, v, top ^ v);
+ 				top = v;
+-				(void)wp210_psc_show("key change", wp210_keyack != 0);   /* 0299 */
++				if (wp210_keyack_logged < 20) {
++					(void)wp210_psc_show("key change", false);       /* 0299 */
++				}
++				if (wp210_keyack) {
++					wp210_key_irq_ack("key change");         /* 0301 */
++				}
+ 				sweet_log_kick();                       /* 0295: key events on storage at once */
+ 				if (now) {
+ 					pwr_down_at = mach_absolute_time();
+@@ -1012,10 +1041,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 		}
+ 		if (pmic_ok && wp210_keyack && ++ack_tick >= 50) {
+ 			ack_tick = 0;
+-			uint32_t st = wp210_psc_show(NULL, false);
+-			if (st != 0) {
+-				(void)wp210_psc_show("pending", true);
+-			}
++			wp210_key_irq_ack("pending");                   /* 0301: once a second */
+ 		}
+ 		/* 0298: the made-up power key press: down now, up 100 ms later */
+ 		if (wp210_fake_press == 1) {
