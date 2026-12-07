@@ -1,0 +1,226 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 03fe29f..873a178 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -453,6 +453,32 @@ wp210_rtc_set_clock(void)
+ 	printf("SWEET RTC: kernel calendar set to %lld\n", (long long)secs);
+ }
+ 
++/*
++ * 0302: the MT6363 signals its interrupts to the SoC (SPMI RCS), and this
++ * port reads the keys by polling TOPSTATUS, so nothing answered them: a
++ * power key press left its interrupt pending and ~77 s later the MT6363
++ * reset the phone (POFFSTS 0x10; found with 0292-0301, test G). As Linux's
++ * mtk-spmi-pmic does: the PSC interrupt status (0x91b: bit 0 power key
++ * pressed, bit 3 released) is written back and RCS_IRQ_DONE (0x41b) written,
++ * after every key change and once a second if anything is pending. 0x91c
++ * bit 1, always set (a level source), is left alone.
++ */
++static void
++wp210_key_irq_ack(void)
++{
++	static bool said;
++	uint32_t s0 = 0;
++	if (wp210_pmif == 0 || wp210_pmic_rd(4, 0x91b, &s0) != 0 || s0 == 0) {
++		return;
++	}
++	(void)wp210_pmic_wr(4, 0x91b, s0);
++	(void)wp210_pmic_wr(4, 0x41b, 1);
++	if (!said) {
++		said = true;
++		printf("SWEET KEYS: MT6363 key interrupt status %#x acknowledged (and from now on)\n", s0);
++	}
++}
++
+ static void
+ wp210_keys_thread(void *arg, wait_result_t result)
+ {
+@@ -461,6 +487,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 	int state[2] = {0, 0};
+ 	uint32_t top = 0x1e, v;
+ 	int pmic_ok = 0, pmic_fail = 0, pwr = 0, volup = 0;
++	unsigned ack_tick = 0;
+ 	(void)arg;
+ 	(void)result;
+ 	wp210_rtc_set_clock();
+@@ -500,6 +527,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 				wp210_topstatus = v;
+ 				printf("SWEET KEYS: wp210 PMIC TOPSTATUS %#x -> %#x (changed bits %#x)\n", top, v, top ^ v);
+ 				top = v;
++				wp210_key_irq_ack();                    /* 0302 */
+ 				if (now != pwr) {
+ 					pwr = now;
+ 					printf("SWEET KEYS: wp210 key=%d down=%d (power key)\n", KEY_POWER, now);
+@@ -513,6 +541,10 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 					sweet_hid_key(KEY_VOLUP, vu);
+ 				}
+ 			}
++			if (pmic_ok && ++ack_tick >= 50) {     /* 0302: once a second */
++				ack_tick = 0;
++				wp210_key_irq_ack();
++			}
+ 		}
+ 		keys_wait();
+ 	}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 209c1fd..e5d947c 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -36,6 +36,7 @@
+ #include <machine/machine_routines.h>
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
++#include <mach/vm_param.h>
+ #include <vm/vm_kern.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+@@ -51,6 +52,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+ static void sweet_log_start(void);
++static void sweet_sync_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_perf_init(void);
+@@ -889,6 +891,16 @@ sweet_ufs_strategy(buf_t bp)
+ 		error = EIO;
+ 		goto done;
+ 	}
++	/*
++	 * 0300: a raw read/write (physio, e.g. dd on rufsroot0) leaves vaddr at
++	 * the caller's own buffer, a user address: memcpy there panicked
++	 * ("Kernel data abort", far = dd's buffer) whenever the page was still
++	 * mapped read-only, since a kernel fault on a user address without a
++	 * copyio recovery handler is looked up in the kernel map. physio wired
++	 * the pages (vslock) and calls us in the caller's thread, so copyout /
++	 * copyin are safe here, even with the lock held.
++	 */
++	bool user = (vm_offset_t)vaddr < VM_MIN_KERNEL_AND_KEXT_ADDRESS;
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	for (uint32_t done = 0; done < count;) {
+@@ -901,15 +913,23 @@ sweet_ufs_strategy(buf_t bp)
+ 		if (rd) {
+ 			error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			if (!error) {
+-				memcpy(vaddr + done, (const char *)bounce + skip, want);
++				if (user) {
++					error = copyout((const char *)bounce + skip, (user_addr_t)(uintptr_t)(vaddr + done), want);
++				} else {
++					memcpy(vaddr + done, (const char *)bounce + skip, want);
++				}
+ 			}
+ 		} else {
+ 			/* Partial device blocks at either end: read, merge, write back. */
+ 			if (skip || (want % UFS_BLOCK)) {
+ 				error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			}
+-			if (!error) {
++			if (!error && user) {
++				error = copyin((user_addr_t)(uintptr_t)(vaddr + done), (char *)bounce + skip, want);
++			} else if (!error) {
+ 				memcpy((char *)bounce + skip, vaddr + done, want);
++			}
++			if (!error) {
+ 				error = ufs_write_blocks(su.first_block + lba, blocks);
+ 			}
+ 		}
+@@ -1189,6 +1209,7 @@ sweet_ufs_init(void)
+ 		    done * UFS_BLOCK / 1024, ns / 1000000, ns ? done * UFS_BLOCK * 976563ull / ns : 0);
+ 	}
+ 	sweet_log_start();
++	sweet_sync_start();
+ 	sweet_dev_start();
+ 	sweet_sample_start();
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+@@ -1406,6 +1427,48 @@ sweet_log_start(void)
+ 	}
+ }
+ 
++/*
++ * 0292: in this port nothing writes the root volume's cached changes back
++ * except reboot(2) (Apple's devices run APFS, which commits on its own
++ * timer), so a sudden power loss loses them. sync(2) every 30 s, and at once
++ * when the display goes off. /dev/sweetctl: "sync" syncs now, "sync N" also
++ * sets the period (0: no periodic sync).
++ */
++extern int sync_internal(void);
++static int sweet_sync_chan;
++static uint32_t sweet_sync_secs = 30;
++static volatile int sweet_sync_req;
++
++void sweet_sync_kick(void);
++void
++sweet_sync_kick(void)
++{
++	sweet_sync_req = 1;
++	wakeup(&sweet_sync_chan);
++}
++
++static void __dead2
++sweet_sync_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		(void)tsleep(&sweet_sync_chan, PZERO, "sweetsync", hz * (int)(sweet_sync_secs ? sweet_sync_secs : 3600));
++		if (sweet_sync_secs == 0 && !sweet_sync_req) {
++			continue;
++		}
++		sweet_sync_req = 0;
++		(void)sync_internal();
++	}
++}
++
++static void
++sweet_sync_start(void)
++{
++	thread_t thread;
++	if (su.writable && kernel_thread_start(sweet_sync_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ /*
+  * 0265: working from iOS alone, over SSH (USB networking), without booting
+  * Android for every log and every kernel:
+@@ -1778,6 +1841,19 @@ sweet_ctl_write(struct uio *uio)
+ 		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf; "wifi 21" (0287): Wi-Fi for iOS (en0, wifid, data) */
+ 		return wp210_wifi(arg);
+ 	}
++	if (wl == 4 && strncmp(p, "sync", 4) == 0) {
++		/* "sync" (0292): sync the volumes now; "sync N": and every N s from now on (0: no periodic sync) */
++		const char *q = word_end;
++		while (*q == ' ') {
++			q++;
++		}
++		if (*q >= '0' && *q <= '9') {
++			sweet_sync_secs = arg;
++		}
++		sweet_sync_kick();
++		printf("SWEET CTL: sync now; periodic sync every %u s%s\n", sweet_sync_secs, sweet_sync_secs ? "" : " (off)");
++		return 0;
++	}
+ 	if (wl == 5 && strncmp(p, "iolog", 5) == 0) {
+ 		/* "iolog NAME[,NAME]" (0275): trace these processes' IOKit lookups */
+ 		char *e = a;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 93c949f..8df6761 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -109,6 +109,7 @@ extern "C" void sweet_fbcon_mirror_row(uint32_t x, uint32_t y, const void *src,
+ extern "C" void sweet_fbcon_blank(bool blank);
+ extern "C" bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
+ extern "C" int sweet_fbcon_mtk_bl(uint32_t level);
++extern "C" void sweet_sync_kick(void);         /* 0292 (bsd/dev/sweet_ufs.c): volumes synced at display off */
+ #include "../../../bsd/dev/sweet_gpu.h"
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ /* Read by bsd/dev/sweet_perf.c. */
+@@ -1500,6 +1501,9 @@ AppleCLCD::setPower(bool on)
+ 	}
+ 	IOLockUnlock(fPresentLock);
+ 	IOLog("SWEET FB: display %s\n", on ? "on" : "off");
++	if (!on) {
++		sweet_sync_kick();
++	}
+ }
+ 
+ void
