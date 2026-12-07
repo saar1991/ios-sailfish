@@ -1,0 +1,122 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 7ceddb4..6b9a490 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -8787,7 +8787,8 @@ wp210_standby_tick(void)
+ 	if (now < wp210_hb_next) {
+ 		return;
+ 	}
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC, &step);
++	/* 0297: 4 times a second during the standby watch (0296 meant it, but this gate kept 1 s) */
++	nanoseconds_to_absolutetime(sweet_watch_now() ? 250 * NSEC_PER_MSEC : NSEC_PER_SEC, &step);
+ 	wp210_hb_next = now + step;
+ 	absolutetime_to_nanoseconds(now, &ns);
+ 	if (!lk_done && ns >= 100 * NSEC_PER_SEC) {
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index ebf266b..b861697 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -57,6 +57,10 @@
+ #include "IOServicePrivate.h"
+ #include "IOServicePMPrivate.h"
+ #include "IOKitKernelInternal.h"
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" volatile int sweet_display_dark;     /* bsd/dev/sweet_ufs.c */
++extern "C" bool sweet_watch_now(void);          /* 0297 */
++#endif
+ 
+ #if USE_SETTLE_TIMER
+ static void settle_timer_expired(thread_call_param_t, thread_call_param_t);
+@@ -4225,6 +4229,24 @@ IOService::driverSetPowerState( void )
+ 		    PACK_2X32(VALUE(powerState), VALUE(result)));
+ 
+ 		deassertPMDriverCall(&callEntry);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/*
++		 * 0297: driver power state changes while the display is off (the
++		 * standby resets come ~77 s after display off): the first 150, and
++		 * 150 more during the standby watch.
++		 */
++		{
++			static uint32_t sweet_dark_ps, sweet_watch_ps;
++			if (sweet_display_dark && (++sweet_dark_ps <= 150 || (sweet_watch_now() && ++sweet_watch_ps <= 150))) {
++				uint64_t dns, nowns;
++				absolutetime_to_nanoseconds(end - fDriverCallStartTime, &dns);
++				absolutetime_to_nanoseconds(end, &nowns);
++				IOLog("SWEET PWR: %llu.%03llu %s (%s) power state %u -> %lu: %#x in %llu us\n", nowns / NSEC_PER_SEC,
++				    (nowns / NSEC_PER_MSEC) % 1000, fName, fControllingDriver ? fControllingDriver->getMetaClass()->getClassName() : "?",
++				    oldPowerState, (unsigned long)powerState, result, dns / 1000);
++			}
++		}
++#endif
+ 
+ 		// Record the most recent max power state residency timings.
+ 		// Use with DeviceActiveTimestamp to diagnose tickle issues.
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index a24c955..7e56aa0 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2653,6 +2653,43 @@ sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char
+ 	OSSafeReleaseNULL(ser);
+ }
+ 
++/*
++ * 0297: during the standby watch (bsd/dev/sweet_ufs.c: 50-150 s after the
++ * display goes off; the resets come at ~77 s), every external method call
++ * from user space: process, user client class, selector, first scalar,
++ * result. At most 40 lines a second (then a count of the rest).
++ */
++extern "C" bool sweet_watch_now(void);
++static void
++sweet_uc_log(IOUserClient *client, uint32_t selector, const IOExternalMethodArguments *args, IOReturn ret, bool async)
++{
++	static uint64_t sec;
++	static uint32_t lines, dropped;
++	if (!sweet_watch_now()) {
++		return;
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	uint64_t s = ns / NSEC_PER_SEC;
++	if (s != sec) {
++		if (dropped) {
++			IOLog("SWEET UC: %u more calls in second %llu\n", dropped, sec);
++		}
++		sec = s;
++		lines = 0;
++		dropped = 0;
++	}
++	if (++lines > 40) {
++		dropped++;
++		return;
++	}
++	char name[32];
++	proc_selfname(name, (int)sizeof(name));
++	IOLog("SWEET UC: %llu.%03llu %s %s sel %u%s in %u/%u %#llx -> %#x\n", s, (ns / NSEC_PER_MSEC) % 1000, name,
++	    client->getMetaClass()->getClassName(), selector, async ? " async" : "", args->scalarInputCount,
++	    args->structureInputSize, args->scalarInputCount ? args->scalarInput[0] : 0ULL, ret);
++}
++
+ /*
+  * 0275: change the traced process names at run time ("iolog NAME[,NAME]" in
+  * /dev/sweetctl), with a fresh 400-line budget; the boot-arg is full.
+@@ -5105,6 +5142,9 @@ is_io_connect_method
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_uc_log(client, selector, &args, ret, false);
++#endif
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+ 	*inband_outputCnt = args.structureOutputSize;
+@@ -5219,6 +5259,9 @@ is_io_connect_async_method
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_uc_log(client, selector, &args, ret, true);
++#endif
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+ 	*inband_outputCnt = args.structureOutputSize;
