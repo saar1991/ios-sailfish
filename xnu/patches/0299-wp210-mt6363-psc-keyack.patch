@@ -1,0 +1,181 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index b6eb6c3..a3b3216 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -720,6 +720,78 @@ wp210_lk_reason(void)
+ 	wp210_bootlogs();
+ }
+ 
++/*
++ * 0299: test E (0298, a made-up power key press: display off, the PMIC sees
++ * no key) did not reset; every real press did, ~77 s later. The MT6363
++ * signals its interrupts to the SoC over SPMI (RCS), and nothing in this
++ * port answers them: we poll TOPSTATUS. Upstream mfd mtk-spmi-pmic (MT6363):
++ * PSC interrupt group (irqs 48-57, the keys among them), enable registers
++ * CON0 0x90f and 0x912 (3 apart), status 0x91b and 0x91c (cleared by writing
++ * back what was read), and RCS_IRQ_DONE 0x41b, written with 1 after every
++ * interrupt "even if the IRQ was not handled". Also MISC status 0x43 and
++ * TOP_INT_STATUS1 0x4e.
++ * "keyack 1" (/dev/sweetctl): after each key change and once a second, any
++ * PSC status set is written back and RCS_IRQ_DONE written, as Linux does.
++ * "keyirq 0": the PSC enable bits 0-3 cleared; "keyirq 1": restored.
++ */
++volatile int wp210_keyack;
++volatile int wp210_keyirq_req = -1;
++static uint32_t wp210_psc_con0_saved = 0x100;   /* 0x100: not saved yet */
++
++static uint32_t
++wp210_psc_show(const char *why, bool ack)
++{
++	uint32_t c0 = 0, c1 = 0, s0 = 0, s1 = 0, rcs = 0, misc = 0, t1 = 0;
++	int bad = 0;
++	if (wp210_pmif == 0) {
++		return 0;
++	}
++	bad |= wp210_pmic_rd(4, 0x90f, &c0);
++	bad |= wp210_pmic_rd(4, 0x912, &c1);
++	bad |= wp210_pmic_rd(4, 0x91b, &s0);
++	bad |= wp210_pmic_rd(4, 0x91c, &s1);
++	bad |= wp210_pmic_rd(4, 0x41b, &rcs);
++	bad |= wp210_pmic_rd(4, 0x43, &misc);
++	bad |= wp210_pmic_rd(4, 0x4e, &t1);
++	if (why != NULL) {
++		printf("SWEET PSC: %s: enable %#x %#x status %#x %#x rcs %#x misc %#x top1 %#x%s\n", why, c0, c1, s0, s1,
++		    rcs, misc, t1, bad ? " (a read failed)" : "");
++	}
++	if (ack && !bad && (s0 | s1) != 0) {
++		if (s0) {
++			(void)wp210_pmic_wr(4, 0x91b, s0);
++		}
++		if (s1) {
++			(void)wp210_pmic_wr(4, 0x91c, s1);
++		}
++		(void)wp210_pmic_wr(4, 0x41b, 1);
++		uint32_t a0 = 0, a1 = 0, r2 = 0;
++		(void)wp210_pmic_rd(4, 0x91b, &a0);
++		(void)wp210_pmic_rd(4, 0x91c, &a1);
++		(void)wp210_pmic_rd(4, 0x41b, &r2);
++		printf("SWEET PSC: acknowledged status %#x %#x: now %#x %#x rcs %#x\n", s0, s1, a0, a1, r2);
++	}
++	return bad ? 0 : (s0 | (s1 << 8));
++}
++
++static void
++wp210_psc_keyirq(int on)
++{
++	uint32_t c0 = 0;
++	if (wp210_pmif == 0 || wp210_pmic_rd(4, 0x90f, &c0) != 0) {
++		printf("SWEET PSC: keyirq: PSC enable unreadable\n");
++		return;
++	}
++	if (wp210_psc_con0_saved == 0x100) {
++		wp210_psc_con0_saved = c0;
++	}
++	uint32_t nv = on ? wp210_psc_con0_saved : (c0 & ~0xfu);
++	int r = wp210_pmic_wr(4, 0x90f, nv);
++	uint32_t back = 0;
++	(void)wp210_pmic_rd(4, 0x90f, &back);
++	printf("SWEET PSC: key interrupts %s: enable %#x -> %#x (%d), reads %#x\n", on ? "restored" : "off", c0, nv, r, back);
++}
++
+ static void
+ wp210_reset_info(void)
+ {
+@@ -762,6 +834,7 @@ wp210_reset_info(void)
+ 		}
+ 		printf("%s\n", line);
+ 	}
++	wp210_psc_show("boot", false);                  /* 0299 */
+ }
+ 
+ static void wp210_standby_tick(void);
+@@ -836,6 +909,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 	uint32_t top = 0x1e, v, pwr_down_logged = 0;
+ 	uint64_t pwr_down_at = 0, fake_at = 0;
+ 	bool watch_said = false;
++	unsigned ack_tick = 0;
+ 	int pmic_ok = 0, pmic_fail = 0, pwr = 0, volup = 0;
+ 	(void)arg;
+ 	(void)result;
+@@ -894,6 +968,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 				printf("SWEET KEYS: %llu.%03llu s wp210 PMIC TOPSTATUS %#x -> %#x (changed bits %#x)\n",
+ 				    kns / NSEC_PER_SEC, (kns / NSEC_PER_MSEC) % 1000, top, v, top ^ v);
+ 				top = v;
++				(void)wp210_psc_show("key change", wp210_keyack != 0);   /* 0299 */
+ 				sweet_log_kick();                       /* 0295: key events on storage at once */
+ 				if (now) {
+ 					pwr_down_at = mach_absolute_time();
+@@ -930,6 +1005,18 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 				sweet_log_kick();
+ 			}
+ 		}
++		/* 0299: "keyirq N" requests, and with "keyack 1" a once-a-second acknowledgement */
++		if (wp210_keyirq_req >= 0) {
++			wp210_psc_keyirq(wp210_keyirq_req);
++			wp210_keyirq_req = -1;
++		}
++		if (pmic_ok && wp210_keyack && ++ack_tick >= 50) {
++			ack_tick = 0;
++			uint32_t st = wp210_psc_show(NULL, false);
++			if (st != 0) {
++				(void)wp210_psc_show("pending", true);
++			}
++		}
+ 		/* 0298: the made-up power key press: down now, up 100 ms later */
+ 		if (wp210_fake_press == 1) {
+ 			wp210_fake_press = 2;
+@@ -8864,15 +8951,21 @@ wp210_standby_tick(void)
+ 	clock_sec_t cs;
+ 	clock_usec_t cus;
+ 	clock_get_calendar_microtime(&cs, &cus);
++	uint32_t hb_s0 = 0xff, hb_s1 = 0xff, hb_rcs = 0xff;     /* 0299: PSC status, RCS (ff: unread) */
++	if (wp210_pmif != 0) {
++		(void)wp210_pmic_rd(4, 0x91b, &hb_s0);
++		(void)wp210_pmic_rd(4, 0x91c, &hb_s1);
++		(void)wp210_pmic_rd(4, 0x41b, &hb_rcs);
++	}
+ 	unsigned tod = (unsigned)(cs % 86400);
+ 	printf("SWEET HB: %llu.%llu s, dark %llu.%llu s, %02u:%02u:%02u.%03u UTC: watchdog mode %#x status %#x nonrst %#x %#x | "
+-	    "SPM pc %#x flag %#x r %x %x %x %x %x %x | PMIC top %#x | Wi-Fi power %d up %d\n",
++	    "SPM pc %#x flag %#x r %x %x %x %x %x %x | PMIC top %#x PSC %x %x rcs %x | Wi-Fi power %d up %d\n",
+ 	    ns / NSEC_PER_SEC, (ns / 100000000u) % 10u, dns / NSEC_PER_SEC, (dns / 100000000u) % 10u,
+ 	    tod / 3600, (tod / 60) % 60, tod % 60, (unsigned)(cus / 1000),
+ 	    mode, *(volatile uint32_t *)(wp210_rgu + 0x0c), *(volatile uint32_t *)(wp210_rgu + 0x20),
+ 	    *(volatile uint32_t *)(wp210_rgu + 0x24), pc, flag,
+ 	    spm ? spm[0x100 / 4] : 0, spm ? spm[0x104 / 4] : 0, spm ? spm[0x108 / 4] : 0,
+ 	    spm ? spm[0x10c / 4] : 0, spm ? spm[0x110 / 4] : 0, spm ? spm[0x114 / 4] : 0,
+-	    wp210_topstatus, wf_power, wf_net_up);
++	    wp210_topstatus, hb_s0, hb_s1, hb_rcs, wf_power, wf_net_up);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index c11d67b..ddd86f2 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1811,6 +1811,7 @@ extern int wp210_wifi(uint32_t stage);
+ extern void sweet_iolog_set(const char *names);
+ extern int wp210_hb_secs;
+ extern volatile int wp210_fake_press, wp210_pwr_forward;       /* sweet_keys.c, 0298 */
++extern volatile int wp210_keyack, wp210_keyirq_req;             /* sweet_keys.c, 0299 */
+ extern volatile uint32_t sweet_idle_spin_mask;          /* osfmk/arm64/cpu.c (0293) */
+ extern volatile uint32_t sweet_bl_min;                  /* iokit/Kernel/arm/SweetFramebuffer.cpp (0293) */
+ 
+@@ -1892,6 +1893,18 @@ sweet_ctl_write(struct uio *uio)
+ 		printf("SWEET CTL: minimum panel level %u\n", arg);
+ 		return 0;
+ 	}
++	if (wl == 6 && strncmp(p, "keyack", 6) == 0) {
++		/* "keyack 1" (0299): clear the MT6363 PSC interrupt status and write RCS done after key changes and each second */
++		wp210_keyack = arg != 0;
++		printf("SWEET CTL: MT6363 key interrupt acknowledgement %s\n", arg ? "on" : "off");
++		return 0;
++	}
++	if (wl == 6 && strncmp(p, "keyirq", 6) == 0) {
++		/* "keyirq 0" (0299): MT6363 PSC interrupt enable bits 0-3 off; "keyirq 1": restored */
++		wp210_keyirq_req = arg != 0;
++		printf("SWEET CTL: MT6363 key interrupts %s requested\n", arg ? "restore" : "off");
++		return 0;
++	}
+ 	if (wl == 5 && strncmp(p, "press", 5) == 0) {
+ 		/* "press" (0298): a made-up power key press and release for iOS; the PMIC sees no key */
+ 		wp210_fake_press = 1;
