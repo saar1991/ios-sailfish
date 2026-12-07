@@ -1,0 +1,55 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index ddd86f2..c0e00a9 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -36,6 +36,7 @@
+ #include <machine/machine_routines.h>
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
++#include <mach/vm_param.h>
+ #include <vm/vm_kern.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+@@ -890,6 +891,16 @@ sweet_ufs_strategy(buf_t bp)
+ 		error = EIO;
+ 		goto done;
+ 	}
++	/*
++	 * 0300: a raw read/write (physio, e.g. dd on rufsroot0) leaves vaddr at
++	 * the caller's own buffer, a user address: memcpy there panicked
++	 * ("Kernel data abort", far = dd's buffer) whenever the page was still
++	 * mapped read-only, since a kernel fault on a user address without a
++	 * copyio recovery handler is looked up in the kernel map. physio wired
++	 * the pages (vslock) and calls us in the caller's thread, so copyout /
++	 * copyin are safe here, even with the lock held.
++	 */
++	bool user = (vm_offset_t)vaddr < VM_MIN_KERNEL_AND_KEXT_ADDRESS;
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	for (uint32_t done = 0; done < count;) {
+@@ -902,15 +913,23 @@ sweet_ufs_strategy(buf_t bp)
+ 		if (rd) {
+ 			error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			if (!error) {
+-				memcpy(vaddr + done, (const char *)bounce + skip, want);
++				if (user) {
++					error = copyout((const char *)bounce + skip, (user_addr_t)(uintptr_t)(vaddr + done), want);
++				} else {
++					memcpy(vaddr + done, (const char *)bounce + skip, want);
++				}
+ 			}
+ 		} else {
+ 			/* Partial device blocks at either end: read, merge, write back. */
+ 			if (skip || (want % UFS_BLOCK)) {
+ 				error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			}
+-			if (!error) {
++			if (!error && user) {
++				error = copyin((user_addr_t)(uintptr_t)(vaddr + done), (char *)bounce + skip, want);
++			} else if (!error) {
+ 				memcpy((char *)bounce + skip, vaddr + done, want);
++			}
++			if (!error) {
+ 				error = ufs_write_blocks(su.first_block + lba, blocks);
+ 			}
+ 		}
