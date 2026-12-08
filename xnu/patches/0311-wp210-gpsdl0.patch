@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
-index 66808ee..4c2576a 100644
+index 66808ee..d6898be 100644
 --- a/bsd/dev/sweet_keys.c
 +++ b/bsd/dev/sweet_keys.c
 @@ -37,6 +37,9 @@
@@ -399,7 +399,7 @@ index 66808ee..4c2576a 100644
 +	gp_thread_on = 0;
 +	wakeup(&gp_thread_on);
 +	lck_mtx_unlock(&gp_lock);
-+	thread_terminate(current_thread());
++	/* returning ends the thread (Call_continuation -> thread_terminate) */
 +}
 +
 +static void gp_close_locked(void);
