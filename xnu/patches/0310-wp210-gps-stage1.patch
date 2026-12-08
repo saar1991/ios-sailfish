@@ -1,0 +1,388 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 42b4e6a..66808ee 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -6579,6 +6579,345 @@ wf_cfg_check(void)
+ 	sweet_log_kick();
+ }
+ 
++/*
++ * 0310: GPS stage 1, by hand: "gps N" in /dev/sweetctl, run by the Wi-Fi thread (conninfra is on
++ * while Wi-Fi runs). MediaTek's gps_dl driver, plat v050 (= the phone's gps_drv_dl_v050.ko; the source
++ * calls the chip "MT6983"), gps_dl_hw_gps_common_on and gps_dl_hw_gps_dsp_ctrl, step by step:
++ *   gps 1  read only: the conninfra registers GPS uses, and TIA
++ *   gps 2  GPS common power-on: wake-up, conninfra version and restore, remaps (peri 0x1c00, EMI
++ *          0x7b900000 >> 16), BGF on, L1 infra request, GPS function + BGF power acks, sleep
++ *          protection off, BGF version / GPS top state, A-die top clock (+ MT6637 0xB18 bit 1),
++ *          GPS digital clock, TIA
++ *   gps 3  gps 2 + the L1 DSP: power state, L1 on + reset released, power ack (state 4), USRT on
++ *          (DMA, 4-byte), A2D1 config 0x4e, A2DF3 -> the DSP ROM answers with D2AF3 ("ROM okay")
++ *   gps 0  L1 DSP off and GPS common off
++ * Registers on the GPS side (0x18c0xxxx) are only touched after the power acks.
++ */
++#define GP_PA          0x18c00000u
++#define GP_SIZE        0x90000u
++#define GP_TIA_PA      0x1c805000u
++#define GP_EMI_PA      0x7b900000u                         /* reserved memory "consys_gps_emi", 1 MiB */
++volatile int wp210_gps_req;                                 /* set by /dev/sweetctl: N + 1 */
++static vm_offset_t gp_gps, gp_tia;
++static int gp_common_on, gp_l1_on;
++
++static uint32_t
++gp_rd(uint32_t pa)
++{
++	if (pa >= GP_PA && pa < GP_PA + GP_SIZE) {
++		return keys_rd(gp_gps, pa - GP_PA);
++	}
++	if (pa >= GP_TIA_PA && pa < GP_TIA_PA + 0x1000u) {
++		return keys_rd(gp_tia, pa - GP_TIA_PA);
++	}
++	return wf_rd(pa);
++}
++
++static void
++gp_wr(uint32_t pa, uint32_t v)
++{
++	if (pa >= GP_PA && pa < GP_PA + GP_SIZE) {
++		wp210_wr(gp_gps, pa - GP_PA, v);
++	} else if (pa >= GP_TIA_PA && pa < GP_TIA_PA + 0x1000u) {
++		wp210_wr(gp_tia, pa - GP_TIA_PA, v);
++	} else {
++		wf_wr(pa, v);
++	}
++}
++
++/* GDL_HW_SET_*_ENTRY: read, replace the field, write */
++static void
++gp_field(uint32_t pa, uint32_t mask, int shift, uint32_t v)
++{
++	gp_wr(pa, (gp_rd(pa) & ~mask) | ((v << shift) & mask));
++}
++
++/* GDL_HW_POLL_*_ENTRY: the field equals want within us microseconds; the last value in *last */
++static int
++gp_poll(uint32_t pa, uint32_t mask, int shift, uint32_t want, int us, uint32_t *last)
++{
++	uint32_t v = 0;
++	for (int t = 0; ; t += 10) {
++		v = (gp_rd(pa) & mask) >> shift;
++		if (v == want || t >= us) {
++			break;
++		}
++		delay(10);
++	}
++	if (last != NULL) {
++		*last = v;
++	}
++	return v == want ? 0 : -1;
++}
++
++static int
++gp_step(int ok, const char *what, uint32_t pa, uint32_t got, uint32_t want)
++{
++	if (ok != 0) {
++		printf("SWEET GPS: FAILED: %s (%#x reads %#x, want %#x)\n", what, pa, got, want);
++		return -1;
++	}
++	printf("SWEET GPS: ok: %s (%#x = %#x)\n", what, pa, gp_rd(pa));
++	return 0;
++}
++
++static void
++gp_dump(const char *tag, const uint32_t *pa, int n)
++{
++	char line[256];
++	int o = 0;
++	line[0] = 0;
++	for (int i = 0; i < n; i++) {
++		o += snprintf(line + o, sizeof(line) - (size_t)o, " %x=%x", pa[i], gp_rd(pa[i]));
++		if (o > 200 || i == n - 1) {
++			printf("SWEET GPS: %s:%s\n", tag, line);
++			o = 0;
++			line[0] = 0;
++		}
++	}
++}
++
++/* the conninfra registers GPS uses (always readable while conninfra is on) */
++static void
++gp_dump_conn(const char *tag)
++{
++	static const uint32_t r[] = {
++		0x18011000, 0x18001210, 0x18001010, 0x18000028, 0x18000414, 0x18000424, 0x1800120c,
++		0x18001470, 0x18001474, 0x18001480, 0x18001484, 0x18011110, 0x1801111c, 0x18011120,
++		0x1804b360, 0x1804b36c, 0x18003134, 0x18003200, 0x180601ac,
++	};
++	gp_dump(tag, r, (int)(sizeof(r) / sizeof(r[0])));
++}
++
++static void
++gp_dump_gps(const char *tag)
++{
++	static const uint32_t r[] = {
++		0x18c21010, 0x18c21014, 0x18c0102c, 0x18c21104, 0x18c73108, 0x18c00014, 0x18c01020,
++		0x18c73004, 0x18c73008, 0x18c7300c, 0x18c73020, 0x18c73024, 0x18c73034,
++	};
++	gp_dump(tag, r, (int)(sizeof(r) / sizeof(r[0])));
++}
++
++static void
++gp_tia_log(const char *tag)
++{
++	printf("SWEET GPS: TIA %s: gps_on %#x, rc_sel %#x, debug %#x %#x %#x\n", tag, gp_rd(0x1c805028), gp_rd(0x1c805030),
++	    gp_rd(0x1c8050cc), gp_rd(0x1c8050d0), gp_rd(0x1c8050d4));
++}
++
++/* A-die (MT6637) TOP register 0xB18 bit 1: the GPS top clock buffer */
++static void
++gp_adie_ckbuf(int on)
++{
++	uint32_t v = 0;
++	if (wf_sema_get(WF_SEMA_RFSPI) != 0) {
++		printf("SWEET GPS: A-die 0xB18: RF-SPI semaphore not taken\n");
++		return;
++	}
++	int r = wf_spi_top_rd(0xb18, &v);
++	if (r == 0) {
++		r = wf_spi_top_wr(0xb18, on ? (v | 2u) : (v & ~2u));
++	}
++	uint32_t n = 0;
++	(void)wf_spi_top_rd(0xb18, &n);
++	wf_sema_put(WF_SEMA_RFSPI);
++	printf("SWEET GPS: A-die 0xB18 %#x -> %#x (%s)\n", v, n, r == 0 ? "ok" : "SPI error");
++}
++
++/* gps_dl_hw_gps_common_on */
++static int
++gp_common_on_steps(void)
++{
++	uint32_t v = 0;
++
++	gp_field(0x180601ac, 1u, 0, 1);                         /* CONN_INFRA_WAKEPU_GPS */
++	delay(200);
++	if (gp_step(gp_poll(0x18011000, 0xffffffffu, 0, 0x02050100u, 1000, &v), "conninfra version", 0x18011000, v, 0x02050100u) ||
++	    gp_step(gp_poll(0x18001210, 1u << 16, 16, 1, 5000, &v), "conninfra restore done", 0x18001210, v, 1)) {
++		return -1;
++	}
++	gp_field(0x1804b36c, 0xfffffu, 0, 0x01c00);            /* conn2ap GPS peri remap: 0x1c00_xxxx, 0x1c01_xxxx */
++	gp_field(0x1804b360, 0xfffffu, 0, GP_EMI_PA >> 16);     /* GPS EMI remap */
++	v = wf_rd(0x18000028);                                  /* BGF enable (key 0x4254 in the top half) */
++	wf_wr(0x18000028, (0x42540000u | (v & 0xffffu)) | 0x80u);
++	printf("SWEET GPS: remaps peri %#x EMI %#x, BGF control %#x -> %#x\n", wf_rd(0x1804b36c), wf_rd(0x1804b360), v, wf_rd(0x18000028));
++	gp_field(0x18011120, 1u << 5, 5, 1);                    /* L1 infra request */
++	/* gps_dl_hw_dep_en_gps_func_and_poll_bgf_ack */
++	if (gp_step(gp_poll(0x18000414, 1u << 24, 24, 1, 1000, &v), "BGF on-top power ack", 0x18000414, v, 1) ||
++	    gp_step(gp_poll(0x18000414, 1u << 25, 25, 1, 1000, &v), "BGF on-top power ack 2", 0x18000414, v, 1)) {
++		return -1;
++	}
++	gp_field(0x1800120c, 1u, 0, 1);                         /* GPS function enable */
++	if (gp_step(gp_poll(0x18000424, 1u << 24, 24, 1, 1000, &v), "BGF off-top power ack", 0x18000424, v, 1) ||
++	    gp_step(gp_poll(0x18000424, 3u, 0, 1, 1000, &v), "BGF off-top power ack 2", 0x18000424, v, 1)) {
++		return -2;
++	}
++	delay(200);
++	/* gps_dl_hw_gps_sleep_prot_ctrl(1) */
++	gp_field(0x18001470, 1u << 4, 4, 0);
++	if (gp_step(gp_poll(0x18001474, 1u << 22, 22, 0, 1000, &v), "conn2gps RX sleep protection off", 0x18001474, v, 0)) {
++		return -2;
++	}
++	gp_field(0x18001470, 1u, 0, 0);
++	if (gp_step(gp_poll(0x18001474, 1u << 23, 23, 0, 1000, &v), "conn2gps TX sleep protection off", 0x18001474, v, 0)) {
++		return -2;
++	}
++	gp_field(0x18001480, 1u << 4, 4, 0);
++	if (gp_step(gp_poll(0x18001484, 1u << 22, 22, 0, 1000, &v), "gps2conn RX sleep protection off", 0x18001484, v, 0)) {
++		return -2;
++	}
++	gp_field(0x18001480, 1u, 0, 0);
++	if (gp_step(gp_poll(0x18001484, 1u << 23, 23, 0, 1000, &v), "gps2conn TX sleep protection off", 0x18001484, v, 0)) {
++		return -2;
++	}
++	/* gps_dl_hw_dep_poll_bgf_bus_and_gps_top_ack: the first reads on the GPS side */
++	v = gp_rd(0x18c21010);
++	printf("SWEET GPS: BGF IP version %#x (the source expects 0x2060000), config %#x\n", v, gp_rd(0x18c21014) & 0xffu);
++	if (gp_step(gp_poll(0x18c0102c, 0xfu, 0, 2, 3000, &v), "GPS top-off state ACTIVE (2)", 0x18c0102c, v, 2)) {
++		return -2;
++	}
++	/* A-die top clock (GPS's own: wt_slp TOP_CK_5), hardware mode */
++	gp_field(0x18003134, 1u, 0, 1);
++	if (gp_step(gp_poll(0x18003134, 2u, 1, 0, 1000, &v), "A-die top clock 5 on", 0x18003134, v, 0)) {
++		return -2;
++	}
++	gp_field(0x18003200, 1u, 0, 1);                         /* GPS_HW_MODE_EN */
++	gp_adie_ckbuf(1);
++	gp_field(0x18c21104, 1u << 4, 4, 1);                    /* GPS_DIGCK_DIV_EN: PLL driver */
++	gp_tia_log("before");
++	gp_wr(0x1c805030, gp_rd(0x1c805030) & ~0x00033333u);    /* gps_dl_tia2_gps_ctrl(true) */
++	gp_tia_log("after");
++	gp_dump_gps("GPS after common on");
++	return 0;
++}
++
++/* gps_dl_hw_gps_dsp_ctrl(GPS_L1_DSP_ON) */
++static int
++gp_l1_on_steps(void)
++{
++	uint32_t v = 0;
++	uint64_t t0, t1;
++
++	gp_field(0x18c73108, 3u, 0, 0);                         /* GPS_PWR_STAT 0 */
++	gp_field(0x18c73108, 1u << 3, 3, 0);                    /* FORCE_OSC_EN_ON 0 */
++	gp_field(0x18c73108, 1u << 4, 4, 1);                    /* DIS_HW_RST_CNT 1 */
++	gp_field(0x18c00014, 1u, 0, 1);                         /* RGU_GPS_L1_ON */
++	gp_field(0x18c00014, 1u << 5, 5, 1);                    /* RGU_GPS_L1_SOFT_RST_B */
++	if (gp_step(gp_poll(0x18c01020, 0xfu, 0, 4, 1000, &v), "L1 DSP power ack (state 4)", 0x18c01020, v, 4)) {
++		return -1;
++	}
++	delay(100);
++	/* gps_dl_hw_usrt_ctrl(L1, on, DMA, 4-byte) */
++	gp_field(0x18c73004, 1u << 3, 3, 0);                    /* BYTEN 0: 4-byte */
++	gp_field(0x18c73004, 1u << 1, 1, 1);                    /* TX_EN */
++	gp_field(0x18c73004, 1u, 0, 1);                         /* RX_EN */
++	gp_field(0x18c73008, 1u, 0, 1);                         /* TXIEN */
++	gp_field(0x18c73008, 1u << 1, 1, 1);                    /* NODAIEN */
++	gp_field(0x18c73034, 0xffffu, 0, 0x4e);                 /* A2D1: MVCD speed-up, A-die >= MT6635 E2, 4-byte, TIA */
++	gp_field(0x18c73020, 1u << 3, 3, 1);                    /* A2DF3 */
++	t0 = mach_absolute_time();
++	int r = gp_poll(0x18c73024, 1u << 3, 3, 1, 200000, &v); /* the driver waits 1 ms; up to 200 ms here */
++	t1 = mach_absolute_time();
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	printf("SWEET GPS: L1 DSP ROM %s after %llu us (D2AF %#x)\n", r == 0 ? "OKAY (D2AF3 set)" : "did NOT answer", ns / 1000ULL,
++	    gp_rd(0x18c73024));
++	gp_dump_gps("GPS after L1 on");
++	return r;
++}
++
++/* gps_dl_hw_gps_dsp_ctrl(GPS_L1_DSP_OFF) and gps_dl_hw_gps_common_off */
++static void
++gp_off_steps(void)
++{
++	if (gp_l1_on) {
++		gp_field(0x18c73004, 3u, 0, 0);                     /* TX_EN, RX_EN off */
++		gp_field(0x18c73008, 3u, 0, 0);                     /* TXIEN, NODAIEN off */
++		gp_field(0x18c73108, 3u, 0, 0);
++		gp_field(0x18c73108, 1u << 3, 3, 0);
++		gp_field(0x18c73108, 1u << 4, 4, 0);                /* DIS_HW_RST_CNT 0 */
++		gp_field(0x18c00048, 0x3fffu, 0, 0x3fff);           /* DSP memories: hardware power-down on */
++		gp_field(0x18c0004c, 0x3fffu, 0, 0);
++		gp_field(0x18c00050, 0xfu, 0, 0xf);
++		gp_field(0x18c00054, 0xfu, 0, 0);
++		gp_wr(0x18c00058, 0xffffffffu);
++		gp_field(0x18c00190, 0x1fu, 0, 0x1f);
++		gp_wr(0x18c0005c, 0);
++		gp_field(0x18c00194, 0x1fu, 0, 0);
++		gp_field(0x18c00014, 1u << 5, 5, 0);                /* reset */
++		gp_field(0x18c00014, 1u, 0, 0);                     /* L1 off */
++		gp_l1_on = 0;
++		printf("SWEET GPS: L1 DSP off\n");
++	}
++	if (gp_common_on) {
++		uint32_t v = 0;
++		gp_adie_ckbuf(0);
++		gp_field(0x18003134, 1u, 0, 0);
++		(void)gp_poll(0x18003134, 2u, 1, 0, 1000, &v);
++		gp_field(0x18001470, 1u, 0, 1);                     /* sleep protection back on */
++		(void)gp_poll(0x18001474, 1u << 23, 23, 1, 1000, &v);
++		gp_field(0x18001470, 1u << 4, 4, 1);
++		(void)gp_poll(0x18001474, 1u << 22, 22, 1, 1000, &v);
++		gp_field(0x18001480, 1u, 0, 1);
++		(void)gp_poll(0x18001484, 1u << 23, 23, 1, 1000, &v);
++		gp_field(0x18001480, 1u << 4, 4, 1);
++		(void)gp_poll(0x18001484, 1u << 22, 22, 1, 1000, &v);
++		gp_field(0x18011120, 1u << 5, 5, 0);                /* L1 infra request off */
++		gp_field(0x1800120c, 1u, 0, 0);                     /* GPS function off */
++		v = wf_rd(0x18000028);
++		wf_wr(0x18000028, (0x42540000u | (v & 0xffffu)) & ~0x80u);
++		gp_common_on = 0;
++		printf("SWEET GPS: GPS common off\n");
++	}
++	gp_field(0x180601ac, 1u, 0, 0);
++	gp_dump_conn("conninfra after GPS off");
++}
++
++static void
++wf_gps(int n)
++{
++	printf("SWEET GPS: 'gps %d' (common %s, L1 %s)\n", n, gp_common_on ? "on" : "off", gp_l1_on ? "on" : "off");
++	if (gp_gps == 0) {
++		gp_gps = ml_io_map(GP_PA, GP_SIZE);
++		gp_tia = ml_io_map(GP_TIA_PA, 0x1000);
++	}
++	if (n == 1) {
++		gp_dump_conn("conninfra");
++		gp_tia_log("now");
++		printf("SWEET GPS: A-die id read by Wi-Fi: see 'A-die chip id' (the driver wants 0x6637 or 0x6635)\n");
++		return;
++	}
++	if (n == 0) {
++		gp_off_steps();
++		return;
++	}
++	if (n != 2 && n != 3) {
++		printf("SWEET GPS: unknown step %d (0 off, 1 read, 2 common on, 3 + L1 DSP)\n", n);
++		return;
++	}
++	gp_dump_conn("conninfra before");
++	if (!gp_common_on) {
++		int r = gp_common_on_steps();
++		if (r != 0) {
++			printf("SWEET GPS: common on FAILED (%d)%s\n", r, r <= -2 ? ": GPS function off again" : "");
++			if (r <= -2) {
++				gp_field(0x1800120c, 1u, 0, 0);
++			}
++			gp_field(0x180601ac, 1u, 0, 0);
++			return;
++		}
++		gp_common_on = 1;
++		printf("SWEET GPS: GPS common ON\n");
++	}
++	if (n == 3 && !gp_l1_on) {
++		gp_l1_on = 1;                                       /* also when it fails: 'gps 0' cleans up */
++		(void)gp_l1_on_steps();
++	}
++	gp_field(0x180601ac, 1u, 0, 0);                         /* the driver drops its wake-up after each step */
++	sweet_log_kick();
++}
++
+ /* the Wi-Fi thread for iOS: never returns */
+ static void __dead2
+ wf_ios(uint8_t *evt, const uint8_t *mac)
+@@ -6717,6 +7056,11 @@ wf_ios(uint8_t *evt, const uint8_t *mac)
+ 				sweet_log_kick();
+ 			}
+ 		}
++		if (wp210_gps_req != 0) {                             /* 0310: 'gps N' from /dev/sweetctl */
++			int n = wp210_gps_req - 1;
++			wp210_gps_req = 0;
++			wf_gps(n);
++		}
+ 		if (wf_net_up && wf_rssi_at != 0 && wf_uptime_ns() >= wf_rssi_at) {   /* 0309: link quality for wifid */
+ 			wf_rssi_event();
+ 			wf_rssi_at = wf_rssi_last_ns + 5000000000ULL;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index b339094..469d15c 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1883,6 +1883,7 @@ extern int wp210_wifi(uint32_t stage);
+ extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
+ extern volatile int wp210_rtc_write_req;       /* sweet_keys.c, 0304 */
+ extern volatile int wp210_fg_report_req;       /* sweet_keys.c, 0306 */
++extern volatile int wp210_gps_req;             /* sweet_keys.c, 0310 */
+ extern void sweet_iolog_set(const char *names);
+ 
+ /*
+@@ -1992,6 +1993,13 @@ sweet_ctl_write(struct uio *uio)
+ 		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf; "wifi 21" (0287): Wi-Fi for iOS (en0, wifid, data) */
+ 		return wp210_wifi(arg);
+ 	}
++	if (wl == 3 && strncmp(p, "gps", 3) == 0) {
++		/* "gps N" (0310): GPS bring-up steps, run by the Wi-Fi thread (Wi-Fi must be running):
++		 * 1 read only, 2 GPS common power-on, 3 + L1 DSP up to its ROM's answer, 0 off */
++		wp210_gps_req = (int)arg + 1;
++		printf("SWEET CTL: gps %u requested (handled by the Wi-Fi thread)\n", arg);
++		return 0;
++	}
+ 	if (wl == 6 && strncmp(p, "growfs", 6) == 0) {
+ 		/* "growfs" (0305): report; "growfs 1": grow / (HFS) up to the log area */
+ 		return sweet_growfs(arg);
