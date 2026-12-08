@@ -1,0 +1,55 @@
+#!/var/mobile/Library/sweetssh/bin/sh
+# WP210: flash an iOS boot image to boot_a from iOS itself (kernel 0265+,
+# /dev/sweetboot_a = the GPT partition "boot_a" only; never boot_b/Android).
+#   wp210-flash --check   IMAGE   read only: checks, shows what would happen
+#   wp210-flash --install IMAGE   backup of boot_a, write, read back, compare;
+#                                 then older backups are deleted (only the newest is kept)
+# then: reboot
+DEV=/dev/sweetboot_a
+mode="$1"; img="$2"
+die() { echo "STOP: $*"; exit 1; }
+[ "$mode" = --check ] || [ "$mode" = --install ] || die "usage: wp210-flash --check|--install IMAGE"
+[ -f "$img" ] || die "no file $img"
+[ -c "$DEV" ] || die "no $DEV: this kernel is older than 0265"
+[ "$(head -c 8 "$img")" = "ANDROID!" ] || die "$img is not an Android boot image"
+size=$(wc -c < "$img")
+psize=$(cat "$DEV" | wc -c)
+[ "$size" -le "$psize" ] || die "$img ($size bytes) is larger than boot_a ($psize bytes)"
+new=$(sha256sum < "$img" | cut -d' ' -f1)
+cur=$(head -c "$size" "$DEV" | sha256sum | cut -d' ' -f1)
+echo "image:  $img, $size bytes, sha256 $new"
+echo "boot_a: $psize bytes; its first $size bytes now: sha256 $cur"
+if [ "$cur" = "$new" ]; then
+	echo "boot_a already holds this image: nothing to do"
+	exit 0
+fi
+free=$(df -k /var/mobile | tail -1 | tr -s ' ' | cut -d' ' -f4)
+[ "$free" -gt $((psize / 1024 + 65536)) ] || die "not enough free space for a backup of boot_a"
+if [ "$mode" = --check ]; then
+	echo "CHECK PASSED: --install would back up boot_a, write the image, read it back and compare."
+	exit 0
+fi
+bk=/var/mobile/boot_a-backup-$(date +%Y%m%d-%H%M%S).img
+cat "$DEV" > "$bk" || die "backup failed"
+[ "$(wc -c < "$bk")" -eq "$psize" ] || die "backup has the wrong size; nothing written"
+echo "backup: $bk"
+dd if="$img" of="$DEV" bs=1048576 conv=notrunc 2>/dev/null || {
+	echo "WRITE FAILED. boot_a may be partly written. Restore with:"
+	echo "  dd if=$bk of=$DEV bs=1048576 conv=notrunc"
+	echo "or from the PC: fastboot flash boot_a <a good image>"
+	exit 1
+}
+got=$(head -c "$size" "$DEV" | sha256sum | cut -d' ' -f1)
+if [ "$got" != "$new" ]; then
+	echo "VERIFY FAILED: boot_a reads back $got, expected $new."
+	echo "Do not reboot. Restore with: dd if=$bk of=$DEV bs=1048576 conv=notrunc"
+	exit 1
+fi
+echo "INSTALL VERIFIED: boot_a holds $img (sha256 $new). Now: reboot"
+# 2026-12-08: keep only the newest backup (the one above, = the previous image);
+# 35 old 64 MiB backups filled the iOS volume and stopped the home screen.
+for old in /var/mobile/boot_a-backup-*.img; do
+	[ -f "$old" ] || continue
+	[ "$old" = "$bk" ] && continue
+	rm -f "$old" && echo "older backup removed: $old"
+done
