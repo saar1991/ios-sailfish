@@ -1,0 +1,141 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index c5a8379..42b4e6a 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -5649,6 +5649,7 @@ int wp210_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, ui
+ #define WF_EV_LINK_CHANGED  4
+ #define WF_EV_ASSOC_DONE    9
+ #define WF_EV_SCAN_DONE     10
++#define WF_EV_RSSI_CHANGED  39
+ #define WF_NOISE_DBM        (-95)
+ #define WF_IFQ              128u
+ #define WF_ASR_LEN          0x48c
+@@ -5832,6 +5833,85 @@ wf_ios_tx(void)
+ 	return busy;
+ }
+ 
++/* 0309: link-quality events for wifid while connected (the next one at wf_rssi_at, wf_uptime_ns), and the
++ * counters as they were at the last one */
++static uint64_t wf_rssi_at, wf_rssi_last_ns;
++static unsigned wf_rssi_n, wf_rssi_bcn, wf_rssi_tx, wf_rssi_txfail, wf_rssi_txsfail, wf_rssi_txok, wf_rssi_tries, wf_rssi_rx;
++
++static void
++wf_rssi_mark(void)
++{
++	wf_rssi_last_ns = wf_uptime_ns();
++	wf_rssi_bcn = wf_cur_bcn;
++	wf_rssi_tx = wf_tx_n;
++	wf_rssi_txfail = wf_tx_fail;
++	wf_rssi_txsfail = wf_txs_fail;
++	wf_rssi_txok = wf_txs_ok;
++	wf_rssi_tries = wf_txs_tries;
++	wf_rssi_rx = wf_rx_n;
++}
++
++static uint32_t
++wf_rssi_delta(unsigned now, unsigned last)
++{
++	return now >= last ? now - last : now;                    /* a counter that was reset counts from 0 */
++}
++
++/*
++ * 0309: APPLE80211_M_RSSI_CHANGED (39) for wifid, every 5 s while connected. IO80211 turns its 180 bytes
++ * into a dictionary (the layout as its parser reads it): flag @0 + RSSI int32 @4, flag @0xb + SNR int16 @0xc,
++ * flag @0xe + NOISE int16 @0x10, flag @0x12 + CCA @0x13, TXFAIL @0x14, TXRETRANS @0x18, TXFRAMES @0x1c,
++ * RXRETRYFRMS @0x20, RXFRAMES @0x24, flag @0x30 + RXBEACONFRMS @0x28 and RXBEACONSCHED @0x2c, flag @0x31 +
++ * TXFW* @0x34-@0x3c, TXRATE @0x40, TXFBRATE @0x44, RXRATE @0x48, more behind flags @0x50, @0x5c, @0x62, @0xa0.
++ * wifid scales the RSSI (0.5 + x / (2 sqrt(x^2 + 450)), x = RSSI + 77.5) for the status bar's Wi-Fi bars:
++ * without these events it never had a value after the link came up, and the bars stayed at one.
++ * Per-core RSSI, CCA and the firmware's TX counters are not known here, so their flags stay 0; the
++ * counters are for the time since the last event; the rates are the interface's nominal 54 Mbit/s.
++ */
++static void
++wf_rssi_event(void)
++{
++	uint8_t ev[180];
++	uint64_t ns = wf_uptime_ns(), us = ns > wf_rssi_last_ns ? (ns - wf_rssi_last_ns) / 1000ULL : 0;
++	uint32_t bint_us = (wf_cur_bss.bint ? wf_cur_bss.bint : 100u) * 1024u;
++	int32_t rssi = wf_cur.rssi;
++	int16_t snr = (int16_t)(wf_cur.rssi - WF_NOISE_DBM), noise = WF_NOISE_DBM;
++	uint32_t ok = wf_rssi_delta(wf_txs_ok, wf_rssi_txok), tries = wf_rssi_delta(wf_txs_tries, wf_rssi_tries);
++	uint32_t txfail = wf_rssi_delta(wf_txs_fail, wf_rssi_txsfail) + wf_rssi_delta(wf_tx_fail, wf_rssi_txfail);
++	uint32_t retrans = tries > ok ? tries - ok : 0, txframes = wf_rssi_delta(wf_tx_n, wf_rssi_tx);
++	uint32_t rxframes = wf_rssi_delta(wf_rx_n, wf_rssi_rx), bcn = wf_rssi_delta(wf_cur_bcn, wf_rssi_bcn);
++	uint32_t sched = (uint32_t)((us + bint_us / 2) / bint_us), zero = 0, rate = 54;
++
++	if (sched < bcn) {
++		sched = bcn;
++	}
++	memset(ev, 0, sizeof(ev));
++	ev[0] = 1;
++	memcpy(ev + 0x04, &rssi, 4);
++	ev[0x0b] = 1;
++	memcpy(ev + 0x0c, &snr, 2);
++	ev[0x0e] = 1;
++	memcpy(ev + 0x10, &noise, 2);
++	memcpy(ev + 0x14, &txfail, 4);
++	memcpy(ev + 0x18, &retrans, 4);
++	memcpy(ev + 0x1c, &txframes, 4);
++	memcpy(ev + 0x20, &zero, 4);
++	memcpy(ev + 0x24, &rxframes, 4);
++	memcpy(ev + 0x28, &bcn, 4);
++	memcpy(ev + 0x2c, &sched, 4);
++	ev[0x30] = 1;
++	memcpy(ev + 0x40, &rate, 4);
++	memcpy(ev + 0x48, &rate, 4);
++	sailfish_wlan_iokit_event(WF_EV_RSSI_CHANGED, ev, sizeof(ev));
++	wf_rssi_n++;
++	if (wf_rssi_n <= 3) {
++		printf("SWEET WIFI: RSSI event %u for wifid: %d dBm (SNR %d, noise %d), %u beacons of %u, to the AP %u frames "
++		    "(%u failed, %u retries), from it %u frames\n", wf_rssi_n, rssi, snr, noise, bcn, sched, txframes, txfail,
++		    retrans, rxframes);
++	}
++	wf_rssi_mark();
++}
++
+ /* link state for iOS, as wl_link_changed: interface link, then SSID, BSSID and LINK_CHANGED events */
+ static void
+ wf_link_changed(int up, int involuntary)
+@@ -5860,6 +5940,12 @@ wf_link_changed(int up, int involuntary)
+ 	sailfish_wlan_iokit_event(WF_EV_SSID_CHANGED, NULL, 0);
+ 	sailfish_wlan_iokit_event(WF_EV_BSSID_CHANGED, NULL, 0);
+ 	sailfish_wlan_iokit_event(WF_EV_LINK_CHANGED, ev, sizeof(ev));
++	if (up) {                                                 /* 0309: the first RSSI event 1 s after the link */
++		wf_rssi_mark();
++		wf_rssi_at = wf_rssi_last_ns + 1000000000ULL;
++	} else {
++		wf_rssi_at = 0;
++	}
+ 	printf("SWEET WIFI: link %s for iOS%s\n", up ? "UP" : "down", involuntary ? " (lost)" : "");
+ 	sweet_log_kick();
+ }
+@@ -6358,7 +6444,7 @@ wf_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
+ 	if (n) {
+ 		err = copyout(w, data, n < *len ? n : *len);
+ 	}
+-	if (seen[set ? 1 : 0][type & 0x1ffu] < 4 && type != A80211_SCAN_RESULT) {
++	if (seen[set ? 1 : 0][type & 0x1ffu] < 8 && type != A80211_SCAN_RESULT) {   /* 0309: 8 calls per type (was 4) */
+ 		seen[set ? 1 : 0][type & 0x1ffu]++;
+ 		printf("SWEET WIFI: Apple80211 %s %u val %d len %u -> %d (%s)\n", set ? "set" : "get", type, *val, *len, err,
+ 		    proc_best_name(current_proc()));
+@@ -6631,13 +6717,18 @@ wf_ios(uint8_t *evt, const uint8_t *mac)
+ 				sweet_log_kick();
+ 			}
+ 		}
++		if (wf_net_up && wf_rssi_at != 0 && wf_uptime_ns() >= wf_rssi_at) {   /* 0309: link quality for wifid */
++			wf_rssi_event();
++			wf_rssi_at = wf_rssi_last_ns + 5000000000ULL;
++		}
+ 		if (now >= next_status) {
+ 			next_status = now + 30000000000ULL;
+ 			printf("SWEET WIFI: run %llu s: %s (%d dBm, %u beacons); to the AP %u frames (%u failed, %u dropped; %u acknowledged, "
+-			    "%u.%u tries on average, %u NOT acknowledged), to iOS %u frames (%u dropped, %u own echoes); %u absence events; %s\n",
++			    "%u.%u tries on average, %u NOT acknowledged), to iOS %u frames (%u dropped, %u own echoes); %u absence events; "
++			    "%u RSSI events; %s\n",
+ 			    now / 1000000000ULL, wf_net_up ? "connected" : "not connected", wf_cur.rssi, wf_cur_bcn, wf_tx_n, wf_tx_fail,
+ 			    wf_tx_drop, wf_txs_ok, wf_txs_ok ? wf_txs_tries / wf_txs_ok : 0, wf_txs_ok ? (wf_txs_tries * 10 / wf_txs_ok) % 10 : 0,
+-			    wf_txs_fail, wf_rx_n, wf_rx_drop, wf_rx_echo, wf_absent_n, addr_last);
++			    wf_txs_fail, wf_rx_n, wf_rx_drop, wf_rx_echo, wf_absent_n, wf_rssi_n, addr_last);
+ 			sweet_log_kick();
+ 		}
+ 		if (!busy) {
