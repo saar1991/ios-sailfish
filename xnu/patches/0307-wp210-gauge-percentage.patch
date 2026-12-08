@@ -1,0 +1,193 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 8ab05ff..8d50d52 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -7273,6 +7273,175 @@ wp210_fg_report(const char *why, int ibat_ma)
+ 	tl = now;
+ }
+ 
++/*
++ * 0307: the battery percentage from the fuel gauge. 0306 checked it: its
++ * current agreed with the ADC's IBAT and the counter's change with both
++ * (charging ~0.9 A; on battery -1.4 to -1.6 A average, which the ADC cannot
++ * see), while the voltage percentage fell from 54% to 30% in 5 minutes for
++ * 136 mAh (1.6%). Now:
++ *  - the remaining charge (0.1 mAh) starts from the open-circuit voltage at
++ *    boot, OCV = VBAT - I x R (R = 52 mOhm, from 0306: 3925 mV at +0.89 A,
++ *    3797 mV at -1.51 A), then follows the coulomb counter;
++ *  - every 60 s (a window restarts when the cable comes or goes) the mean
++ *    VBAT and the counter's mean current give an OCV estimate: on battery
++ *    (or charging under 100 mA) the charge moves toward it by 50% in the
++ *    first window, then 20% under 300 mA, 5% above (drift corrected without
++ *    the jumps of a loaded voltage); while charging only the counter counts;
++ *    on the cable at >= 4300 mV with -50..150 mA it is full;
++ *  - OCV to charge from the device tree's 25 C profile (battery0_profile_t1,
++ *    8319.7 mAh down to 3.37 V); 100% = 93% of it (g_FG_PSEUDO100 0x5d), as
++ *    Android shows it; 99% at most while still charging over 150 mA.
++ * "SWEET FG: start" at the first sample, "SWEET FG: soc" every window.
++ * Gauge reads failing: the last value for a minute, then the voltage table.
++ */
++/* battery0_profile_t1 (25 C): depth of discharge in 0.1 mAh, OCV in 0.1 mV */
++static const uint32_t wp210_prof_dod[100] = {
++	0, 840, 1681, 2521, 3361, 4202, 5042, 5883, 6723, 7563,
++	8404, 9244, 10084, 10925, 11765, 12606, 13446, 14286, 15127, 15967,
++	16807, 17648, 18488, 19329, 20169, 21009, 21850, 22690, 23530, 24371,
++	25211, 26052, 26892, 27732, 28573, 29413, 30253, 31094, 31934, 32775,
++	33615, 34455, 35296, 36136, 36976, 37817, 38657, 39498, 40338, 41178,
++	42019, 42859, 43699, 44540, 45380, 46221, 47061, 47901, 48742, 49582,
++	50422, 51263, 52103, 52944, 53784, 54624, 55465, 56305, 57145, 57986,
++	58826, 59667, 60507, 61347, 62188, 63028, 63868, 64709, 65549, 66390,
++	67230, 68070, 68911, 69751, 70591, 71432, 72272, 73113, 73953, 74793,
++	75634, 76474, 77314, 78155, 78995, 79836, 80676, 81516, 82357, 83197,
++};
++static const uint16_t wp210_prof_ocv[100] = {
++	44438, 44268, 44163, 44034, 43952, 43852, 43743, 43635, 43530, 43395,
++	43301, 43163, 43060, 42909, 42796, 42672, 42556, 42435, 42281, 42180,
++	42050, 41917, 41786, 41649, 41532, 41432, 41306, 41193, 41059, 40958,
++	40844, 40730, 40613, 40511, 40395, 40311, 40211, 40108, 40010, 39922,
++	39834, 39726, 39607, 39482, 39359, 39198, 39064, 38980, 38902, 38826,
++	38763, 38698, 38664, 38597, 38545, 38487, 38421, 38381, 38355, 38297,
++	38247, 38192, 38171, 38138, 38093, 38067, 38030, 38007, 37949, 37946,
++	37893, 37846, 37801, 37757, 37692, 37653, 37611, 37565, 37537, 37489,
++	37454, 37411, 37344, 37276, 37218, 37147, 37069, 36988, 36956, 36945,
++	36941, 36918, 36903, 36854, 36664, 36256, 35688, 34902, 33729, 33708,
++};
++
++#define WP210_R_MOHM            52
++#define WP210_PSEUDO100         93
++
++/* remaining charge (0.1 mAh) for an OCV in 0.1 mV */
++static int64_t
++wp210_ocv_rem(int64_t ocv10)
++{
++	const int64_t qmax = wp210_prof_dod[99];
++	if (ocv10 >= wp210_prof_ocv[0]) {
++		return qmax;
++	}
++	if (ocv10 <= wp210_prof_ocv[99]) {
++		return 0;
++	}
++	for (int i = 0; i < 99; i++) {
++		int64_t v0 = wp210_prof_ocv[i], v1 = wp210_prof_ocv[i + 1];
++		if (ocv10 <= v0 && ocv10 >= v1) {
++			int64_t d0 = wp210_prof_dod[i], d1 = wp210_prof_dod[i + 1];
++			int64_t dod = v0 == v1 ? d0 : d0 + (d1 - d0) * (v0 - ocv10) / (v0 - v1);
++			return qmax - dod;
++		}
++	}
++	return 0;
++}
++
++static int
++wp210_soc_update(unsigned v, int external, unsigned *ui)
++{
++	static int have, fails, last_ext = -1, corrections;
++	static unsigned last_ui, n_v;
++	static int64_t rem, car_prev, car_w0;
++	static uint64_t t_w0, sum_v;
++	int64_t car = 0, cur = 0;
++	uint32_t car_raw = 0;
++	uint16_t cur_raw = 0;
++	int latch = 0;
++	char a[24], b[24], c[24], d[24];
++	if (wp210_fg_read(&car, &cur, &car_raw, &cur_raw, &latch) != 0) {
++		if (++fails == 1 || fails == 13) {
++			printf("SWEET FG: gauge read failed (%d in a row)%s\n", fails,
++			    fails == 13 || !have ? ": percentage from the voltage" : "");
++		}
++		if (!have || fails > 12) {
++			return -1;
++		}
++		*ui = last_ui;
++		return 0;
++	}
++	fails = 0;
++	const int64_t qmax = wp210_prof_dod[99];
++	const int64_t full = qmax * WP210_PSEUDO100 / 100;
++	uint64_t now = wp210_lat_us();
++	if (!have) {
++		int64_t ocv10 = (int64_t)v * 10 - cur * WP210_R_MOHM / 1000;
++		rem = wp210_ocv_rem(ocv10);
++		car_prev = car;
++		have = 1;
++		printf("SWEET FG: start: VBAT %u mV, current %s mA -> OCV %s mV -> %lld mAh of %lld (100%% = %lld)\n", v,
++		    wp210_tenths(a, sizeof(a), cur), wp210_tenths(b, sizeof(b), ocv10), (long long)(rem / 10),
++		    (long long)(qmax / 10), (long long)(full / 10));
++	} else {
++		rem += car - car_prev;
++		car_prev = car;
++	}
++	if (external != last_ext) {
++		last_ext = external;
++		car_w0 = car;
++		t_w0 = now;
++		sum_v = 0;
++		n_v = 0;
++	}
++	sum_v += v;
++	n_v++;
++	uint64_t dt = now - t_w0;
++	if (dt >= 60000000 && n_v >= 6) {
++		int64_t iavg = (car - car_w0) * 3600000000LL / (int64_t)dt;          /* 0.1 mA */
++		int64_t vavg10 = (int64_t)(sum_v * 10 / n_v);
++		int64_t ocv10 = vavg10 - iavg * WP210_R_MOHM / 1000;
++		int64_t rem_ocv = wp210_ocv_rem(ocv10), before = rem;
++		int k = 0;
++		const char *what;
++		if (external && iavg >= -500 && iavg <= 1500 && vavg10 >= 43000) {
++			rem = full;
++			what = "full";
++		} else if (iavg > 1000) {
++			what = "charging: counter only";
++		} else {
++			k = corrections++ == 0 ? 50 : (iavg > -3000 ? 20 : 5);
++			rem += (rem_ocv - rem) * k / 100;
++			what = "corrected";
++		}
++		if (rem < 0) {
++			rem = 0;
++		}
++		if (rem > full) {
++			rem = full;
++		}
++		printf("SWEET FG: soc %lld%% (%lld mAh); %llu s: VBAT %lld mV, current %s mA -> OCV %s mV = %lld mAh: %s %d%%, "
++		    "%s mAh (counter %s mAh)\n", (long long)((rem * 100 + full / 2) / full), (long long)(rem / 10),
++		    (unsigned long long)(dt / 1000000), (long long)(vavg10 / 10), wp210_tenths(a, sizeof(a), iavg),
++		    wp210_tenths(b, sizeof(b), ocv10), (long long)(rem_ocv / 10), what, k,
++		    wp210_tenths(c, sizeof(c), rem - before), wp210_tenths(d, sizeof(d), car - car_w0));
++		car_w0 = car;
++		t_w0 = now;
++		sum_v = 0;
++		n_v = 0;
++	}
++	if (rem < 0) {
++		rem = 0;
++	}
++	if (rem > full) {
++		rem = full;
++	}
++	unsigned p = (unsigned)((rem * 100 + full / 2) / full);
++	if (external && cur > 1500 && p > 99) {
++		p = 99;
++	}
++	last_ui = p;
++	*ui = p;
++	return 0;
++}
++
+ /*
+  * For SweetBattery, every 5 s: 1 measured (mv, ma, percent valid), 0 only
+  * external power known, -1 nothing yet. external: USB power present.
+@@ -7363,6 +7532,12 @@ wp210_battery_sample(unsigned *mv, int *ma, unsigned *percent, int *external)
+ 	*mv = sum / cnt;
+ 	*ma = (int)((unsigned)iraw * 2500u / 1000u);
+ 	*percent = wp210_ocv_percent(*mv);
++	{
++		unsigned ui = 0;
++		if (wp210_soc_update(v, *external, &ui) == 0) {
++			*percent = ui;                          /* 0307: from the fuel gauge */
++		}
++	}
+ 	if (fg_why != NULL) {
+ 		wp210_fg_report(fg_why, *ma);                   /* 0306 */
+ 	}
