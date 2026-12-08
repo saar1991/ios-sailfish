@@ -1,0 +1,174 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 8d50d52..c5a8379 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -7320,9 +7320,14 @@ static const uint16_t wp210_prof_ocv[100] = {
+ 	36941, 36918, 36903, 36854, 36664, 36256, 35688, 34902, 33729, 33708,
+ };
+ 
+-#define WP210_R_MOHM            52
++#define WP210_R_DIS_MOHM        63      /* 0308: from 0307's log (52 in 0307) */
++#define WP210_R_CHG_MOHM        27
++#define WP210_R(i)              ((i) < 0 ? WP210_R_DIS_MOHM : WP210_R_CHG_MOHM)
+ #define WP210_PSEUDO100         93
+ 
++int sweet_fg_keep_get(int64_t *rem, int64_t *car, uint64_t *secs);     /* sweet_ufs.c, 0308 */
++void sweet_fg_keep_set(int64_t rem, int64_t car, uint64_t secs);
++
+ /* remaining charge (0.1 mAh) for an OCV in 0.1 mV */
+ static int64_t
+ wp210_ocv_rem(int64_t ocv10)
+@@ -7372,14 +7377,34 @@ wp210_soc_update(unsigned v, int external, unsigned *ui)
+ 	const int64_t qmax = wp210_prof_dod[99];
+ 	const int64_t full = qmax * WP210_PSEUDO100 / 100;
+ 	uint64_t now = wp210_lat_us();
++	clock_sec_t now_s = 0;
++	clock_usec_t now_us = 0;
++	clock_get_calendar_microtime(&now_s, &now_us);
+ 	if (!have) {
+-		int64_t ocv10 = (int64_t)v * 10 - cur * WP210_R_MOHM / 1000;
+-		rem = wp210_ocv_rem(ocv10);
++		int64_t ocv10 = (int64_t)v * 10 - cur * WP210_R(cur) / 1000;
++		int64_t rem_ocv = wp210_ocv_rem(ocv10), krem = 0, kcar = 0;
++		uint64_t ksecs = 0;
++		rem = rem_ocv;
+ 		car_prev = car;
+ 		have = 1;
+ 		printf("SWEET FG: start: VBAT %u mV, current %s mA -> OCV %s mV -> %lld mAh of %lld (100%% = %lld)\n", v,
+ 		    wp210_tenths(a, sizeof(a), cur), wp210_tenths(b, sizeof(b), ocv10), (long long)(rem / 10),
+ 		    (long long)(qmax / 10), (long long)(full / 10));
++		/* 0308: the charge kept by the previous boot plus the counter's change since, if the voltage agrees within 1000 mAh */
++		if (sweet_fg_keep_get(&krem, &kcar, &ksecs) == 0) {
++			int64_t kept = krem + (car - kcar);
++			int64_t diff = kept - rem_ocv;
++			bool use = kept >= 0 && kept <= full && diff > -10000 && diff < 10000;
++			printf("SWEET FG: kept: %lld mAh at counter %s mAh, %lld min ago; counter now %s mAh -> %lld mAh (%lld%%), "
++			    "voltage says %lld mAh: %s\n", (long long)(krem / 10), wp210_tenths(a, sizeof(a), kcar),
++			    (long long)(((uint64_t)now_s - ksecs) / 60), wp210_tenths(b, sizeof(b), car), (long long)(kept / 10),
++			    (long long)((kept * 100 + full / 2) / full), (long long)(rem_ocv / 10),
++			    use ? "kept charge used" : "too far apart: voltage used");
++			if (use) {
++				rem = kept;
++				corrections = 1;                /* no 50% first correction */
++			}
++		}
+ 	} else {
+ 		rem += car - car_prev;
+ 		car_prev = car;
+@@ -7397,7 +7422,7 @@ wp210_soc_update(unsigned v, int external, unsigned *ui)
+ 	if (dt >= 60000000 && n_v >= 6) {
+ 		int64_t iavg = (car - car_w0) * 3600000000LL / (int64_t)dt;          /* 0.1 mA */
+ 		int64_t vavg10 = (int64_t)(sum_v * 10 / n_v);
+-		int64_t ocv10 = vavg10 - iavg * WP210_R_MOHM / 1000;
++		int64_t ocv10 = vavg10 - iavg * WP210_R(iavg) / 1000;
+ 		int64_t rem_ocv = wp210_ocv_rem(ocv10), before = rem;
+ 		int k = 0;
+ 		const char *what;
+@@ -7439,6 +7464,7 @@ wp210_soc_update(unsigned v, int external, unsigned *ui)
+ 	}
+ 	last_ui = p;
+ 	*ui = p;
++	sweet_fg_keep_set(rem, car, (uint64_t)now_s);  /* 0308 */
+ 	return 0;
+ }
+ 
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 021f613..b339094 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1312,6 +1312,62 @@ struct sweet_log_header {
+ 	uint64_t total, seq;
+ };
+ 
++/*
++ * 0308: the battery charge kept across restarts, in the log header block
++ * after the log fields (offset 64): "FG01", the remaining charge and the
++ * fuel gauge's coulomb counter at the save (both 0.1 mAh), the calendar
++ * time, a check word. Updated by the battery code every 5 s and written
++ * with every header flush (every 10 s and before a restart or power off).
++ * The previous boot's copy is read in sweet_log_start, before the first
++ * flush overwrites it. The counter keeps counting through restarts (0307
++ * log: 211 mAh at the end of one boot, 629 mAh at the next, ~35 min of
++ * charging later), so the next boot's charge = kept + counter change.
++ */
++#define SWEET_FG_KEEP_OFF       64
++struct sweet_fg_keep {
++	char magic[4];
++	int32_t rem;
++	int64_t car;
++	uint64_t secs;
++	uint32_t check;
++};
++static struct sweet_fg_keep sweet_fg_prev, sweet_fg_cur;
++static bool sweet_fg_prev_valid;
++static uint32_t _Atomic sweet_fg_gen;           /* odd while sweet_fg_cur is being written */
++
++static uint32_t
++sweet_fg_check(const struct sweet_fg_keep *k)
++{
++	return 0x5eedf00du ^ (uint32_t)k->rem ^ (uint32_t)k->car ^ (uint32_t)(k->car >> 32) ^ (uint32_t)k->secs ^
++	       (uint32_t)(k->secs >> 32);
++}
++
++int sweet_fg_keep_get(int64_t *rem, int64_t *car, uint64_t *secs);
++int
++sweet_fg_keep_get(int64_t *rem, int64_t *car, uint64_t *secs)
++{
++	if (!sweet_fg_prev_valid) {
++		return -1;
++	}
++	*rem = sweet_fg_prev.rem;
++	*car = sweet_fg_prev.car;
++	*secs = sweet_fg_prev.secs;
++	return 0;
++}
++
++void sweet_fg_keep_set(int64_t rem, int64_t car, uint64_t secs);
++void
++sweet_fg_keep_set(int64_t rem, int64_t car, uint64_t secs)
++{
++	os_atomic_inc(&sweet_fg_gen, release);
++	memcpy(sweet_fg_cur.magic, "FG01", 4);
++	sweet_fg_cur.rem = (int32_t)rem;
++	sweet_fg_cur.car = car;
++	sweet_fg_cur.secs = secs;
++	sweet_fg_cur.check = sweet_fg_check(&sweet_fg_cur);
++	os_atomic_inc(&sweet_fg_gen, release);
++}
++
+ /* Flush the console log now (bring-up code before a risky step). */
+ void sweet_log_kick(void);
+ void
+@@ -1353,6 +1409,13 @@ sweet_log_flush_locked(void)
+ 		};
+ 		bzero(bounce, UFS_BLOCK);
+ 		memcpy(bounce, &h, sizeof(h));
++		uint32_t g = os_atomic_load(&sweet_fg_gen, acquire);
++		if (g != 0 && !(g & 1)) {
++			struct sweet_fg_keep k = sweet_fg_cur;
++			if (os_atomic_load(&sweet_fg_gen, acquire) == g && k.check == sweet_fg_check(&k)) {
++				memcpy((uint8_t *)bounce + SWEET_FG_KEEP_OFF, &k, sizeof(k));       /* 0308 */
++			}
++		}
+ 		error = ufs_write_blocks(base, 1);
+ 	}
+ 	if (!error) {
+@@ -1440,6 +1503,18 @@ sweet_log_start(void)
+ 	if (sweet_log_secs == 0 || sweet_log_secs > 60) {
+ 		sweet_log_secs = SWEET_LOG_SECS;
+ 	}
++	/* 0308: the previous boot's battery charge, before the first flush overwrites the header */
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (ufs_read_blocks(su.first_block + su.nblocks - SWEET_LOG_BLOCKS, 1) == 0) {
++		const uint8_t *hb = (const uint8_t *)(su.dma + DMA_BOUNCE);
++		if (memcmp(hb, "SWEETLOG", 8) == 0) {
++			memcpy(&sweet_fg_prev, hb + SWEET_FG_KEEP_OFF, sizeof(sweet_fg_prev));
++			sweet_fg_prev_valid = memcmp(sweet_fg_prev.magic, "FG01", 4) == 0 &&
++			    sweet_fg_prev.check == sweet_fg_check(&sweet_fg_prev);
++		}
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	printf("SWEET LOG: battery charge from the previous boot: %s\n", sweet_fg_prev_valid ? "kept" : "none");
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		sweet_log_on = true;
+ 		thread_deallocate(thread);
