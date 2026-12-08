@@ -1,0 +1,23 @@
+name: sweetgps
+
+# wp210: sweetgps, the host that runs MediaTek's GNSS engine (libmnl.so) on iOS 16 arm64.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/sweetgps/**"
+      - ".github/workflows/sweetgps.yml"
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: bash tools/sweetgps/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweetgps
+          path: tools/sweetgps/out/sweetgps
+          if-no-files-found: error

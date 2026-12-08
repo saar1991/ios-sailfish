@@ -1,0 +1,24 @@
+#ifndef SWEETGPS_H
+#define SWEETGPS_H
+#include <stddef.h>
+#include <stdint.h>
+
+#define SG_ROOT "/var/mobile/gps"
+
+/* elfload.c */
+extern uint8_t *lm_base;
+extern size_t lm_span;
+int lm_load(const char *path, void *(*resolve)(const char *name), char *err, size_t errlen);
+void *lm_dlsym(const char *name);
+
+/* bionic.c */
+extern char missing_names[2048];
+void sg_missing_import(void);
+void *sg_resolve(const char *name);
+void sg_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void sg_set_gps_fd(int fd);
+void sg_set_prop(const char *key, const char *value);
+const char *sg_map_path(const char *in, char *buf, size_t n);
+extern int sg_trace_io;
+extern volatile unsigned long sg_n_read, sg_n_write, sg_b_read, sg_b_write;
+#endif
