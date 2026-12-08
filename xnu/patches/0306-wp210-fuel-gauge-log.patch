@@ -1,0 +1,223 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index aa28bb6..8ab05ff 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -7135,6 +7135,144 @@ wp210_chg_report(const char *why)
+ 	    (unsigned)vbus * 6250u / 1000u, (unsigned)ibus * 2500u / 1000u, (unsigned)vbat * 1250u / 1000u);
+ }
+ 
++/*
++ * 0306: the MT6375 fuel gauge (BM bank, I2C 0x1a), only logged for now, to
++ * check it before the battery percentage relies on it. From the stock
++ * mt6375-battery.ko (coulomb_get, instant_current, pre/post_gauge_update,
++ * the probe's unit refactor) and the device tree's mtk_gauge node
++ * (CURR_MEASURE_20A 1, UNIT_MULTIPLE 2, R_FG_VALUE 1, CAR_TUNE_VALUE 101):
++ *   latch:   0x270 bit 0 = 1, wait for 0x26f bit 7; read; 0x270 bit 3 = 1,
++ *            bit 0 = 0, wait for 0x26f bit 7 to clear; 0x270 bit 3 = 0
++ *            (Android does this around every gauge read)
++ *   CAR      (coulomb counter) 0x278-0x27b, 32 bits little endian, bit 31
++ *            set = negative with magnitude 0x7fffffff - bits 30:0;
++ *            0.1 mAh = (magnitude * 170 / 1000 / 10 + 5) / 10, * 1010 / 1000
++ *   current  0x2e7-0x2e8, 16 bits little endian, bit 15 set = negative with
++ *            magnitude ~raw; 0.1 mA = magnitude * 1220704 / 100000,
++ *            * 1010 / 1000; positive = into the battery
++ *   0x263 bits 1:0: the gauge's sense resistor setting (50/20/10/5 x 0.1 mOhm)
++ * The latch is the only write. Logged with the charger report (external
++ * power on/off, every 60 s), every 60 s on battery too, and on "chg" or
++ * "fg" in /dev/sweetctl: the CAR change over the interval gives an average
++ * current to compare with the instant current and the ADC's IBAT.
++ */
++volatile int wp210_fg_report_req;
++
++static int
++mt6375_update(uint16_t reg, uint8_t mask, uint8_t val)
++{
++	uint8_t v = 0;
++	if (mt6375_read(reg, &v, 1) != 0) {
++		return -1;
++	}
++	return mt6375_write(reg, (uint8_t)((v & ~mask) | (val & mask)));
++}
++
++static int
++wp210_fg_wait_latch(int set)
++{
++	uint8_t v = 0;
++	for (int i = 0; i < 100; i++) {
++		if (mt6375_read(0x26f, &v, 1) != 0) {
++			return -1;
++		}
++		if (((v >> 7) & 1u) == (unsigned)set) {
++			return 0;
++		}
++		delay(100);
++	}
++	return -2;
++}
++
++/* car in 0.1 mAh, cur in 0.1 mA; raw values too; returns 0, or < 0 if a read failed */
++static int
++wp210_fg_read(int64_t *car, int64_t *cur, uint32_t *car_raw, uint16_t *cur_raw, int *latch)
++{
++	uint8_t c[4] = {0}, i2[2] = {0};
++	int bad = 0;
++	*latch = mt6375_update(0x270, 0x01, 0x01) != 0 ? -3 : wp210_fg_wait_latch(1);
++	bad |= mt6375_read(0x278, c, 4);
++	bad |= mt6375_read(0x2e7, i2, 2);
++	if (mt6375_update(0x270, 0x09, 0x08) != 0 || wp210_fg_wait_latch(0) != 0) {
++		*latch = *latch ? *latch : -4;
++	}
++	(void)mt6375_update(0x270, 0x08, 0x00);
++	uint32_t r = (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
++	uint16_t ri = (uint16_t)(i2[0] | (i2[1] << 8));
++	*car_raw = r;
++	*cur_raw = ri;
++	int64_t m = (int64_t)(r & 0x7fffffffu);
++	if (m != 0 && (r & 0x80000000u)) {
++		m = 0x7fffffffLL - m;
++	}
++	int64_t t = m * 170 / 1000;
++	t = (t / 10 + 5) / 10;
++	if (r & 0x80000000u) {
++		t = -t;
++	}
++	*car = t * 1010 / 1000;
++	int64_t mi = (ri & 0x8000u) ? (int64_t)(uint16_t)~ri : (int64_t)ri;
++	int64_t ti = mi * 1220704 / 100000;
++	if (ri & 0x8000u) {
++		ti = -ti;
++	}
++	*cur = ti * 1010 / 1000;
++	return bad ? -1 : 0;
++}
++
++/* a value in tenths as "-12.3" */
++static const char *
++wp210_tenths(char *b, size_t n, int64_t v)
++{
++	snprintf(b, n, "%s%lld.%lld", v < 0 ? "-" : "", (long long)((v < 0 ? -v : v) / 10),
++	    (long long)((v < 0 ? -v : v) % 10));
++	return b;
++}
++
++static void
++wp210_fg_report(const char *why, int ibat_ma)
++{
++	static int have;
++	static int64_t car0, carl;
++	static uint64_t tl;
++	int64_t car = 0, cur = 0;
++	uint32_t car_raw = 0;
++	uint16_t cur_raw = 0;
++	int latch = 0;
++	uint8_t sel = 0;
++	int r = wp210_fg_read(&car, &cur, &car_raw, &cur_raw, &latch);
++	(void)mt6375_read(0x263, &sel, 1);
++	uint64_t now = wp210_lat_us();
++	if (!have) {
++		uint8_t d[0xa0];
++		int bad = 0;
++		for (int k = 0; k < 0xa0; k += 8) {
++			bad |= mt6375_read((uint16_t)(0x260 + k), d + k, 8);
++		}
++		for (int k = 0; k < 0xa0; k += 0x20) {
++			printf("SWEET FG: BM %03x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
++			    "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x%s\n", 0x260 + k,
++			    d[k], d[k + 1], d[k + 2], d[k + 3], d[k + 4], d[k + 5], d[k + 6], d[k + 7], d[k + 8], d[k + 9],
++			    d[k + 10], d[k + 11], d[k + 12], d[k + 13], d[k + 14], d[k + 15], d[k + 16], d[k + 17], d[k + 18],
++			    d[k + 19], d[k + 20], d[k + 21], d[k + 22], d[k + 23], d[k + 24], d[k + 25], d[k + 26], d[k + 27],
++			    d[k + 28], d[k + 29], d[k + 30], d[k + 31], bad ? " (a read failed)" : "");
++		}
++		car0 = carl = car;
++		tl = now;
++		have = 1;
++	}
++	uint64_t dt = now - tl;
++	int64_t avg = dt > 1000000 ? (car - carl) * 3600000000LL / (int64_t)dt : 0;      /* 0.1 mA */
++	char a[24], b[24], c[24], d2[24], e[24];
++	printf("SWEET FG: %s: current %s mA (raw %#x), CAR %s mAh (raw %#x), %s mAh since the first report, "
++	    "%s mAh in %llu s = %s mA average; ADC IBAT %d mA; sense setting %u; latch %d%s\n", why,
++	    wp210_tenths(a, sizeof(a), cur), cur_raw, wp210_tenths(b, sizeof(b), car), car_raw,
++	    wp210_tenths(c, sizeof(c), car - car0), wp210_tenths(d2, sizeof(d2), car - carl), (unsigned long long)(dt / 1000000),
++	    wp210_tenths(e, sizeof(e), avg), ibat_ma, sel & 3u, latch, r ? " (a read failed)" : "");
++	carl = car;
++	tl = now;
++}
++
+ /*
+  * For SweetBattery, every 5 s: 1 measured (mv, ma, percent valid), 0 only
+  * external power known, -1 nothing yet. external: USB power present.
+@@ -7180,20 +7318,32 @@ wp210_battery_sample(unsigned *mv, int *ma, unsigned *percent, int *external)
+ 			printf("SWEET BATTERY: wp210 ADC enabled (%d): CFG1 %#x\n", r, cfg1);
+ 		}
+ 	}
+-	/* 0303: the charger's state when external power comes or goes, every 60 s while it is there, on request */
++	/*
++	 * 0303: the charger's state when external power comes or goes, every 60 s while it is there, on request;
++	 * 0306: the fuel gauge with it, and every 60 s on battery too (after the ADC, for its IBAT)
++	 */
++	const char *fg_why = NULL;
+ 	{
+ 		static int last_ext = -1;
+ 		static unsigned ticks;
+ 		if (*external != last_ext) {
+-			wp210_chg_report(*external ? "external power on" : "external power off");
++			fg_why = *external ? "external power on" : "external power off";
++			wp210_chg_report(fg_why);
+ 			last_ext = *external;
+ 			ticks = 0;
+-		} else if (wp210_chg_report_req) {
+-			wp210_chg_report("requested");
+-		} else if (*external && ++ticks % 12 == 0) {
+-			wp210_chg_report("every 60 s");
++		} else if (wp210_chg_report_req || wp210_fg_report_req) {
++			fg_why = "requested";
++			if (wp210_chg_report_req) {
++				wp210_chg_report(fg_why);
++			}
++		} else if (++ticks % 12 == 0) {
++			fg_why = "every 60 s";
++			if (*external) {
++				wp210_chg_report(fg_why);
++			}
+ 		}
+ 		wp210_chg_report_req = 0;
++		wp210_fg_report_req = 0;
+ 	}
+ 	uint16_t vraw = 0, iraw = 0;
+ 	if (mt6375_adc(4, &vraw) != 0) {
+@@ -7213,6 +7363,9 @@ wp210_battery_sample(unsigned *mv, int *ma, unsigned *percent, int *external)
+ 	*mv = sum / cnt;
+ 	*ma = (int)((unsigned)iraw * 2500u / 1000u);
+ 	*percent = wp210_ocv_percent(*mv);
++	if (fg_why != NULL) {
++		wp210_fg_report(fg_why, *ma);                   /* 0306 */
++	}
+ 	if (vraw != last_raw || nh <= 2) {
+ 		static unsigned n;
+ 		if (n++ < 400) {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 952f37e..021f613 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1807,6 +1807,7 @@ extern int wp210_tone(uint32_t mode, uint32_t ms);
+ extern int wp210_wifi(uint32_t stage);
+ extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
+ extern volatile int wp210_rtc_write_req;       /* sweet_keys.c, 0304 */
++extern volatile int wp210_fg_report_req;       /* sweet_keys.c, 0306 */
+ extern void sweet_iolog_set(const char *names);
+ 
+ /*
+@@ -1932,6 +1933,12 @@ sweet_ctl_write(struct uio *uio)
+ 		printf("SWEET CTL: charger state requested\n");
+ 		return 0;
+ 	}
++	if (wl == 2 && strncmp(p, "fg", 2) == 0) {
++		/* "fg" (0306): the MT6375 fuel gauge into the log within 5 s ("chg" logs it too) */
++		wp210_fg_report_req = 1;
++		printf("SWEET CTL: fuel gauge requested\n");
++		return 0;
++	}
+ 	if (wl == 4 && strncmp(p, "sync", 4) == 0) {
+ 		/* "sync" (0292): sync the volumes now; "sync N": and every N s from now on (0: no periodic sync) */
+ 		const char *q = word_end;
