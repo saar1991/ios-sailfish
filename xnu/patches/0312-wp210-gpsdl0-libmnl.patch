@@ -1,0 +1,138 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index d6898be..16727ad 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -40,6 +40,7 @@
+ #include <sys/conf.h>
+ #include <sys/ioccom.h>
+ #include <miscfs/devfs/devfs.h>
++#include <sys/select.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -6605,7 +6606,8 @@ static vm_offset_t gp_gps, gp_tia;
+ static int gp_common_on, gp_l1_on;
+ static LCK_GRP_DECLARE(gp_grp, "sweet_gps");
+ static LCK_MTX_DECLARE(gp_lock, &gp_grp);                  /* 0311: the GPS power steps and the data link */
+-static int gp_dev_open;                                     /* 0311: /dev/gpsdl0 is open */
++static int gp_dev_open;
++static struct selinfo gp_rsel, gp_wsel;                 /* 0312: select/poll/kqueue on /dev/gpsdl0 */                                     /* 0311: /dev/gpsdl0 is open */
+ 
+ static uint32_t
+ gp_rd(uint32_t pa)
+@@ -6970,7 +6972,9 @@ wf_gps_locked(int n)
+  *          a DMA runs
+  *   ioctl  GPSDL_XIOC carries Linux's command number and argument (the user side translates):
+  *          13 query status -> 0, 12 trigger assert -> logged, 0, 18/19 suspend/resume -> 0,
++ *          11 clock flag -> 0x21 (26 MHz co-TMS), 20 -> -EINVAL,
+  *          anything else -> -EFAULT, as gps_each_device_ioctl_inner
++ *   0312:  writes padded with zeros to 4 bytes (4-byte DMA mode), select/poll/kqueue (d_select)
+  */
+ #define GP_EMI_SIZE      0x100000u
+ #define GP_BUS_EMI       0x78000000u
+@@ -7142,6 +7146,7 @@ gp_rx_service(void)
+ 		gp_rx_dma = 0;
+ 		gp_emi_req(1u, 0);
+ 		wakeup(&gp_rx_w);
++		selwakeup(&gp_rsel);
+ 		sta = gp_rd(0x18c7300c);
+ 	}
+ 	if (!gp_rx_dma && ((sta >> 3) & 1u) && GP_RING - (gp_rx_w - gp_rx_r) >= GP_DMA_BUF) {
+@@ -7172,6 +7177,7 @@ gp_tx_service(void)
+ 		gp_tx_dma = 0;
+ 		gp_emi_req(2u, 0);
+ 		wakeup(&gp_tx_r);
++		selwakeup(&gp_wsel);
+ 	}
+ 	if (gp_dsp < GP_DSP_RESET_DONE) {
+ 		return;
+@@ -7311,6 +7317,8 @@ gp_close_locked(void)
+ 	gp_off_steps();
+ 	wakeup(&gp_rx_w);
+ 	wakeup(&gp_tx_r);
++	selwakeup(&gp_rsel);
++	selwakeup(&gp_wsel);
+ }
+ 
+ static int
+@@ -7374,8 +7382,9 @@ gpsdl_write(dev_t dev __unused, struct uio *uio, int ioflag)
+ 	if (err != 0) {
+ 		return err;
+ 	}
++	uint32_t padded = (n + 3u) & ~3u;                       /* 4-byte DMA mode: gdl_dma_buf_buf_to_entry pads with zeros */
+ 	lck_mtx_lock(&gp_lock);
+-	while (GP_RING - (gp_tx_w - gp_tx_r) < n) {
++	while (GP_RING - (gp_tx_w - gp_tx_r) < padded) {
+ 		if (!gp_dev_open) {
+ 			lck_mtx_unlock(&gp_lock);
+ 			return EIO;
+@@ -7390,10 +7399,10 @@ gpsdl_write(dev_t dev __unused, struct uio *uio, int ioflag)
+ 			return err;
+ 		}
+ 	}
+-	for (uint32_t i = 0; i < n; i++) {
+-		gp_txr[(gp_tx_w + i) % GP_RING] = tmp[i];
++	for (uint32_t i = 0; i < padded; i++) {
++		gp_txr[(gp_tx_w + i) % GP_RING] = i < n ? tmp[i] : 0;
+ 	}
+-	gp_tx_w += n;
++	gp_tx_w += padded;
+ 	wakeup(&gp_thread_on);
+ 	lck_mtx_unlock(&gp_lock);
+ 	return 0;
+@@ -7413,6 +7422,12 @@ gpsdl_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, pro
+ 	case 19:                                                /* GPSDL_IOC_GPS_HW_RESUME */
+ 		x->ret = 0;
+ 		break;
++	case 11:                                                /* GPSDL_IOC_CO_CLOCK_FLAG: DCXO 0x7f4 bit 0 = 0, 26 MHz co-TMS */
++		x->ret = 0x21;                                      /* GPSDL_CLOCK_FLAG_COTMS */
++		break;
++	case 20:                                                /* GPSDL_IOC_GPS_LISTEN_RST_EVT */
++		x->ret = -EINVAL;
++		break;
+ 	case 12:                                                /* GPSDL_IOC_TRIGGER_ASSERT */
+ 		printf("SWEET GPS: ioctl 12 (trigger assert, reason %llu): not done, DSP %s\n", x->arg, gp_dsp_name[gp_dsp]);
+ 		x->ret = 0;
+@@ -7421,12 +7436,32 @@ gpsdl_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, pro
+ 		x->ret = -EFAULT;
+ 		break;
+ 	}
+-	if (logged++ < 16) {
++	if (logged++ < 64) {
+ 		printf("SWEET GPS: ioctl %u (arg %#llx) -> %lld\n", x->cmd, x->arg, x->ret);
+ 	}
+ 	return 0;
+ }
+ 
++static int
++gpsdl_select(dev_t dev __unused, int which, void *wql, proc_t p)
++{
++	int ready = 0;
++	lck_mtx_lock(&gp_lock);
++	if (which == FREAD) {
++		ready = gp_rx_w != gp_rx_r || !gp_dev_open;
++		if (!ready) {
++			selrecord(p, &gp_rsel, wql);
++		}
++	} else if (which == FWRITE) {
++		ready = GP_RING - (gp_tx_w - gp_tx_r) >= GP_IO_MAX || !gp_dev_open;
++		if (!ready) {
++			selrecord(p, &gp_wsel, wql);
++		}
++	}
++	lck_mtx_unlock(&gp_lock);
++	return ready;
++}
++
+ static const struct cdevsw gpsdl_cdevsw = {
+ 	.d_open = gpsdl_open,
+ 	.d_close = gpsdl_close,
+@@ -7436,7 +7471,7 @@ static const struct cdevsw gpsdl_cdevsw = {
+ 	.d_stop = eno_stop,
+ 	.d_reset = eno_reset,
+ 	.d_ttys = NULL,
+-	.d_select = eno_select,
++	.d_select = gpsdl_select,
+ 	.d_mmap = eno_mmap,
+ 	.d_strategy = eno_strat,
+ 	.d_reserved_1 = eno_getc,
