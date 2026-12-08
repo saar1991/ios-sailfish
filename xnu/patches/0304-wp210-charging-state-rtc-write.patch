@@ -1,0 +1,237 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index c6f11d9..898a7a8 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -396,7 +396,7 @@ volatile uint32_t wp210_topstatus = ~0u;
+  * 0263: the date and time from the MT6685 RTC (SPMI slave 9, RTC at 0x580;
+  * Linux rtc-mt6685.c): TC_SEC..TC_YEA at +0x12..+0x1e, one 16-bit register
+  * each (low byte), month 1-12, year since 1968, kept in UTC as Android sets
+- * it. Read only (no BBPU reload): read until two passes agree, then the
++ * it. Read only here (no BBPU reload; 0304 below writes it): read until two passes agree, then the
+  * kernel calendar is set from it, as settimeofday() would. Until now the
+  * clock started at 0 (1 Jan 1970). Boot-arg wp210rtc=0 turns it off.
+  */
+@@ -453,6 +453,111 @@ wp210_rtc_set_clock(void)
+ 	printf("SWEET RTC: kernel calendar set to %lld\n", (long long)secs);
+ }
+ 
++/*
++ * 0304: the time back into the MT6685 RTC. Until now nothing wrote it, so
++ * after the battery ran flat it stayed in 2010 and every boot started with
++ * the wrong date. settimeofday() (iOS setting the time from the network)
++ * and "rtc" in /dev/sweetctl ask for a write; the keys thread does it, at
++ * most once every 10 s, with the kernel's time at that moment. The steps
++ * are the stock rtc-mt6685.ko mtk_rtc_set_time (mt6685_rtc_data: WRTGR at
++ * +0x42), on SPMI slave 9:
++ *   0x3a8 = 0x15, 0x3a9 = 0x63 (key), 0x516 = 0x10 (RTC clock on), 1 ms;
++ *   TC_SEC..TC_YEA at 0x592..0x59e: sec, min, hour, day, day of week 0 (as
++ *   stock), month 1-12, year - 1968, high bytes 0;
++ *   WRTGR 0x5c2 = 1, then wait until BBPU 0x588 bit 6 (CBUSY) clears (1 s);
++ *   key again, 0x515 = 0x10 (RTC clock off, as stock leaves it), 1 ms.
++ * The registers are read back and logged. Years outside 2024-2095 are not
++ * written. Boot-arg wp210rtc=0 turns reading and writing off.
++ */
++extern void clock_get_calendar_microtime(clock_sec_t *secs, clock_usec_t *microsecs);
++volatile int wp210_rtc_write_req;
++void sweet_rtc_time_set(void);
++
++void
++sweet_rtc_time_set(void)
++{
++	wp210_rtc_write_req = 1;
++}
++
++static void
++wp210_civil_from_days(int64_t z, int *y, unsigned *m, unsigned *d)
++{
++	z += 719468;
++	const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
++	const unsigned doe = (unsigned)(z - era * 146097);
++	const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
++	const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++	const unsigned mp = (5 * doy + 2) / 153;
++	*d = doy - (153 * mp + 2) / 5 + 1;
++	*m = mp < 10 ? mp + 3 : mp - 9;
++	*y = (int)((int64_t)yoe + era * 400) + (*m <= 2);
++}
++
++static void
++wp210_rtc_write(void)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("wp210rtc", &on, sizeof(on));
++	if (!on || wp210_pmif == 0) {
++		return;
++	}
++	clock_sec_t s = 0;
++	clock_usec_t us = 0;
++	clock_get_calendar_microtime(&s, &us);
++	if (us >= 500000) {
++		s++;
++	}
++	int year;
++	unsigned mon, mday;
++	wp210_civil_from_days((int64_t)(s / 86400), &year, &mon, &mday);
++	unsigned rem = (unsigned)(s % 86400);
++	unsigned hour = rem / 3600, min = (rem / 60) % 60, sec = rem % 60;
++	if (year < 2024 || year > 2095) {
++		printf("SWEET RTC: clock %04d-%02u-%02u not written to the MT6685 RTC (outside 2024-2095)\n", year, mon,
++		    mday);
++		return;
++	}
++	const uint32_t v[7] = {sec, min, hour, mday, 0, mon, (uint32_t)(year - 1968)};
++	int bad = 0;
++	bad |= wp210_pmic_wr(9, 0x3a8, 0x15);
++	bad |= wp210_pmic_wr(9, 0x3a9, 0x63);
++	bad |= wp210_pmic_wr(9, 0x516, 0x10);
++	delay(1000);
++	for (int i = 0; i < 7; i++) {
++		bad |= wp210_pmic_wr(9, 0x592 + 2 * i, v[i]);
++		bad |= wp210_pmic_wr(9, 0x593 + 2 * i, 0);
++	}
++	bad |= wp210_pmic_wr(9, 0x5c2, 1);
++	uint32_t bbpu = 0x40;
++	unsigned polls;
++	for (polls = 0; polls < 5000; polls++) {
++		if (wp210_pmic_rd(9, 0x588, &bbpu) != 0) {
++			bad |= 1;
++			break;
++		}
++		if (!(bbpu & 0x40)) {
++			break;
++		}
++		delay(200);
++	}
++	(void)wp210_pmic_wr(9, 0x3a8, 0x15);
++	(void)wp210_pmic_wr(9, 0x3a9, 0x63);
++	(void)wp210_pmic_wr(9, 0x515, 0x10);
++	delay(1000);
++	uint32_t t[7] = {0, 0, 0, 0, 0, 0, 0};
++	int same = 1;
++	for (int i = 0; i < 7; i++) {
++		bad |= wp210_pmic_rd(9, 0x580 + 0x12 + 2 * i, &t[i]);
++		if (i != 4 && t[i] != v[i]) {
++			same = 0;
++		}
++	}
++	printf("SWEET RTC: %04d-%02u-%02u %02u:%02u:%02u UTC written to the MT6685 RTC: %s (busy %s after %u polls, "
++	    "BBPU %#x; reads back %x %x %x %x %x %x %x)\n", year, mon, mday, hour, min, sec,
++	    bad ? "SPMI ERRORS" : same ? "ok" : "READBACK DIFFERS", (bbpu & 0x40) ? "STILL SET" : "clear", polls, bbpu,
++	    t[0], t[1], t[2], t[3], t[4], t[5], t[6]);
++}
++
+ /*
+  * 0302: the MT6363 signals its interrupts to the SoC (SPMI RCS), and this
+  * port reads the keys by polling TOPSTATUS, so nothing answered them: a
+@@ -487,7 +592,7 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 	int state[2] = {0, 0};
+ 	uint32_t top = 0x1e, v;
+ 	int pmic_ok = 0, pmic_fail = 0, pwr = 0, volup = 0;
+-	unsigned ack_tick = 0;
++	unsigned ack_tick = 0, rtc_hold = 0;
+ 	(void)arg;
+ 	(void)result;
+ 	wp210_rtc_set_clock();
+@@ -546,6 +651,13 @@ wp210_keys_thread(void *arg, wait_result_t result)
+ 				wp210_key_irq_ack();
+ 			}
+ 		}
++		if (rtc_hold > 0) {
++			rtc_hold--;
++		} else if (wp210_rtc_write_req) {       /* 0304: at most once every 10 s */
++			wp210_rtc_write_req = 0;
++			wp210_rtc_write();
++			rtc_hold = 500;
++		}
+ 		keys_wait();
+ 	}
+ }
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index dd0e66e..726bcba 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1787,6 +1787,7 @@ extern int wp210_torch(int on);
+ extern int wp210_tone(uint32_t mode, uint32_t ms);
+ extern int wp210_wifi(uint32_t stage);
+ extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
++extern volatile int wp210_rtc_write_req;       /* sweet_keys.c, 0304 */
+ extern void sweet_iolog_set(const char *names);
+ 
+ static int
+@@ -1842,6 +1843,12 @@ sweet_ctl_write(struct uio *uio)
+ 		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf; "wifi 21" (0287): Wi-Fi for iOS (en0, wifid, data) */
+ 		return wp210_wifi(arg);
+ 	}
++	if (wl == 3 && strncmp(p, "rtc", 3) == 0) {
++		/* "rtc" (0304): the kernel's time into the MT6685 RTC chip within 10 s */
++		wp210_rtc_write_req = 1;
++		printf("SWEET CTL: RTC write requested\n");
++		return 0;
++	}
+ 	if (wl == 3 && strncmp(p, "chg", 3) == 0) {
+ 		/* "chg" (0303): the MT6375 charger's state into the log within 5 s */
+ 		wp210_chg_report_req = 1;
+diff --git a/bsd/kern/kern_time.c b/bsd/kern/kern_time.c
+index 8ef83ae..fb79db6 100644
+--- a/bsd/kern/kern_time.c
++++ b/bsd/kern/kern_time.c
+@@ -228,11 +228,18 @@ settimeofday(__unused struct proc *p, struct settimeofday_args  *uap, __unused i
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern void sweet_rtc_time_set(void);
++#endif
++
+ static void
+ setthetime(
+ 	struct timeval  *tv)
+ {
+ 	clock_set_calendar_microtime(tv->tv_sec, tv->tv_usec);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_rtc_time_set();   /* 0304: wp210, the new time into the RTC chip */
++#endif
+ }
+ 
+ /*
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index cf31a28..0f292da 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -241,8 +241,34 @@ SweetBattery::poll(void)
+ 		} else if (r == 0) {
+ 			publish(100, 4200, 0, external != 0, external != 0, external != 0, false, false, false);
+ 		} else {
+-			bool full = external && percent >= 100;
+-			publish(percent, mv, 0, external != 0, external != 0, external != 0 && !full, full, true, false);
++			/*
++			 * 0304: "charging" only while current really goes into the battery
++			 * (IBAT, ADC channel 6, which reads 0 when it does not): at least
++			 * 50 mA in one of the last 3 samples (15 s). Otherwise, on external
++			 * power, "Not Charging" as a real iPhone shows it, or charged when
++			 * the voltage reads 100%.
++			 */
++			static int ibat[3], nib, state = -1;
++			if (!external) {
++				nib = 0;
++			} else {
++				ibat[nib % 3] = ma;
++				nib++;
++			}
++			int peak = 0;
++			for (int k = 0; k < nib && k < 3; k++) {
++				peak = ibat[k] > peak ? ibat[k] : peak;
++			}
++			bool flowing = external && peak >= 50;
++			bool full = external && !flowing && percent >= 100;
++			int now = !external ? 0 : flowing ? 1 : full ? 3 : 2;
++			if (now != state) {
++				static const char *const name[] = {"on battery", "charging", "not charging", "charged"};
++				IOLog("SWEET BATTERY: wp210 %s -> %s (IBAT %d mA, %u%%, %u mV)\n",
++				    state < 0 ? "start" : name[state], name[now], ma, percent, mv);
++				state = now;
++			}
++			publish(percent, mv, 0, external != 0, external != 0, flowing, full, true, false);
+ 		}
+ 		return;
+ 	}
