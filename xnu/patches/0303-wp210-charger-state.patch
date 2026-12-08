@@ -1,0 +1,111 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 873a178..c6f11d9 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -6969,6 +6969,59 @@ wp210_ocv_percent(unsigned mv)
+ 	return pct > 100 ? 100 : pct;
+ }
+ 
++/*
++ * 0303: is it charging? The kernel only reads the MT6375; its charger runs
++ * as LK and the chip's defaults leave it. Register fields from the stock
++ * mt6375-charger.ko (mt6375_chg_fields / _ranges), PMU bank (I2C 0x34):
++ * 0x120 bit 0 CHG_EN, 1 BUCK_EN, 3 HZ, 6 BATFET_DIS; 0x122 bit 7 ILIM_EN,
++ * 6:0 AICR (100 mA + (n - 2) * 25); 0x123 MIVR (3900 mV + n * 100); 0x125
++ * 6:0 CV (3900 mV + n * 10); 0x126 5:0 ICHG (300 mA + (n - 6) * 50); 0x128
++ * 7:4 IEOC; 0x12a bit 3 WDT_EN, 1:0 WDT (8/40/80/160 s); 0x134 3:0 IC_STAT;
++ * 0x150 bit 7 BC12_EN; 0x151 3:0 port (13 SDP, 14 CDP, 15 DCP, 8-12 Apple/
++ * Samsung/unknown adapters, 0 none); status 0x1e0-0x1e3 (bit n of byte k =
++ * event 8k + n: PWR_RDY 0, CHG_DONE 3, CHG_RDY 6, VBUS_GD 7, VBUS_OV 8,
++ * TOUT 11, BUSUV 12, THREG 13, AICR 14, MIVR 15, WDT 23, BC12_DN 31),
++ * events 0x1d0-0x1d3. TCPC bank (I2C 0x4e, TCPCI): ROLE_CONTROL 0x1a,
++ * POWER_CONTROL 0x1c, CC_STATUS 0x1d, POWER_STATUS 0x1e, FAULT 0x1f.
++ * Read only. Logged when external power comes or goes, every 60 s while
++ * it is there, and on "chg" in /dev/sweetctl.
++ */
++volatile int wp210_chg_report_req;
++
++static void
++wp210_chg_report(const char *why)
++{
++	uint8_t c[0x0b] = {0}, ic = 0, b0 = 0, b1 = 0, st[4] = {0}, ev[4] = {0}, tc[6] = {0};
++	int bad = 0;
++	bad |= mt6375_read(0x120, c, 8);        /* 0x120-0x127 (8-byte reads) */
++	bad |= mt6375_read(0x128, c + 8, 3);    /* 0x128-0x12a */
++	bad |= mt6375_read(0x134, &ic, 1);
++	bad |= mt6375_read(0x150, &b0, 1);
++	bad |= mt6375_read(0x151, &b1, 1);
++	bad |= mt6375_read(0x1e0, st, 4);
++	bad |= mt6375_read(0x1d0, ev, 4);
++	bad |= mt6375_read(0x01a, tc, 6);       /* TCPC 0x1a-0x1f */
++	static const char *const port[16] = {"none", "1", "2", "3", "4", "5", "6", "7", "Apple 10W", "Samsung",
++		                             "Apple 5W", "Apple 12W", "unknown adapter", "SDP (PC)", "CDP (PC)", "DCP (wall)"};
++	static const uint16_t wdt_s[4] = {8, 40, 80, 160};
++	unsigned aicr = (c[2] & 0x7fu) >= 2 ? 100u + ((c[2] & 0x7fu) - 2u) * 25u : 100u;
++	unsigned ichg = (c[6] & 0x3fu) >= 6 ? 300u + ((c[6] & 0x3fu) - 6u) * 50u : 300u;
++	printf("SWEET CHG: %s: port %s (bc12 en %u), ic state %u, chg_en %u buck %u hz %u batfet_dis %u, "
++	    "input limit %u mA (ilim_en %u), charge %u mA, cv %u mV, mivr %u mV, wdt %s %u s%s\n",
++	    why, port[b1 & 0xfu], b0 >> 7, ic & 0xfu, c[0] & 1u, (c[0] >> 1) & 1u, (c[0] >> 3) & 1u, (c[0] >> 6) & 1u,
++	    aicr, c[2] >> 7, ichg, 3900u + (c[5] & 0x7fu) * 10u, 3900u + (c[3] & 0x7fu) * 100u,
++	    (c[0xa] >> 3) & 1u ? "on" : "off", wdt_s[c[0xa] & 3u], bad ? " (a read failed)" : "");
++	uint16_t vbus = 0, ibus = 0, vbat = 0;
++	(void)mt6375_adc(1, &vbus);
++	(void)mt6375_adc(5, &ibus);
++	(void)mt6375_adc(4, &vbat);
++	printf("SWEET CHG: raw 120-12a %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x ic %02x bc12 %02x %02x | "
++	    "status %02x %02x %02x %02x events %02x %02x %02x %02x | TCPC role %02x pwrctl %02x cc %02x power %02x fault %02x | "
++	    "VBUS %u mV, IBUS %u mA, VBAT %u mV\n", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], ic, b0, b1,
++	    st[0], st[1], st[2], st[3], ev[0], ev[1], ev[2], ev[3], tc[0], tc[2], tc[3], tc[4], tc[5],
++	    (unsigned)vbus * 6250u / 1000u, (unsigned)ibus * 2500u / 1000u, (unsigned)vbat * 1250u / 1000u);
++}
++
+ /*
+  * For SweetBattery, every 5 s: 1 measured (mv, ma, percent valid), 0 only
+  * external power known, -1 nothing yet. external: USB power present.
+@@ -7014,6 +7067,21 @@ wp210_battery_sample(unsigned *mv, int *ma, unsigned *percent, int *external)
+ 			printf("SWEET BATTERY: wp210 ADC enabled (%d): CFG1 %#x\n", r, cfg1);
+ 		}
+ 	}
++	/* 0303: the charger's state when external power comes or goes, every 60 s while it is there, on request */
++	{
++		static int last_ext = -1;
++		static unsigned ticks;
++		if (*external != last_ext) {
++			wp210_chg_report(*external ? "external power on" : "external power off");
++			last_ext = *external;
++			ticks = 0;
++		} else if (wp210_chg_report_req) {
++			wp210_chg_report("requested");
++		} else if (*external && ++ticks % 12 == 0) {
++			wp210_chg_report("every 60 s");
++		}
++		wp210_chg_report_req = 0;
++	}
+ 	uint16_t vraw = 0, iraw = 0;
+ 	if (mt6375_adc(4, &vraw) != 0) {
+ 		return 0;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e5d947c..dd0e66e 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1786,6 +1786,7 @@ extern int wp210_vibrate(uint32_t ms);
+ extern int wp210_torch(int on);
+ extern int wp210_tone(uint32_t mode, uint32_t ms);
+ extern int wp210_wifi(uint32_t stage);
++extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
+ extern void sweet_iolog_set(const char *names);
+ 
+ static int
+@@ -1841,6 +1842,12 @@ sweet_ctl_write(struct uio *uio)
+ 		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf; "wifi 21" (0287): Wi-Fi for iOS (en0, wifid, data) */
+ 		return wp210_wifi(arg);
+ 	}
++	if (wl == 3 && strncmp(p, "chg", 3) == 0) {
++		/* "chg" (0303): the MT6375 charger's state into the log within 5 s */
++		wp210_chg_report_req = 1;
++		printf("SWEET CTL: charger state requested\n");
++		return 0;
++	}
+ 	if (wl == 4 && strncmp(p, "sync", 4) == 0) {
+ 		/* "sync" (0292): sync the volumes now; "sync N": and every N s from now on (0: no periodic sync) */
+ 		const char *q = word_end;
