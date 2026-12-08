@@ -1,0 +1,154 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 898a7a8..aa28bb6 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -6931,7 +6931,8 @@ wp210_wifi(uint32_t stage)
+  * Wi-Fi at boot (0288): if /var/mobile/wifi/autostart exists (create it once
+  * with touch, remove it to stop), 'wifi 21' starts by itself 30 s after the
+  * data volume shows the file: time to remove it over SSH should a boot go
+- * wrong. Without the file nothing changes.
++ * wrong. Without the file nothing changes. 0305: 5 s instead of 30 s (Wi-Fi
++ * for iOS at ~45 s instead of ~73 s after boot), checked every second.
+  */
+ #define WF_AUTOSTART_PATH "/private/var/mobile/wifi/autostart"
+ static int wf_autostart_chan;
+@@ -6970,9 +6971,9 @@ wf_autostart_thread(void *arg, wait_result_t wr)
+ 	if (!wf_autostart_present()) {
+ 		return;                                               /* no file: Wi-Fi only by 'wifi N' */
+ 	}
+-	printf("SWEET WIFI: %s found: Wi-Fi starts in 30 s (remove the file to stop it)\n", WF_AUTOSTART_PATH);
+-	for (unsigned i = 0; i < 15; i++) {
+-		wf_autostart_wait(2000);
++	printf("SWEET WIFI: %s found: Wi-Fi starts in 5 s (remove the file to stop it)\n", WF_AUTOSTART_PATH);
++	for (unsigned i = 0; i < 5; i++) {
++		wf_autostart_wait(1000);
+ 		if (!wf_autostart_present()) {
+ 			printf("SWEET WIFI: %s removed: no Wi-Fi start\n", WF_AUTOSTART_PATH);
+ 			return;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 726bcba..952f37e 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -28,6 +28,10 @@
+ #include <sys/proc.h>
+ #include <sys/uio.h>
+ #include <sys/fcntl.h>
++#include <sys/vnode.h>
++#include <sys/vnode_if.h>
++#include <sys/mount.h>
++#include <sys/ioccom.h>
+ #include <kern/kalloc.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+@@ -949,6 +953,21 @@ done:
+ 	buf_biodone(bp);
+ }
+ 
++/*
++ * 0305: the size the volume may use, reported by DKIOCGETBLOCKCOUNT and
++ * psize: the partition without the persistent log at its end (the last
++ * SWEET_LOG_BLOCKS). Until now the whole partition was reported, so HFS put
++ * its partition alternate volume header (1 KiB before the device end) into
++ * the log's last block, and a volume grown to the device size would have
++ * run into the log. Raw I/O (strategy) still reaches the whole partition:
++ * the log is still read with dd from /dev/rufsroot0.
++ */
++static uint64_t
++sweet_ufs_fs_blocks(void)
++{
++	return su.nblocks >= 2 * SWEET_LOG_BLOCKS ? su.nblocks - SWEET_LOG_BLOCKS : su.nblocks;
++}
++
+ static int
+ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+     __unused struct proc *p, int is_char)
+@@ -973,7 +992,7 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*f = UFS_BLOCK;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
+-		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		*o = sweet_ufs_fs_blocks() * UFS_BLOCK / su.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = su.writable;
+@@ -1018,7 +1037,7 @@ sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ static int
+ sweet_ufs_psize(__unused dev_t dev)
+ {
+-	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
++	return su.ready ? (int)MIN(sweet_ufs_fs_blocks() * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
+ static int
+@@ -1790,6 +1809,60 @@ extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
+ extern volatile int wp210_rtc_write_req;       /* sweet_keys.c, 0304 */
+ extern void sweet_iolog_set(const char *names);
+ 
++/*
++ * 0305: grow the iOS root volume (HFS) into the free space between its end
++ * and the log area: HFSIOC_RESIZE_VOLUME (hfs_fsctl.h: _IOW('h', 2,
++ * u_int64_t)) on the root vnode, as diskutil resizeVolume does, to the size
++ * DKIOCGETBLOCKCOUNT reports (the partition without the log). hfs_extendfs
++ * checks the rest (journaled HFS+, size within the device, a multiple of
++ * the block size) and does the work in a journal transaction. "growfs"
++ * only reports; "growfs 1" grows. Only ever grows.
++ */
++#define SWEET_HFSIOC_RESIZE_VOLUME _IOW('h', 2, u_int64_t)
++
++static int
++sweet_growfs(uint32_t go)
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	if (!su.ready || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
++		printf("SWEET GROWFS: no writable partition with a log area\n");
++		return ENXIO;
++	}
++	int error = vnode_lookup("/", 0, &vp, ctx);
++	if (error) {
++		printf("SWEET GROWFS: lookup of / failed (%d)\n", error);
++		return error;
++	}
++	struct vfsstatfs *sf = vfs_statfs(vnode_mount(vp));
++	uint64_t cur = sf->f_blocks * (uint64_t)sf->f_bsize;
++	uint64_t target = sweet_ufs_fs_blocks() * UFS_BLOCK;
++	printf("SWEET GROWFS: / is %s, %llu bytes (%llu blocks of %u, %llu free); partition without the log: "
++	    "%llu bytes; can grow by %lld MiB\n", sf->f_fstypename, cur, sf->f_blocks, sf->f_bsize, sf->f_bfree, target,
++	    (long long)((int64_t)target - (int64_t)cur) / (1024 * 1024));
++	if (strcmp(sf->f_fstypename, "hfs") != 0 || target <= cur) {
++		printf("SWEET GROWFS: nothing to do\n");
++		vnode_put(vp);
++		return go ? EINVAL : 0;
++	}
++	if (!go) {
++		printf("SWEET GROWFS: report only; 'growfs 1' grows it\n");
++		vnode_put(vp);
++		return 0;
++	}
++	uint64_t newsize = target;
++	printf("SWEET GROWFS: HFSIOC_RESIZE_VOLUME to %llu bytes...\n", newsize);
++	sweet_log_flush_now(1);
++	error = VNOP_IOCTL(vp, SWEET_HFSIOC_RESIZE_VOLUME, (caddr_t)&newsize, 0, ctx);
++	vnode_put(vp);
++	printf("SWEET GROWFS: HFSIOC_RESIZE_VOLUME to %llu bytes -> %d%s\n", newsize, error,
++	    error ? "" : " (done: check with df)");
++	if (error == 0) {
++		sweet_sync_kick();
++	}
++	return error;
++}
++
+ static int
+ sweet_ctl_write(struct uio *uio)
+ {
+@@ -1843,6 +1916,10 @@ sweet_ctl_write(struct uio *uio)
+ 		/* "wifi 1" (0275): stage A, chip ids; "wifi 2" (0277): full conninfra power-on; "wifi 3" (0278): + Wi-Fi MCU; "wifi 4" (0279): + firmware; "wifi 5" (0281): + settings and a scan; "wifi 6/7/8" (0282): stage E without domain/NVRAM/both; "wifi 9-12" (0284): 5-8 without the PHY action (calibration); "wifi 13" (0285): scan, then join the network in /var/mobile/wifi/wifi.conf; "wifi 21" (0287): Wi-Fi for iOS (en0, wifid, data) */
+ 		return wp210_wifi(arg);
+ 	}
++	if (wl == 6 && strncmp(p, "growfs", 6) == 0) {
++		/* "growfs" (0305): report; "growfs 1": grow / (HFS) up to the log area */
++		return sweet_growfs(arg);
++	}
+ 	if (wl == 3 && strncmp(p, "rtc", 3) == 0) {
+ 		/* "rtc" (0304): the kernel's time into the MT6685 RTC chip within 10 s */
+ 		wp210_rtc_write_req = 1;
