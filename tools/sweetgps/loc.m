@@ -54,15 +54,31 @@ loc_cs_log(const char *when)
 	if (t) CFRelease(t);
 }
 
-/* "sweetgps locwatch N": an ordinary CoreLocation client for N s. Shows what locationd hands out (no positions logged). */
+/*
+ * locwatch: an ordinary CoreLocation client inside sweetgps, so the run itself shows whether locationd hands the
+ * simulated fixes on to apps (Maps cannot draw its map or the dot on this port: no Metal). A command-line tool is
+ * not an authorized client, so the watcher runs on behalf of a small bundle of its own
+ * (/var/mobile/gps/SweetGPS.bundle, like the system's /System/Library/LocationBundles) that sweetgps authorizes
+ * with the authorizeapplications entitlement. Logs accuracy, age, "simulated" and the distance to the last fix
+ * sweetgps gave; never the position. Delegate calls arrive on a dispatch queue, no run loop needed.
+ */
+#define SG_LOC_BUNDLE "/var/mobile/gps/SweetGPS.bundle"
 @interface SGLocWatch : NSObject <CLLocationManagerDelegate>
 @end
+static unsigned long w_n;
 @implementation SGLocWatch
 - (void)locationManager:(CLLocationManager *)m didUpdateLocations:(NSArray<CLLocation *> *)locs
 {
-	CLLocation *l = locs.lastObject;
-	sg_log("locwatch: location: accuracy %.1f m, age %.1f s, simulated %d", l.horizontalAccuracy, -[l.timestamp timeIntervalSinceNow],
-	    l.sourceInformation ? l.sourceInformation.isSimulatedBySoftware : -1);
+	CLLocation *l = locs.lastObject, *fed;
+	@synchronized([CLLocation class]) {
+		fed = loc_last_fed;
+	}
+	w_n++;
+	if (w_n <= 3 || w_n % 60 == 0) {
+		sg_log("locwatch: delivered %lu: accuracy %.1f m, age %.1f s, simulated %d, %s%.1f m from the last fix sweetgps gave", w_n,
+		    l.horizontalAccuracy, -[l.timestamp timeIntervalSinceNow], l.sourceInformation ? l.sourceInformation.isSimulatedBySoftware : -1,
+		    fed ? "" : "(none given yet) ", fed ? [l distanceFromLocation:fed] : 0.0);
+	}
 }
 - (void)locationManager:(CLLocationManager *)m didFailWithError:(NSError *)e
 {
@@ -74,78 +90,84 @@ loc_cs_log(const char *when)
 }
 @end
 
-void
-loc_watch(int secs)
-{
-	@autoreleasepool {
-		loc_cs_log("locwatch");
-		SGLocWatch *d = [SGLocWatch new];
-		CLLocationManager *m = [CLLocationManager new];
-		m.delegate = d;
-		m.desiredAccuracy = kCLLocationAccuracyBest;
-		[m startUpdatingLocation];
-		sg_log("locwatch: listening %d s", secs);
-		[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:secs]];
-		[m stopUpdatingLocation];
-		sg_log("locwatch: done");
-	}
-}
-
-
-@interface CLSimulationManager : NSObject
-@property (assign, nonatomic) uint8_t locationDeliveryBehavior;
-@property (assign, nonatomic) uint8_t locationRepeatBehavior;
-- (void)clearSimulatedLocations;
-- (void)startLocationSimulation;
-- (void)stopLocationSimulation;
-- (void)appendSimulatedLocation:(id)loc;
-- (void)flush;
-@end
-
-static CLSimulationManager *loc_sim;
-
-/*
- * What iOS thinks of this phone's location hardware, and Location Services on/off.
- * On the WP210, Settings > Privacy & Security has no Location Services row at all (user, 2026-12-09), so the
- * switch cannot be turned on by hand. Settings hides rows whose MobileGestalt capability answers false, so the
- * capability answers are logged; then Location Services is turned on through CoreLocation's private
- * +[CLLocationManager setLocationServicesEnabled:] (what Settings and SpringBoard's toggles call; locationd checks
- * an entitlement, see ent.plist).
- */
-static void
-loc_mg_log(void)
-{
-	static const char *keys[] = { "location-services", "gps", "wifi", "magnetometer", "LocationServicesCapability",
-		"GPSCapability", "ProductType", "HardwareModel", "DeviceSupportsNavigation" };
-	void *h = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
-	CFTypeRef (*mg)(CFStringRef, CFDictionaryRef) = h ? (CFTypeRef(*)(CFStringRef, CFDictionaryRef))dlsym(h, "MGCopyAnswer") : NULL;
-	if (mg == NULL) {
-		sg_log("loc: no MGCopyAnswer (%s)", dlerror());
-		return;
-	}
-	for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
-		CFStringRef k = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
-		CFTypeRef v = mg(k, NULL);
-		char buf[128] = "(no answer)";
-		if (v != NULL) {
-			CFStringRef d = CFGetTypeID(v) == CFStringGetTypeID() ? (CFStringRef)CFRetain(v) : CFCopyDescription(v);
-			CFStringGetCString(d, buf, sizeof buf, kCFStringEncodingUTF8);
-			CFRelease(d);
-			CFRelease(v);
-		}
-		sg_log("loc: MobileGestalt %s = %s", keys[i], buf);
-		CFRelease(k);
-	}
-}
+static CLLocationManager *w_mgr;
+static SGLocWatch *w_del;
+static dispatch_queue_t w_q;
 
 static int
-loc_app_status(NSString *bundle)
+loc_bundle_status(NSString *bp)
 {
-	SEL s = NSSelectorFromString(@"authorizationStatusForBundleIdentifier:");
+	SEL s = NSSelectorFromString(@"authorizationStatusForBundlePath:");
 	if (![CLLocationManager respondsToSelector:s]) {
 		return -1;
 	}
-	return ((int (*)(id, SEL, id))objc_msgSend)([CLLocationManager class], s, bundle);
+	return ((int (*)(id, SEL, id))objc_msgSend)([CLLocationManager class], s, bp);
+}
+
+void
+loc_watch_start(void)
+{
+	@autoreleasepool {
+		NSString *bp = @SG_LOC_BUNDLE;
+		[[NSFileManager defaultManager] createDirectoryAtPath:bp withIntermediateDirectories:YES attributes:nil error:nil];
+		NSDictionary *info = @{ @"CFBundleIdentifier" : @"com.sweet.gps", @"CFBundleName" : @"SweetGPS",
+			@"CFBundleDisplayName" : @"SweetGPS", @"CFBundlePackageType" : @"BNDL",
+			@"NSLocationUsageDescription" : @"GPS bring-up test" };
+		[info writeToFile:[bp stringByAppendingPathComponent:@"Info.plist"] atomically:YES];
+		int st = loc_bundle_status(bp);
+		if (st != 3) {
+			SEL s = NSSelectorFromString(@"setAuthorizationStatus:forBundlePath:");
+			if ([CLLocationManager respondsToSelector:s]) {
+				((void (*)(id, SEL, BOOL, id))objc_msgSend)([CLLocationManager class], s, YES, bp);
+			}
+			usleep(300000);
+			int st2 = loc_bundle_status(bp);
+			if (st2 != 3) {
+				SEL s2 = NSSelectorFromString(@"setAuthorizationStatusByType:forBundlePath:");
+				if ([CLLocationManager respondsToSelector:s2]) {
+					((void (*)(id, SEL, int, id))objc_msgSend)([CLLocationManager class], s2, 3, bp);
+				}
+				usleep(300000);
+			}
+			sg_log("locwatch: bundle authorization %d -> %d -> %d (3 = always)", st, st2, loc_bundle_status(bp));
+		} else {
+			sg_log("locwatch: bundle authorization 3 (always)");
+		}
+		w_del = [SGLocWatch new];
+		w_q = dispatch_queue_create("sweetgps.locwatch", DISPATCH_QUEUE_SERIAL);
+		SEL init = NSSelectorFromString(@"initWithEffectiveBundlePath:delegate:onQueue:");
+		CLLocationManager *m = [CLLocationManager alloc];
+		if ([m respondsToSelector:init]) {
+			w_mgr = ((id (*)(id, SEL, id, id, id))objc_msgSend)(m, init, bp, w_del, w_q);
+		} else {
+			sg_log("locwatch: no initWithEffectiveBundlePath:delegate:onQueue:");
+			return;
+		}
+		w_mgr.desiredAccuracy = kCLLocationAccuracyBest;
+		[w_mgr startUpdatingLocation];
+		sg_log("locwatch: listening as %s", SG_LOC_BUNDLE);
+	}
+}
+
+void
+loc_watch_stop(void)
+{
+	@autoreleasepool {
+		if (w_mgr != nil) {
+			[w_mgr stopUpdatingLocation];
+			sg_log("locwatch: stopped after %lu deliveries", w_n);
+		}
+	}
+}
+
+/* "sweetgps locwatch N": the watcher alone for N s */
+void
+loc_watch(int secs)
+{
+	loc_cs_log("locwatch");
+	loc_watch_start();
+	sleep(secs);
+	loc_watch_stop();
 }
 
 /*
@@ -273,6 +295,9 @@ loc_feed(double lat, double lon, double alt, double hacc, double vacc, double sp
 		                                                 speed:speed
 		                                         speedAccuracy:sacc
 		                                             timestamp:[NSDate dateWithTimeIntervalSince1970:when]];
+		@synchronized([CLLocation class]) {
+			loc_last_fed = l;
+		}
 		[loc_sim stopLocationSimulation];
 		[loc_sim clearSimulatedLocations];
 		[loc_sim appendSimulatedLocation:l];

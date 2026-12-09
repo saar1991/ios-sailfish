@@ -31,6 +31,8 @@ void loc_stop(void);
 void loc_prepare(void);
 void loc_status(void);
 void loc_watch(int secs);
+void loc_watch_start(void);
+void loc_watch_stop(void);
 void loc_cs_log(const char *when);
 int pref_cmd(int argc, char **argv);
 /* agps.c */

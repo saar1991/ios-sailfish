@@ -526,6 +526,7 @@ main(int argc, char **argv)
 	}
 	if (opt_loc) {
 		loc_prepare();
+		loc_watch_start(); /* loc.m: does locationd hand the fixes on to apps? */
 	}
 	if (opt_agps) {
 		agps_download(opt_agps_wait);
@@ -658,6 +659,7 @@ main(int argc, char **argv)
 	}
 	sg_log("stopping (%s)", stop_now ? "signal" : "time");
 	if (opt_loc) {
+		loc_watch_stop();
 		loc_stop();
 	}
 	if (stop && opt_stop) {
