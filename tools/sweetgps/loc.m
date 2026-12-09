@@ -17,6 +17,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "sweetgps.h"
+
 int proc_listallpids(void *buffer, int buffersize);
 int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
@@ -89,7 +91,6 @@ loc_watch(int secs)
 	}
 }
 
-#include "sweetgps.h"
 
 @interface CLSimulationManager : NSObject
 @property (assign, nonatomic) uint8_t locationDeliveryBehavior;
