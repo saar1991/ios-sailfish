@@ -1,0 +1,75 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 093cc5e..21e44c9 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -6806,8 +6806,11 @@ gp_rf_dump(const char *tag)
+ 		}
+ 		printf("SWEET GPS: RF %s: srclken-rc sta 0x100-0x14c:%s\n", tag, line);
+ 	}
+-	static const uint32_t adie[] = { 0x2c, 0xa00, 0xa0c, 0xafc, 0xfc, 0xf8, 0xb00, 0xb04, 0xb08, 0xb18, 0x3c, 0x90, 0x94,
+-		                         0xa0, 0x160, 0xc8, 0xa10 };
++	/* 0314: + the Wi-Fi/BT/top wt_slp targets (0xa04/0xaf4 WF_CK, 0x9c/0x8c WF_ZPS, 0xf0/0xf4 WF_B0/B1_CMD,
++	 * 0xa08 BT_CK, 0x94 BT_WAKE... 0x90/0xa0 WF_WAKE) and the XO_xx neighbours, to see which A-die registers read back */
++	static const uint32_t adie[] = { 0x2c, 0xa00, 0xa0c, 0xafc, 0xfc, 0xf8, 0xb00, 0xb04, 0xb08, 0xb0c, 0xb10, 0xb14, 0xb18,
++		                         0xb1c, 0xb20, 0xa04, 0xaf4, 0xa08, 0x9c, 0x8c, 0xf0, 0xf4, 0x3c, 0x90, 0x94, 0xa0, 0x160,
++		                         0xc8, 0xa10 };
+ 	o = 0;
+ 	line[0] = 0;
+ 	wf_adie_top_ck(1);
+@@ -6816,6 +6819,11 @@ gp_rf_dump(const char *tag)
+ 			uint32_t x = 0;
+ 			int r = wf_spi_top_rd(adie[i], &x);
+ 			GP_APP(" %x=%s%x", adie[i], r ? "ERR" : "", x);
++			if (i == 14) {
++				printf("SWEET GPS: RF %s: A-die%s\n", tag, line);
++				o = 0;
++				line[0] = 0;
++			}
+ 		}
+ 		wf_sema_put(WF_SEMA_RFSPI);
+ 	} else {
+@@ -6867,6 +6875,28 @@ gp_xo_force(int on)
+ 	}
+ }
+ 
++/*
++ * 0314: conninfra_pwr_on(GPS) also records the radio in the connsys sysram (consys_subsys_status_update_mt6895:
++ * CONN_INFRA_SYSRAM_SW_CR_RADIO_STATUS 0x18053834, bit = consys_drv_type: BT 0, FM 1, GPS 2, Wi-Fi 3, under the
++ * common sysram semaphore 23), which the connsys firmware reads. Until 0313 only Wi-Fi's bit 3 was set (status 0x8).
++ */
++static void
++gp_radio_status(int on)
++{
++	uint32_t before = 0xdeadu, after = 0xdeadu;
++	if (wf_sema_get(WF_SEMA_SYSRAM) == 0) {
++		before = wf_rd(0x18053834);
++		if (on) {
++			wf_set(0x18053834, 1u << 2);
++		} else {
++			wf_clr(0x18053834, 1u << 2);
++		}
++		after = wf_rd(0x18053834);
++		wf_sema_put(WF_SEMA_SYSRAM);
++	}
++	printf("SWEET GPS: sysram radio status %#x -> %#x (GPS %s)\n", before, after, on ? "on" : "off");
++}
++
+ /* gps_dl_hw_gps_common_on */
+ static int
+ gp_common_on_steps(void)
+@@ -6879,6 +6909,7 @@ gp_common_on_steps(void)
+ 	    gp_step(gp_poll(0x18001210, 1u << 16, 16, 1, 5000, &v), "conninfra restore done", 0x18001210, v, 1)) {
+ 		return -1;
+ 	}
++	gp_radio_status(1);                                     /* 0314: consys_subsys_status_update(true, GPS) */
+ 	gp_adie_ckbuf(1, 1);                                    /* conninfra_pwr_on(GPS): XO buffers on (0311) */
+ 	gp_field(0x1804b36c, 0xfffffu, 0, 0x01c00);            /* conn2ap GPS peri remap: 0x1c00_xxxx, 0x1c01_xxxx */
+ 	gp_field(0x1804b360, 0xfffffu, 0, GP_EMI_PA >> 16);     /* GPS EMI remap */
+@@ -7012,6 +7043,7 @@ gp_off_steps(void)
+ 		wf_wr(0x18000028, (0x42540000u | (v & 0xffffu)) & ~0x80u);
+ 		gp_common_on = 0;
+ 		gp_adie_ckbuf(0, 1);                                /* conninfra_pwr_off(GPS): BT, GPS, FM all off */
++		gp_radio_status(0);
+ 		printf("SWEET GPS: GPS common off\n");
+ 	}
+ 	gp_field(0x180601ac, 1u, 0, 0);
