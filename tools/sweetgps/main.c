@@ -281,7 +281,9 @@ build_configs(const uint8_t *cap, int fd)
 	put32(init_cfg, 0x20, 115200);                          /* if_link_spd */
 	put32(init_cfg, 0x24, 1000);                            /* fix_interval: 1 Hz */
 	init_cfg[0x28] = 0;                                     /* Int_LNA_Config */
-	put32(init_cfg, 0x2c, ver | 0xc0000000u);               /* chip version | A-die MT6637 (mnld: adie 3 -> 0xc0000000) */
+	/* chip version | ACC_SNR mode bits: mnld 0x42b9c ORs {0x80000000, 0x40000000, 0xc0000000}[ACC_SNR - 1],
+	 * mnl.prop ACC_SNR default 1 (Android sends 0x800002d0). 0xc0000000 (mode 3) = no satellites heard (runs 1-6). */
+	put32(init_cfg, 0x2c, ver | 0x80000000u);
 	put32(init_cfg, 0x34, key);                             /* chip key 0xffff6895 */
 	if (opt_l5) {
 		put32(init_cfg, 0x30, ver);
