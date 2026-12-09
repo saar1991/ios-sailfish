@@ -304,6 +304,9 @@ build_configs(const uint8_t *cap, int fd)
 	put32(init_cfg, 0x58, 1);
 	init_cfg[0x5c] = 0;                                     /* PDN test */
 	put32(init_cfg, 0x60, 0);                               /* eLNA pin (ioctl 16 unsupported) */
+	put16(init_cfg, 0x64, 0xff);                            /* sv_type_agps_set: assistance for all constellations
+	                                                         * (mnld 0x42d14 copies its 0xa1004; Android logs 255 in
+	                                                         * libmnl's MNLop line; 0 = only GPS heard, test 10) */
 	init_cfg[0x66] = 1;                                     /* not meta/factory */
 	/* MTK_GPS_DRIVER_CFG (0x434) */
 	drv_cfg[0x04] = 0x11;                                   /* DebugType: bit 0 debug log on, bit 4 through mnld (callback 12) */
