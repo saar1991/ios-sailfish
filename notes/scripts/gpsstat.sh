@@ -3,6 +3,9 @@
 # (the loc: lines) and the latest 5-second summary with the position cut off.
 cd /var/mobile/gps || exit 1
 for d in run13 run14; do [ -d $d ] && echo "$d:" $(ls $d); done
+[ -f busy14.txt ] && cat busy14.txt
+echo "GPS programs running now:"
+ps ax | grep -e '[s]weetgps' -e '[g]ps14.sh'
 R=""
 for d in run14 run13; do
 	if [ -f $d/run.txt ] && [ ! -f $d/done ]; then R=$d/run.txt; break; fi
