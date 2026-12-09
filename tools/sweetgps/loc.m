@@ -19,6 +19,8 @@
 
 #include "sweetgps.h"
 
+static CLLocation *loc_last_fed; /* the last fix handed to locationd (only compared, never logged) */
+
 int proc_listallpids(void *buffer, int buffersize);
 int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
@@ -137,12 +139,11 @@ loc_watch_start(void)
 		w_q = dispatch_queue_create("sweetgps.locwatch", DISPATCH_QUEUE_SERIAL);
 		SEL init = NSSelectorFromString(@"initWithEffectiveBundlePath:delegate:onQueue:");
 		CLLocationManager *m = [CLLocationManager alloc];
-		if ([m respondsToSelector:init]) {
-			w_mgr = ((id (*)(id, SEL, id, id, id))objc_msgSend)(m, init, bp, w_del, w_q);
-		} else {
+		if (![m respondsToSelector:init]) {
 			sg_log("locwatch: no initWithEffectiveBundlePath:delegate:onQueue:");
 			return;
 		}
+		w_mgr = ((id (*)(id, SEL, id, id, id))objc_msgSend)(m, init, bp, w_del, w_q);
 		w_mgr.desiredAccuracy = kCLLocationAccuracyBest;
 		[w_mgr startUpdatingLocation];
 		sg_log("locwatch: listening as %s", SG_LOC_BUNDLE);
@@ -168,6 +169,62 @@ loc_watch(int secs)
 	loc_watch_start();
 	sleep(secs);
 	loc_watch_stop();
+}
+
+@interface CLSimulationManager : NSObject
+@property (assign, nonatomic) uint8_t locationDeliveryBehavior;
+@property (assign, nonatomic) uint8_t locationRepeatBehavior;
+- (void)clearSimulatedLocations;
+- (void)startLocationSimulation;
+- (void)stopLocationSimulation;
+- (void)appendSimulatedLocation:(id)loc;
+- (void)flush;
+@end
+
+static CLSimulationManager *loc_sim;
+
+/*
+ * What iOS thinks of this phone's location hardware, and Location Services on/off.
+ * On the WP210, Settings > Privacy & Security has no Location Services row at all (user, 2026-12-09), so the
+ * switch cannot be turned on by hand. Settings hides rows whose MobileGestalt capability answers false, so the
+ * capability answers are logged; then Location Services is turned on through CoreLocation's private
+ * +[CLLocationManager setLocationServicesEnabled:] (what Settings and SpringBoard's toggles call; locationd checks
+ * an entitlement, see ent.plist).
+ */
+static void
+loc_mg_log(void)
+{
+	static const char *keys[] = { "location-services", "gps", "wifi", "magnetometer", "LocationServicesCapability",
+		"GPSCapability", "ProductType", "HardwareModel", "DeviceSupportsNavigation" };
+	void *h = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+	CFTypeRef (*mg)(CFStringRef, CFDictionaryRef) = h ? (CFTypeRef(*)(CFStringRef, CFDictionaryRef))dlsym(h, "MGCopyAnswer") : NULL;
+	if (mg == NULL) {
+		sg_log("loc: no MGCopyAnswer (%s)", dlerror());
+		return;
+	}
+	for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+		CFStringRef k = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+		CFTypeRef v = mg(k, NULL);
+		char buf[128] = "(no answer)";
+		if (v != NULL) {
+			CFStringRef d = CFGetTypeID(v) == CFStringGetTypeID() ? (CFStringRef)CFRetain(v) : CFCopyDescription(v);
+			CFStringGetCString(d, buf, sizeof buf, kCFStringEncodingUTF8);
+			CFRelease(d);
+			CFRelease(v);
+		}
+		sg_log("loc: MobileGestalt %s = %s", keys[i], buf);
+		CFRelease(k);
+	}
+}
+
+static int
+loc_app_status(NSString *bundle)
+{
+	SEL s = NSSelectorFromString(@"authorizationStatusForBundleIdentifier:");
+	if (![CLLocationManager respondsToSelector:s]) {
+		return -1;
+	}
+	return ((int (*)(id, SEL, id))objc_msgSend)([CLLocationManager class], s, bundle);
 }
 
 /*
