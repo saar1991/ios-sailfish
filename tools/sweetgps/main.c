@@ -37,6 +37,10 @@ static pthread_mutex_t nm_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---------------------------------------------------------------- options */
 static int opt_run = 300, opt_l5 = 0, opt_stop = 1, opt_agps_ret = -1, opt_capture = 1, opt_cal = 1;
+/* MT6685 crystal trim (CAPID, kernel 0315 "capid N"): the preloader loads a default 0x88 because it cannot
+ * read the modem's calibration; Android's modem then sets the calibrated value (this phone: 0x92 = 146).
+ * Without it the GPS clock is ~3.5 ppm off and the satellites are not found. "capid 0" in the conf skips it. */
+static int opt_capid = 146;
 static uint32_t opt_delete = 0;
 static struct { int drv; uint32_t off, size; uint64_t val; char str[128]; int is_str; } ovr[64];
 static int novr;
@@ -67,6 +71,7 @@ load_conf(void)
 		else if (!strcmp(a, "trace")) sg_trace_io = atoi(b);
 		else if (!strcmp(a, "capture")) opt_capture = atoi(b);
 		else if (!strcmp(a, "cal")) opt_cal = atoi(b);
+		else if (!strcmp(a, "capid")) opt_capid = atoi(b);
 		else if (!strcmp(a, "prop") && n == 3) sg_set_prop(b, c);
 		else if ((!strcmp(a, "init") || !strcmp(a, "drv") || !strcmp(a, "drvstr")) && n >= 3 && novr < 64) {
 			ovr[novr].drv = a[0] == 'd';
@@ -411,6 +416,14 @@ main(int argc, char **argv)
 	load_conf();
 	if (argc > 1) opt_run = atoi(argv[1]);
 	sg_log("sweetgps: libmnl %s, run %d s, L5 %s, delete %#x", lib, opt_run, opt_l5 ? "on" : "off", opt_delete);
+	if (opt_capid > 0 && opt_capid < 256) {
+		int cfd = open("/dev/sweetctl", O_WRONLY);
+		char cmd[32];
+		int n = snprintf(cmd, sizeof cmd, "capid %d\n", opt_capid);
+		ssize_t w = cfd >= 0 ? write(cfd, cmd, (size_t)n) : -1;
+		sg_log("capid: %d (%#x) -> /dev/sweetctl: %s", opt_capid, opt_capid, w == n ? "ok" : strerror(errno));
+		if (cfd >= 0) close(cfd);
+	}
 	nmea_f = fopen(SG_ROOT "/nmea.txt", "a");
 	dbg_f = fopen(SG_ROOT "/log/mnl-dbg.bin", "w");
 	if (opt_capture) {
