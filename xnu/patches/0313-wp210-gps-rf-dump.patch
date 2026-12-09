@@ -1,0 +1,234 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 16727ad..093cc5e 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -6744,6 +6744,129 @@ gp_adie_ckbuf(int on, int set)
+ 	printf("SWEET GPS: A-die 0xB18 (%s) %#x -> %#x (%s)\n", set ? "XO buffers" : "GPS bit 1", v, n, r == 0 ? "ok" : "SPI error");
+ }
+ 
++/*
++ * 0313: the GPS RF clock and front end, for the no-signal problem (sweetgps run 4: libmnl searched 13
++ * predicted satellites for 300 s, outdoors, with the right clock drift, time and position, and heard
++ * none). Logged at open (before power-on), after L1 on, and at the link thread's first stats line:
++ *  - MT6685 DCXO (SPMI slave 9): XO_RFCK1B (srclken-rc gps-ctl and bt-ctl) DCXO_EXTBUF7_CW0 0x7a0
++ *    (mode [1:0] 0 SW / 1 HW1 / 2 HW2 / 3 co-buffer, EN_M bit 2) and its RC voters XO_BUF_CTL6
++ *    0x558/0x559; XO_BBCK2 (wifi-ctl) EXTBUF2_CW0 0x79b, voters CTL1 0x54e/0x54f; the buffers'
++ *    enable status: auxout select 15 (DCXO_RGMON_CW1 0x7c3) -> RGMON_CW2_H 0x7b5 (bit 7 BBCK1,
++ *    6 BBCK2, 5 BBCK3, 4 BBCK4, 3 BBCK5, 2 RFCK1A, 1 RFCK1B, 0 RFCK1C), as clkbuf_dcxo_get_xo_en
++ *  - srclken-rc 0x1c00d000: config words 0x00-0x5c (M00..M13 SRCLKEN_CFG at 0x20 + 4 x subsys;
++ *    gps = 6, bt = 7, wifi = 8) and status 0x100-0x14c (M00_REQ_STA at 0x114)
++ *  - A-die TOP registers (RF-SPI, semaphore 12, top clock on around it): XO buffers 0xb00/0xb04/
++ *    0xb08/0xb18, the wt_slp GPS targets 0xa0c/0xafc (GPS_CK), 0xfc (RFBUF), 0xf8 (L5), dig top 0xa00,
++ *    and conninfra's PMIC-fault dump list (0x3c 0x90 0x94 0xa0 0x160 0xc8 0xa10)
++ *  - wt_slp (A-die clock/wake sequencer) 0x18003000-0x180030ac, 0x18003120-0x18003134, 0x18003200
++ * Experiments, "gpsx N" in /dev/sweetctl (bits, read at the next open):
++ *  1: XO_RFCK1B forced on in SW mode while /dev/gpsdl0 is open (restored at close)
++ *  2: L1 LNA pin forced on (GPIO16 mode 0, output high = pinctrl gps_l1_lna_enable) instead of DSP control
++ */
++volatile int wp210_gps_exp;
++static int gp_exp;                                          /* wp210_gps_exp at open */
++static uint32_t gp_xo_saved = 0xffffffffu;
++static vm_offset_t gp_rc;
++
++static void
++gp_rf_dump(const char *tag)
++{
++	char line[400] = "";
++	int o;
++#define GP_APP(...) do { if (o < (int)sizeof(line) - 1) { o += snprintf(line + o, sizeof(line) - (size_t)o, __VA_ARGS__); if (o > (int)sizeof(line) - 1) o = (int)sizeof(line) - 1; } } while (0)
++	static const uint32_t dcxo[] = { 0x7a0, 0x558, 0x559, 0x79b, 0x54e, 0x54f };
++	o = 0;
++	line[0] = 0;
++	for (int i = 0; i < (int)(sizeof(dcxo) / sizeof(dcxo[0])); i++) {
++		uint32_t x = 0xff;
++		int r = wp210_pmic_rd(9, dcxo[i], &x);
++		GP_APP(" %x=%s%x", dcxo[i], r ? "ERR" : "", x);
++	}
++	uint32_t sel = 0xff, aux_l = 0xff, aux_h = 0xff;
++	(void)wp210_pmic_rd(9, 0x7c3, &sel);
++	(void)wp210_pmic_wr(9, 0x7c3, (sel & ~0x7fu) | 15u);
++	(void)wp210_pmic_rd(9, 0x7b4, &aux_l);
++	(void)wp210_pmic_rd(9, 0x7b5, &aux_h);
++	printf("SWEET GPS: RF %s: MT6685%s; auxout(15) %x %x: RFCK1B %s, BBCK2 %s (sel was %#x)\n", tag, line, aux_l, aux_h,
++	    (aux_h & 2u) ? "ON" : "off", (aux_h & 0x40u) ? "on" : "off", sel);
++	if (gp_rc == 0) {
++		gp_rc = ml_io_map(0x1c00d000, 0x1000);
++	}
++	if (gp_rc != 0) {
++		o = 0;
++	line[0] = 0;
++		for (uint32_t a = 0x0; a <= 0x5c; a += 4) {
++			GP_APP(" %x", keys_rd(gp_rc, a));
++		}
++		printf("SWEET GPS: RF %s: srclken-rc cfg 0x00-0x5c:%s\n", tag, line);
++		o = 0;
++	line[0] = 0;
++		for (uint32_t a = 0x100; a <= 0x14c; a += 4) {
++			GP_APP(" %x", keys_rd(gp_rc, a));
++		}
++		printf("SWEET GPS: RF %s: srclken-rc sta 0x100-0x14c:%s\n", tag, line);
++	}
++	static const uint32_t adie[] = { 0x2c, 0xa00, 0xa0c, 0xafc, 0xfc, 0xf8, 0xb00, 0xb04, 0xb08, 0xb18, 0x3c, 0x90, 0x94,
++		                         0xa0, 0x160, 0xc8, 0xa10 };
++	o = 0;
++	line[0] = 0;
++	wf_adie_top_ck(1);
++	if (wf_sema_get(WF_SEMA_RFSPI) == 0) {
++		for (int i = 0; i < (int)(sizeof(adie) / sizeof(adie[0])); i++) {
++			uint32_t x = 0;
++			int r = wf_spi_top_rd(adie[i], &x);
++			GP_APP(" %x=%s%x", adie[i], r ? "ERR" : "", x);
++		}
++		wf_sema_put(WF_SEMA_RFSPI);
++	} else {
++		GP_APP(" (RF-SPI semaphore not taken)");
++	}
++	wf_adie_top_ck(0);
++	printf("SWEET GPS: RF %s: A-die%s\n", tag, line);
++	o = 0;
++	line[0] = 0;
++	for (uint32_t a = 0x18003000; a <= 0x180030ac; a += 4) {
++		uint32_t w = wf_rd(a);
++		if (w != 0) {
++			GP_APP(" %x=%x", a & 0xfffu, w);
++		}
++		if (o > 200) {
++			printf("SWEET GPS: RF %s: wt_slp%s\n", tag, line);
++			o = 0;
++	line[0] = 0;
++		}
++	}
++	for (uint32_t a = 0x18003120; a <= 0x18003134; a += 4) {
++		GP_APP(" %x=%x", a & 0xfffu, wf_rd(a));
++	}
++	GP_APP(" 200=%x", wf_rd(0x18003200));
++	printf("SWEET GPS: RF %s: wt_slp%s\n", tag, line);
++}
++#undef GP_APP
++
++/* "gpsx" bit 0: XO_RFCK1B on in SW mode (on = 1) or back to the saved value (on = 0) */
++static void
++gp_xo_force(int on)
++{
++	uint32_t v = 0;
++	if (on) {
++		if (wp210_pmic_rd(9, 0x7a0, &v) != 0) {
++			printf("SWEET GPS: XO_RFCK1B force: read failed\n");
++			return;
++		}
++		gp_xo_saved = v;
++		(void)wp210_pmic_wr(9, 0x7a0, (v & ~0x7u) | 0x4u);  /* mode 0 (SW), EN_M 1 */
++		delay(1000);                                        /* XO buffer settling */
++		(void)wp210_pmic_rd(9, 0x7a0, &v);
++		printf("SWEET GPS: XO_RFCK1B forced on (SW mode): 0x7a0 %#x -> %#x\n", gp_xo_saved, v);
++	} else if (gp_xo_saved != 0xffffffffu) {
++		(void)wp210_pmic_wr(9, 0x7a0, gp_xo_saved);
++		(void)wp210_pmic_rd(9, 0x7a0, &v);
++		printf("SWEET GPS: XO_RFCK1B restored: 0x7a0 %#x\n", v);
++		gp_xo_saved = 0xffffffffu;
++	}
++}
++
+ /* gps_dl_hw_gps_common_on */
+ static int
+ gp_common_on_steps(void)
+@@ -7029,7 +7152,12 @@ gp_lna(int dsp)
+ 	}
+ 	lck_mtx_lock(&wp210_gpio_lock);
+ 	uint32_t before = keys_rd(wp210_gpio, 0x320) & 0xfu;
+-	if (dsp) {
++	if (dsp && (gp_exp & 2)) {
++		/* 0313 "gpsx 2": pinctrl gps_l1_lna_enable (mode 0, output high) */
++		au_upd(wp210_gpio, 0x320, 0xfu, 0u);
++		au_upd(wp210_gpio, 0x100, 1u << 16, 1u << 16);      /* DOUT high */
++		au_upd(wp210_gpio, 0x000, 1u << 16, 1u << 16);      /* output */
++	} else if (dsp) {
+ 		au_upd(wp210_gpio, 0x320, 0xfu, 6u);
+ 	} else {
+ 		au_upd(wp210_gpio, 0x320, 0xfu, 0u);
+@@ -7038,7 +7166,9 @@ gp_lna(int dsp)
+ 	}
+ 	uint32_t after = keys_rd(wp210_gpio, 0x320) & 0xfu;
+ 	lck_mtx_unlock(&wp210_gpio_lock);
+-	printf("SWEET GPS: L1 LNA pin (GPIO 16) mode %u -> %u (%s)\n", before, after, dsp ? "DSP control" : "off, low");
++	printf("SWEET GPS: L1 LNA pin (GPIO 16) mode %u -> %u (%s; dir %u dout %u)\n", before, after,
++	    dsp ? ((gp_exp & 2) ? "forced on" : "DSP control") : "off, low",
++	    (keys_rd(wp210_gpio, 0x000) >> 16) & 1u, (keys_rd(wp210_gpio, 0x100) >> 16) & 1u);
+ }
+ 
+ static void
+@@ -7212,6 +7342,7 @@ static void
+ gp_link_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	uint64_t next_stat = 0, ten = 0;
++	int n_stat = 0;
+ 	nanoseconds_to_absolutetime(10ULL * NSEC_PER_SEC, &ten);
+ 	next_stat = mach_absolute_time() + ten;
+ 	lck_mtx_lock(&gp_lock);
+@@ -7224,7 +7355,10 @@ gp_link_thread(void *arg __unused, wait_result_t wr __unused)
+ 			printf("SWEET GPS: link: DSP %s; from the DSP %u bytes in %u bursts (%u ended by no-data, %u full); "
+ 			    "to it %u bytes in %u DMAs; %u mailbox flags; host rings rx %u tx %u\n", gp_dsp_name[gp_dsp], gp_b_rx,
+ 			    gp_n_rx, gp_n_nodata, gp_n_full, gp_b_tx, gp_n_tx, gp_n_mcub, gp_rx_w - gp_rx_r, gp_tx_w - gp_tx_r);
+-			next_stat = now + ten;
++			if (n_stat++ == 1) {
++				gp_rf_dump("running");                  /* 0313: 20 s in, searching */
++			}
++			next_stat = mach_absolute_time() + ten;
+ 		}
+ 		/* msleep drops gp_lock while waiting; write() and close() wake it early */
+ 		struct timespec ts = { 0, 1000000 };
+@@ -7265,11 +7399,18 @@ gpsdl_open(dev_t dev, int flags __unused, int devtype __unused, proc_t p __unuse
+ 		lck_mtx_unlock(&gp_lock);
+ 		return ENOMEM;
+ 	}
+-	printf("SWEET GPS: /dev/gpsdl0 open: L1 power on\n");
++	printf("SWEET GPS: /dev/gpsdl0 open: L1 power on (gpsx %d)\n", wp210_gps_exp);
++	gp_exp = wp210_gps_exp;
++	gp_rf_dump("before");
++	if (gp_exp & 1) {
++		gp_xo_force(1);
++	}
+ 	wf_gps_locked(3);
++	gp_rf_dump("L1 on");
+ 	if (!gp_common_on || !gp_l1_on || ((gp_rd(0x18c73024) & 8u) == 0)) {
+ 		printf("SWEET GPS: /dev/gpsdl0 open FAILED: GPS off again\n");
+ 		gp_off_steps();
++		gp_xo_force(0);
+ 		lck_mtx_unlock(&gp_lock);
+ 		return EIO;
+ 	}
+@@ -7315,6 +7456,7 @@ gp_close_locked(void)
+ 	    gp_dsp_name[gp_dsp], gp_b_rx, gp_n_rx, gp_b_tx, gp_n_tx, gp_n_mcub);
+ 	gp_dsp = GP_DSP_OFF;
+ 	gp_off_steps();
++	gp_xo_force(0);
+ 	wakeup(&gp_rx_w);
+ 	wakeup(&gp_tx_r);
+ 	selwakeup(&gp_rsel);
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 469d15c..7ffddae 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1884,6 +1884,7 @@ extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
+ extern volatile int wp210_rtc_write_req;       /* sweet_keys.c, 0304 */
+ extern volatile int wp210_fg_report_req;       /* sweet_keys.c, 0306 */
+ extern volatile int wp210_gps_req;             /* sweet_keys.c, 0310 */
++extern volatile int wp210_gps_exp;             /* sweet_keys.c, 0313 */
+ extern void sweet_iolog_set(const char *names);
+ 
+ /*
+@@ -2000,6 +2001,14 @@ sweet_ctl_write(struct uio *uio)
+ 		printf("SWEET CTL: gps %u requested (handled by the Wi-Fi thread)\n", arg);
+ 		return 0;
+ 	}
++	if (wl == 4 && strncmp(p, "gpsx", 4) == 0) {
++		/* "gpsx N" (0313): GPS RF experiments for the next /dev/gpsdl0 open, bits: 1 XO_RFCK1B forced on
++		 * (SW mode), 2 L1 LNA pin forced on instead of DSP control; 0 = as Android */
++		wp210_gps_exp = (int)arg;
++		printf("SWEET CTL: gpsx %u (next /dev/gpsdl0 open: XO_RFCK1B %s, LNA %s)\n", arg,
++		    (arg & 1) ? "forced on" : "as is", (arg & 2) ? "forced on" : "DSP control");
++		return 0;
++	}
+ 	if (wl == 6 && strncmp(p, "growfs", 6) == 0) {
+ 		/* "growfs" (0305): report; "growfs 1": grow / (HFS) up to the log area */
+ 		return sweet_growfs(arg);
