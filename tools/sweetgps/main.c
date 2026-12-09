@@ -36,7 +36,7 @@ static int gsv_inview;
 static pthread_mutex_t nm_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---------------------------------------------------------------- options */
-static int opt_run = 300, opt_l5 = 0, opt_stop = 1, opt_agps_ret = -1, opt_capture = 1;
+static int opt_run = 300, opt_l5 = 0, opt_stop = 1, opt_agps_ret = -1, opt_capture = 1, opt_cal = 1;
 static uint32_t opt_delete = 0;
 static struct { int drv; uint32_t off, size; uint64_t val; char str[128]; int is_str; } ovr[64];
 static int novr;
@@ -66,6 +66,7 @@ load_conf(void)
 		else if (!strcmp(a, "agps_ret")) opt_agps_ret = atoi(b);
 		else if (!strcmp(a, "trace")) sg_trace_io = atoi(b);
 		else if (!strcmp(a, "capture")) opt_capture = atoi(b);
+		else if (!strcmp(a, "cal")) opt_cal = atoi(b);
 		else if (!strcmp(a, "prop") && n == 3) sg_set_prop(b, c);
 		else if ((!strcmp(a, "init") || !strcmp(a, "drv") || !strcmp(a, "drvstr")) && n >= 3 && novr < 64) {
 			ovr[novr].drv = a[0] == 'd';
@@ -207,6 +208,61 @@ put16(uint8_t *b, uint32_t off, uint16_t v) { memcpy(b + off, &v, 2); }
 static void
 putstr(uint8_t *b, uint32_t off, uint32_t max, const char *s) { strncpy((char *)b + off, s, max - 1); }
 
+/*
+ * Clock calibration, read the way mnld's linux_gps_init does on Android:
+ *  - modem NVRAM /mnt/vendor/nvdata/md/NVRAM/CALIBRAT/ML4A_000: 16 bytes C0, C1, initU, lastU at
+ *    offset 160 (64 only for 0x6893/0x6855/0x6789) -> init_cfg 0x48..0x57. With zeros libmnl does
+ *    not know the co-clock crystal's offset and sweeps it: +36, -36, 0, +12, -12, +24, -24 ppm
+ *    ($INT1 in the debug log), one hypothesis per 20 s, each ended by MTK_PARAM_CMD_RESTART
+ *    (event 10, DSP reset).
+ *  - AP NVRAM /mnt/vendor/nvdata/APCFG/APRDEB/GPS, 52-byte record: char dsp_dev[20], u32
+ *    tcxo_hz @0x18, u32 tcxo_ppb @0x1c (16 bits used), u8 tcxo_type @0x20, u8 lna_mode @0x21,
+ *    C0..lastU @0x24 (used for 0x6570/0x6580 only). hz -> 0x1c, ppb -> 0x18 (0 -> 2000),
+ *    lna -> 0x28. The clock type stays 0xfe: mnld overrides it from gps_dl's clock flag (0x21).
+ * The copies live in SG_ROOT as ML4A_000 and GPS_NVRAM.
+ */
+static void
+load_cal(void)
+{
+	uint8_t b[52];
+	int f = open(SG_ROOT "/ML4A_000", O_RDONLY);
+	if (f >= 0) {
+		ssize_t n = pread(f, b, 16, 160);
+		close(f);
+		if (n == 16) {
+			memcpy(init_cfg + 0x48, b, 16);
+			uint32_t v[4];
+			memcpy(v, b, 16);
+			sg_log("cal: ML4A_000 @160: C0 %u (%#x), C1 %u (%#x), initU %u, lastU %u",
+			    v[0], v[0], v[1], v[1], v[2], v[3]);
+		} else {
+			sg_log("cal: ML4A_000: short read %zd", n);
+		}
+	} else {
+		sg_log("cal: no " SG_ROOT "/ML4A_000: C0/C1 0, libmnl sweeps the crystal offset");
+	}
+	f = open(SG_ROOT "/GPS_NVRAM", O_RDONLY);
+	if (f >= 0) {
+		ssize_t n = pread(f, b, sizeof b, 0);
+		close(f);
+		if (n == (ssize_t)sizeof b) {
+			uint32_t hz, ppb;
+			memcpy(&hz, b + 0x18, 4);
+			memcpy(&ppb, b + 0x1c, 4);
+			char dev[21];
+			memcpy(dev, b, 20);
+			dev[20] = 0;
+			for (int i = 0; dev[i]; i++) if (dev[i] < 32 || dev[i] > 126) dev[i] = '.';
+			sg_log("cal: GPS_NVRAM: dev \"%s\", tcxo %u Hz, %u ppb, type %#x, lna %u", dev, hz, ppb & 0xffff, b[0x20], b[0x21]);
+			if (hz) put32(init_cfg, 0x1c, hz);
+			put16(init_cfg, 0x18, (ppb & 0xffff) ? (uint16_t)ppb : 2000);
+			init_cfg[0x28] = b[0x21];
+		} else {
+			sg_log("cal: GPS_NVRAM: short read %zd", n);
+		}
+	}
+}
+
 static void
 build_configs(const uint8_t *cap, int fd)
 {
@@ -232,7 +288,8 @@ build_configs(const uint8_t *cap, int fd)
 		put32(init_cfg, 0x3c, key);
 	}
 	put32(init_cfg, 0x44, cap[0x8]);                        /* GNSSOPMode = capability +8 (10: GP+GL+GA+BD+NI) */
-	/* 0x48..0x57 C0/C1/initU/lastU: no NVRAM calibration file -> 0 */
+	/* 0x48..0x57 C0/C1/initU/lastU: from the NVRAM copies, else 0 (load_cal) */
+	if (opt_cal) load_cal();
 	put32(init_cfg, 0x58, 1);
 	init_cfg[0x5c] = 0;                                     /* PDN test */
 	put32(init_cfg, 0x60, 0);                               /* eLNA pin (ioctl 16 unsupported) */
