@@ -28,6 +28,7 @@ extern volatile unsigned long sg_n_read, sg_n_write, sg_b_read, sg_b_write;
 int loc_feed(double lat, double lon, double alt, double hacc, double vacc, double speed, double sacc, double course,
     double cacc, double when);
 void loc_stop(void);
+void loc_prepare(void);
 /* agps.c */
 void agps_download(int wait_s);
 void agps_inject(void);

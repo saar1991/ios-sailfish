@@ -490,6 +490,10 @@ main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	mkdir(SG_ROOT, 0755);
 	mkdir(SG_ROOT "/log", 0755);
+	if (argc > 1 && !strcmp(argv[1], "loc")) { /* only the Location Services check (loc.m), no GPS */
+		loc_prepare();
+		return 0;
+	}
 	mkdir(SG_ROOT "/etc", 0755);
 	mkdir(SG_ROOT "/sock", 0755);
 	const char *lib = argc > 2 ? argv[2] : SG_ROOT "/libmnl.so";
@@ -508,6 +512,9 @@ main(int argc, char **argv)
 		ssize_t w = cfd >= 0 ? write(cfd, cmd, (size_t)n) : -1;
 		sg_log("capid: %d (%#x) -> /dev/sweetctl: %s", opt_capid, opt_capid, w == n ? "ok" : strerror(errno));
 		if (cfd >= 0) close(cfd);
+	}
+	if (opt_loc) {
+		loc_prepare();
 	}
 	if (opt_agps) {
 		agps_download(opt_agps_wait);
