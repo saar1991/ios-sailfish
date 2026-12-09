@@ -10,8 +10,14 @@
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
 #include <dlfcn.h>
+#include <notify.h>
 #include <objc/message.h>
+#include <signal.h>
+#include <string.h>
 #include <unistd.h>
+
+int proc_listallpids(void *buffer, int buffersize);
+int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 #include "sweetgps.h"
 
@@ -71,6 +77,58 @@ loc_app_status(NSString *bundle)
 	return ((int (*)(id, SEL, id))objc_msgSend)([CLLocationManager class], s, bundle);
 }
 
+/*
+ * The master switch itself (locationd 20H392, read at 0x1001b33c8): CFPreferencesCopyValue("LocationServicesEnabledIn8.0",
+ * "com.apple.locationd", user "mobile", kCFPreferencesAnyHost) == kCFBooleanTrue, i.e. the key in
+ * /var/mobile/Library/Preferences/com.apple.locationd.plist (missing on this phone = off; Setup Assistant normally
+ * sets it). locationd caches it, so after writing it the daemon is told (com.apple.locationd/Prefs) and, if that is
+ * not enough, restarted (launchd starts it again on the next request).
+ */
+static int
+loc_pid(const char *path)
+{
+	static int pids[4096];
+	int n = proc_listallpids(pids, sizeof pids);
+	for (int i = 0; i < n && i < 4096; i++) {
+		char p[1024];
+		if (pids[i] > 0 && proc_pidpath(pids[i], p, sizeof p) > 0 && strcmp(p, path) == 0) {
+			return pids[i];
+		}
+	}
+	return -1;
+}
+
+static BOOL
+loc_pref_on(void)
+{
+	CFStringRef key = CFSTR("LocationServicesEnabledIn8.0"), dom = CFSTR("com.apple.locationd"), user = CFSTR("mobile");
+	CFPreferencesSetValue(key, kCFBooleanTrue, dom, user, kCFPreferencesAnyHost);
+	Boolean sync = CFPreferencesSynchronize(dom, user, kCFPreferencesAnyHost);
+	CFTypeRef v = CFPreferencesCopyValue(key, dom, user, kCFPreferencesAnyHost);
+	sg_log("loc: wrote %s = true for mobile: sync %s, reads back %s", "LocationServicesEnabledIn8.0", sync ? "ok" : "FAILED",
+	    v == kCFBooleanTrue ? "true" : v == NULL ? "nothing" : "something else");
+	if (v != NULL) {
+		CFRelease(v);
+	}
+	notify_post("com.apple.locationd/Prefs");
+	sleep(1);
+	if ([CLLocationManager locationServicesEnabled]) {
+		return YES;
+	}
+	int pid = loc_pid("/usr/libexec/locationd");
+	sg_log("loc: still off after the notification: restarting locationd (pid %d)", pid);
+	if (pid > 0) {
+		kill(pid, SIGTERM);
+		for (int i = 0; i < 30 && loc_pid("/usr/libexec/locationd") == pid; i++) {
+			usleep(100000);
+		}
+	}
+	sleep(2);
+	BOOL on = [CLLocationManager locationServicesEnabled];
+	sg_log("loc: locationd now pid %d, Location Services %s", loc_pid("/usr/libexec/locationd"), on ? "on" : "still off");
+	return on;
+}
+
 /* also "sweetgps loc": only this, no GPS */
 void
 loc_prepare(void)
@@ -90,6 +148,9 @@ loc_prepare(void)
 				sg_log("loc: setLocationServicesEnabled:YES -> Location Services %s", on ? "on" : "still off");
 			} else {
 				sg_log("loc: CLLocationManager has no setLocationServicesEnabled:");
+			}
+			if (!on) {
+				on = loc_pref_on();
 			}
 		}
 		/* CLAuthorizationStatus: 0 not asked yet, 1 restricted, 2 denied, 3 always, 4 while using */
