@@ -1,0 +1,935 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 1d01f0d..12972d4 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -6603,11 +6603,45 @@ wf_cfg_check(void)
+ #define GP_EMI_PA      0x7b900000u                         /* reserved memory "consys_gps_emi", 1 MiB */
+ volatile int wp210_gps_req;                                 /* set by /dev/sweetctl: N + 1 */
+ static vm_offset_t gp_gps, gp_tia;
+-static int gp_common_on, gp_l1_on;
++static int gp_common_on;
+ static LCK_GRP_DECLARE(gp_grp, "sweet_gps");
+-static LCK_MTX_DECLARE(gp_lock, &gp_grp);                  /* 0311: the GPS power steps and the data link */
+-static int gp_dev_open;
+-static struct selinfo gp_rsel, gp_wsel;                 /* 0312: select/poll/kqueue on /dev/gpsdl0 */                                     /* 0311: /dev/gpsdl0 is open */
++static LCK_MTX_DECLARE(gp_lock, &gp_grp);                  /* 0311: the GPS power steps and the data links */
++
++/*
++ * 0316: the two data links. gps_dl v050 (plat/v050/hw/inc, gps_dl_hw_usrt_apb.c, gps_dl_hw_gps.c,
++ * gps_dl_hw_dep_gps.c, gps_dl_linux_reserved_mem.h): L5 is L1's blocks at fixed offsets: USRT APB
++ * 0x18c73000 -> 0x18c83000, RGU 0x18c00014 -> 0x18c00214 (bit 0 ON, bit 5 SOFT_RST_B), sleep/power
++ * state 0x18c01020 -> 0x18c01024 (CS == 4 = on), DSP memories 0x18c00048.. -> 0x18c00248.., DMA
++ * channels 1/2 -> 3/4 (CON 0x128016/0x7801a -> 0x328016/0x27801a, 4-byte mode), EMI buffers
++ * tx_dma_buf[link] / rx_dma_buf[link] 12 KiB apart (8 KiB + 4 KiB padding): tx 0x50000/0x53000, rx
++ * 0x56000/0x59000; L5 also RGU_GPS_L5_MEM_PDN_DELAY_DUMMY_NUM (0x18c00360 [19:16]) = 0xc after the
++ * power ack; LNA pins (pinctrl gps_l1_lna / gps_l5_lna: mode 6 = DSP control) GPIO 16 / 17.
++ * The AON power state 0x18c73108 is shared (gps_dl_hw_gps_pwr_stat_ctrl).
++ */
++struct gp_link {
++	const char *name;
++	uint32_t usrt, rgu, ack, dma_a2d, dma_d2a, con_a2d, con_d2a, txb, rxb;
++	int gpio;                                          /* LNA pin */
++	unsigned emi_rx, emi_tx;                            /* gp_emi_req bits */
++	int on;                                             /* DSP powered */
++	int open;                                           /* open count */
++	int dsp, rx_dma, tx_dma;
++	uint8_t *rxr, *txr;                                 /* host rings */
++	uint32_t rx_r, rx_w, tx_r, tx_w, tx_dma_len;         /* free-running indices */
++	uint64_t tx_dma_at;
++	unsigned n_rx, n_tx, n_mcub, b_rx, b_tx, n_nodata, n_full, n_txto;
++	struct selinfo rsel, wsel;                          /* 0312: select/poll/kqueue */
++};
++static struct gp_link gp_lk[2] = {
++	{ .name = "L1", .usrt = 0x18c73000u, .rgu = 0x18c00014u, .ack = 0x18c01020u, .dma_a2d = 0x18c10100u,
++	  .dma_d2a = 0x18c10200u, .con_a2d = 0x00128016u, .con_d2a = 0x0007801au, .txb = 0x50000u, .rxb = 0x56000u,
++	  .gpio = 16, .emi_rx = 1u, .emi_tx = 2u },
++	{ .name = "L5", .usrt = 0x18c83000u, .rgu = 0x18c00214u, .ack = 0x18c01024u, .dma_a2d = 0x18c10300u,
++	  .dma_d2a = 0x18c10400u, .con_a2d = 0x00328016u, .con_d2a = 0x0027801au, .txb = 0x53000u, .rxb = 0x59000u,
++	  .gpio = 17, .emi_rx = 4u, .emi_tx = 8u },
++};
++#define GP_ANY_OPEN()  (gp_lk[0].open || gp_lk[1].open)
++#define GP_ANY_ON()    (gp_lk[0].on || gp_lk[1].on)
+ 
+ static uint32_t
+ gp_rd(uint32_t pa)
+@@ -7006,51 +7040,65 @@ gp_common_on_steps(void)
+ 	return 0;
+ }
+ 
+-/* gps_dl_hw_gps_dsp_ctrl(GPS_L1_DSP_ON) */
++/* gps_dl_hw_gps_dsp_ctrl(GPS_L1_DSP_ON / GPS_L5_DSP_ON) */
+ static int
+-gp_l1_on_steps(void)
++gp_dsp_on_steps(struct gp_link *lk)
+ {
+ 	uint32_t v = 0;
+ 	uint64_t t0, t1;
++	char what[48];
+ 
+ 	gp_field(0x18c73108, 3u, 0, 0);                         /* GPS_PWR_STAT 0 */
+ 	gp_field(0x18c73108, 1u << 3, 3, 0);                    /* FORCE_OSC_EN_ON 0 */
+ 	gp_field(0x18c73108, 1u << 4, 4, 1);                    /* DIS_HW_RST_CNT 1 */
+-	gp_field(0x18c00014, 1u, 0, 1);                         /* RGU_GPS_L1_ON */
+-	gp_field(0x18c00014, 1u << 5, 5, 1);                    /* RGU_GPS_L1_SOFT_RST_B */
+-	if (gp_step(gp_poll(0x18c01020, 0xfu, 0, 4, 1000, &v), "L1 DSP power ack (state 4)", 0x18c01020, v, 4)) {
++	gp_field(lk->rgu, 1u, 0, 1);                            /* RGU_GPS_Lx_ON */
++	gp_field(lk->rgu, 1u << 5, 5, 1);                       /* RGU_GPS_Lx_SOFT_RST_B */
++	snprintf(what, sizeof(what), "%s DSP power ack (state 4)", lk->name);
++	if (gp_step(gp_poll(lk->ack, 0xfu, 0, 4, 1000, &v), what, lk->ack, v, 4)) {
+ 		return -1;
+ 	}
++	if (lk == &gp_lk[1]) {
++		gp_field(0x18c00360, 0xfu << 16, 16, 0xc);          /* RGU_GPS_L5_MEM_PDN_DELAY_DUMMY_NUM */
++	}
+ 	delay(100);
+-	/* gps_dl_hw_usrt_ctrl(L1, on, DMA, 4-byte) */
+-	gp_field(0x18c73004, 1u << 3, 3, 0);                    /* BYTEN 0: 4-byte */
+-	gp_field(0x18c73004, 1u << 1, 1, 1);                    /* TX_EN */
+-	gp_field(0x18c73004, 1u, 0, 1);                         /* RX_EN */
+-	gp_field(0x18c73008, 1u, 0, 1);                         /* TXIEN */
+-	gp_field(0x18c73008, 1u << 1, 1, 1);                    /* NODAIEN */
+-	gp_field(0x18c73034, 0xffffu, 0, 0x4e);                 /* A2D1: MVCD speed-up, A-die >= MT6635 E2, 4-byte, TIA */
+-	gp_field(0x18c73020, 1u << 3, 3, 1);                    /* A2DF3 */
++	/* gps_dl_hw_usrt_ctrl(link, on, DMA, 4-byte) */
++	gp_field(lk->usrt + 0x04, 1u << 3, 3, 0);               /* BYTEN 0: 4-byte */
++	gp_field(lk->usrt + 0x04, 1u << 1, 1, 1);               /* TX_EN */
++	gp_field(lk->usrt + 0x04, 1u, 0, 1);                    /* RX_EN */
++	gp_field(lk->usrt + 0x08, 1u, 0, 1);                    /* TXIEN */
++	gp_field(lk->usrt + 0x08, 1u << 1, 1, 1);               /* NODAIEN */
++	gp_field(lk->usrt + 0x34, 0xffffu, 0, 0x4e);            /* A2D1: MVCD speed-up, A-die >= MT6635 E2, 4-byte, TIA */
++	gp_field(lk->usrt + 0x20, 1u << 3, 3, 1);               /* A2DF3 */
+ 	t0 = mach_absolute_time();
+-	int r = gp_poll(0x18c73024, 1u << 3, 3, 1, 200000, &v); /* the driver waits 1 ms; up to 200 ms here */
++	int r = gp_poll(lk->usrt + 0x24, 1u << 3, 3, 1, 200000, &v); /* the driver waits 1 ms; up to 200 ms here */
+ 	t1 = mach_absolute_time();
+ 	uint64_t ns = 0;
+ 	absolutetime_to_nanoseconds(t1 - t0, &ns);
+-	printf("SWEET GPS: L1 DSP ROM %s after %llu us (D2AF %#x)\n", r == 0 ? "OKAY (D2AF3 set)" : "did NOT answer", ns / 1000ULL,
+-	    gp_rd(0x18c73024));
+-	gp_dump_gps("GPS after L1 on");
++	printf("SWEET GPS: %s DSP ROM %s after %llu us (D2AF %#x)\n", lk->name, r == 0 ? "OKAY (D2AF3 set)" : "did NOT answer",
++	    ns / 1000ULL, gp_rd(lk->usrt + 0x24));
++	if (lk == &gp_lk[0]) {
++		gp_dump_gps("GPS after L1 on");
++	} else {
++		static const uint32_t r5[] = { 0x18c73108, 0x18c00214, 0x18c01024, 0x18c00360, 0x18c83004, 0x18c83008, 0x18c8300c,
++			                       0x18c83020, 0x18c83024, 0x18c83034 };
++		gp_dump("GPS after L5 on", r5, (int)(sizeof(r5) / sizeof(r5[0])));
++	}
+ 	return r;
+ }
+ 
+-/* gps_dl_hw_gps_dsp_ctrl(GPS_L1_DSP_OFF) and gps_dl_hw_gps_common_off */
++/* gps_dl_hw_gps_dsp_ctrl(GPS_Lx_DSP_OFF): USRT off, power state, DSP memories powered down, reset, off */
+ static void
+-gp_off_steps(void)
++gp_dsp_off_steps(struct gp_link *lk)
+ {
+-	if (gp_l1_on) {
+-		gp_field(0x18c73004, 3u, 0, 0);                     /* TX_EN, RX_EN off */
+-		gp_field(0x18c73008, 3u, 0, 0);                     /* TXIEN, NODAIEN off */
+-		gp_field(0x18c73108, 3u, 0, 0);
+-		gp_field(0x18c73108, 1u << 3, 3, 0);
+-		gp_field(0x18c73108, 1u << 4, 4, 0);                /* DIS_HW_RST_CNT 0 */
++	if (!lk->on) {
++		return;
++	}
++	gp_field(lk->usrt + 0x04, 3u, 0, 0);                    /* TX_EN, RX_EN off */
++	gp_field(lk->usrt + 0x08, 3u, 0, 0);                    /* TXIEN, NODAIEN off */
++	gp_field(0x18c73108, 3u, 0, 0);
++	gp_field(0x18c73108, 1u << 3, 3, 0);
++	gp_field(0x18c73108, 1u << 4, 4, 0);                    /* DIS_HW_RST_CNT 0 */
++	if (lk == &gp_lk[0]) {
+ 		gp_field(0x18c00048, 0x3fffu, 0, 0x3fff);           /* DSP memories: hardware power-down on */
+ 		gp_field(0x18c0004c, 0x3fffu, 0, 0);
+ 		gp_field(0x18c00050, 0xfu, 0, 0xf);
+@@ -7059,11 +7107,24 @@ gp_off_steps(void)
+ 		gp_field(0x18c00190, 0x1fu, 0, 0x1f);
+ 		gp_wr(0x18c0005c, 0);
+ 		gp_field(0x18c00194, 0x1fu, 0, 0);
+-		gp_field(0x18c00014, 1u << 5, 5, 0);                /* reset */
+-		gp_field(0x18c00014, 1u, 0, 0);                     /* L1 off */
+-		gp_l1_on = 0;
+-		printf("SWEET GPS: L1 DSP off\n");
++	} else {
++		gp_field(0x18c00248, 0x3ffu, 0, 0x3ff);             /* PRAM PDN */
++		gp_field(0x18c0024c, 0x3ffu, 0, 0);                 /* PRAM SLP */
++		gp_field(0x18c00250, 0xfu, 0, 0xf);                 /* XRAM PDN */
++		gp_field(0x18c00254, 0xfu, 0, 0);                   /* XRAM SLP */
++		gp_field(0x18c00258, 0x3ffu, 0, 0x3ff);             /* YRAM PDN */
++		gp_field(0x18c0025c, 0x3ffu, 0, 0);                 /* YRAM SLP */
+ 	}
++	gp_field(lk->rgu, 1u << 5, 5, 0);                       /* reset */
++	gp_field(lk->rgu, 1u, 0, 0);                            /* off */
++	lk->on = 0;
++	printf("SWEET GPS: %s DSP off\n", lk->name);
++}
++
++/* gps_dl_hw_gps_common_off */
++static void
++gp_common_off_steps(void)
++{
+ 	if (gp_common_on) {
+ 		uint32_t v = 0;
+ 		gp_adie_ckbuf(0, 0);
+@@ -7090,14 +7151,23 @@ gp_off_steps(void)
+ 	gp_dump_conn("conninfra after GPS off");
+ }
+ 
++/* both DSPs off, then GPS common off */
++static void
++gp_off_steps(void)
++{
++	gp_dsp_off_steps(&gp_lk[0]);
++	gp_dsp_off_steps(&gp_lk[1]);
++	gp_common_off_steps();
++}
++
+ static void wf_gps_locked(int n);
+ 
+ static void
+ wf_gps(int n)
+ {
+ 	lck_mtx_lock(&gp_lock);
+-	if (gp_dev_open) {
+-		printf("SWEET GPS: 'gps %d' refused: /dev/gpsdl0 is open\n", n);
++	if (GP_ANY_OPEN()) {
++		printf("SWEET GPS: 'gps %d' refused: /dev/gpsdl0 or gpsdl1 is open\n", n);
+ 	} else {
+ 		wf_gps_locked(n);
+ 	}
+@@ -7107,7 +7177,8 @@ wf_gps(int n)
+ static void
+ wf_gps_locked(int n)
+ {
+-	printf("SWEET GPS: 'gps %d' (common %s, L1 %s)\n", n, gp_common_on ? "on" : "off", gp_l1_on ? "on" : "off");
++	printf("SWEET GPS: 'gps %d' (common %s, L1 %s, L5 %s)\n", n, gp_common_on ? "on" : "off", gp_lk[0].on ? "on" : "off",
++	    gp_lk[1].on ? "on" : "off");
+ 	if (gp_gps == 0) {
+ 		gp_gps = ml_io_map(GP_PA, GP_SIZE);
+ 		gp_tia = ml_io_map(GP_TIA_PA, 0x1000);
+@@ -7122,8 +7193,8 @@ wf_gps_locked(int n)
+ 		gp_off_steps();
+ 		return;
+ 	}
+-	if (n != 2 && n != 3) {
+-		printf("SWEET GPS: unknown step %d (0 off, 1 read, 2 common on, 3 + L1 DSP)\n", n);
++	if (n != 2 && n != 3 && n != 4) {
++		printf("SWEET GPS: unknown step %d (0 off, 1 read, 2 common on, 3 + L1 DSP, 4 + L5 DSP)\n", n);
+ 		return;
+ 	}
+ 	gp_dump_conn("conninfra before");
+@@ -7140,9 +7211,9 @@ wf_gps_locked(int n)
+ 		gp_common_on = 1;
+ 		printf("SWEET GPS: GPS common ON\n");
+ 	}
+-	if (n == 3 && !gp_l1_on) {
+-		gp_l1_on = 1;                                       /* also when it fails: 'gps 0' cleans up */
+-		(void)gp_l1_on_steps();
++	if (n >= 3 && !gp_lk[n - 3].on) {
++		gp_lk[n - 3].on = 1;                                /* also when it fails: 'gps 0' / close cleans up */
++		(void)gp_dsp_on_steps(&gp_lk[n - 3]);
+ 	}
+ 	gp_field(0x180601ac, 1u, 0, 0);                         /* the driver drops its wake-up after each step */
+ 	sweet_log_kick();
+@@ -7170,11 +7241,11 @@ wf_gps_locked(int n)
+  *          11 clock flag -> 0x21 (26 MHz co-TMS), 20 -> -EINVAL,
+  *          anything else -> -EFAULT, as gps_each_device_ioctl_inner
+  *   0312:  writes padded with zeros to 4 bytes (4-byte DMA mode), select/poll/kqueue (d_select)
++ *   0316:  /dev/gpsdl1, the L5 link (minor 1), the same way with the L5 blocks (struct gp_link): GPS
++ *          common on with the first link, off after the last close; one polling thread for both
+  */
+ #define GP_EMI_SIZE      0x100000u
+ #define GP_BUS_EMI       0x78000000u
+-#define GP_TXB_OFF       0x50000u
+-#define GP_RXB_OFF       0x56000u
+ #define GP_DMA_BUF       0x2000u                            /* GPS_DL_TX_BUF_SIZE / GPS_DL_RX_BUF_SIZE */
+ #define GP_RING          0x10000u
+ #define GP_IO_MAX        2048u                              /* GPS_DATA_PATH_BUF_MAX */
+@@ -7188,12 +7259,7 @@ struct gpsdl_xioc {
+ enum { GP_DSP_OFF, GP_DSP_TURNED_ON, GP_DSP_RESET_DONE, GP_DSP_WORKING };
+ static const char *const gp_dsp_name[] = { "off", "turned on", "reset done", "working" };
+ static vm_offset_t gp_emi;
+-static uint8_t *gp_rxr, *gp_txr;                            /* host rings */
+-static uint32_t gp_rx_r, gp_rx_w, gp_tx_r, gp_tx_w;          /* free-running indices */
+-static int gp_dsp, gp_rx_dma, gp_tx_dma, gp_thread_on, gp_emi_users, gp_dev_major = -1, gp_dev_tried;
+-static uint32_t gp_tx_dma_len;
+-static uint64_t gp_tx_dma_at;
+-static unsigned gp_n_rx, gp_n_tx, gp_n_mcub, gp_b_rx, gp_b_tx, gp_n_nodata, gp_n_full, gp_n_txto;
++static int gp_thread_on, gp_emi_users, gp_dev_major = -1, gp_dev_tried;
+ 
+ static uint32_t
+ gp_bus(uint32_t off)
+@@ -7201,7 +7267,7 @@ gp_bus(uint32_t off)
+ 	return GP_BUS_EMI + off;
+ }
+ 
+-/* gps_dl_hal_emi_usage_claim: bit 0 RX, bit 1 TX; EMI_REQ_GPS while anyone uses it, released as 1 then 0 */
++/* gps_dl_hal_emi_usage_claim: one bit per link and direction; EMI_REQ_GPS while anyone uses it, released as 1 then 0 */
+ static void
+ gp_emi_req(unsigned bit, int on)
+ {
+@@ -7215,36 +7281,38 @@ gp_emi_req(unsigned bit, int on)
+ 	}
+ }
+ 
+-/* L1 LNA (pinctrl gps_l1_lna_*): 1 = DSP control (GPIO 16 mode 6), 0 = GPIO output low */
++/* LNA (pinctrl gps_l1_lna_* / gps_l5_lna_*): 1 = DSP control (mode 6), 0 = GPIO output low */
+ static void
+-gp_lna(int dsp)
++gp_lna(struct gp_link *lk, int dsp)
+ {
++	uint32_t pin = (uint32_t)lk->gpio, mreg = 0x300u + (pin / 8u) * 0x10u, sh = (pin % 8u) * 4u;
++	uint32_t dreg = (pin / 32u) * 0x10u, bit = 1u << (pin % 32u);
+ 	if (wp210_gpio == 0) {
+ 		wp210_gpio = ml_io_map(WP210_GPIO_PA, 0x1000);
+ 	}
+ 	lck_mtx_lock(&wp210_gpio_lock);
+-	uint32_t before = keys_rd(wp210_gpio, 0x320) & 0xfu;
++	uint32_t before = (keys_rd(wp210_gpio, mreg) >> sh) & 0xfu;
+ 	if (dsp && (gp_exp & 2)) {
+-		/* 0313 "gpsx 2": pinctrl gps_l1_lna_enable (mode 0, output high) */
+-		au_upd(wp210_gpio, 0x320, 0xfu, 0u);
+-		au_upd(wp210_gpio, 0x100, 1u << 16, 1u << 16);      /* DOUT high */
+-		au_upd(wp210_gpio, 0x000, 1u << 16, 1u << 16);      /* output */
++		/* 0313 "gpsx 2": pinctrl gps_lx_lna_enable (mode 0, output high) */
++		au_upd(wp210_gpio, mreg, 0xfu << sh, 0u);
++		au_upd(wp210_gpio, 0x100u + dreg, bit, bit);        /* DOUT high */
++		au_upd(wp210_gpio, 0x000u + dreg, bit, bit);        /* output */
+ 	} else if (dsp) {
+-		au_upd(wp210_gpio, 0x320, 0xfu, 6u);
++		au_upd(wp210_gpio, mreg, 0xfu << sh, 6u << sh);
+ 	} else {
+-		au_upd(wp210_gpio, 0x320, 0xfu, 0u);
+-		au_upd(wp210_gpio, 0x100, 1u << 16, 0);             /* DOUT low */
+-		au_upd(wp210_gpio, 0x000, 1u << 16, 1u << 16);      /* output */
++		au_upd(wp210_gpio, mreg, 0xfu << sh, 0u);
++		au_upd(wp210_gpio, 0x100u + dreg, bit, 0);          /* DOUT low */
++		au_upd(wp210_gpio, 0x000u + dreg, bit, bit);        /* output */
+ 	}
+-	uint32_t after = keys_rd(wp210_gpio, 0x320) & 0xfu;
++	uint32_t after = (keys_rd(wp210_gpio, mreg) >> sh) & 0xfu;
+ 	lck_mtx_unlock(&wp210_gpio_lock);
+-	printf("SWEET GPS: L1 LNA pin (GPIO 16) mode %u -> %u (%s; dir %u dout %u)\n", before, after,
++	printf("SWEET GPS: %s LNA pin (GPIO %u) mode %u -> %u (%s; dir %u dout %u)\n", lk->name, pin, before, after,
+ 	    dsp ? ((gp_exp & 2) ? "forced on" : "DSP control") : "off, low",
+-	    (keys_rd(wp210_gpio, 0x000) >> 16) & 1u, (keys_rd(wp210_gpio, 0x100) >> 16) & 1u);
++	    (keys_rd(wp210_gpio, 0x000u + dreg) & bit) ? 1u : 0u, (keys_rd(wp210_gpio, 0x100u + dreg) & bit) ? 1u : 0u);
+ }
+ 
+ static void
+-gp_hex(const char *tag, const uint8_t *b, uint32_t n)
++gp_hex(struct gp_link *lk, const char *tag, const uint8_t *b, uint32_t n)
+ {
+ 	char line[100];
+ 	int o = 0;
+@@ -7252,11 +7320,11 @@ gp_hex(const char *tag, const uint8_t *b, uint32_t n)
+ 		o += snprintf(line + o, sizeof(line) - (size_t)o, "%02x", b[i]);
+ 	}
+ 	line[o] = 0;
+-	printf("SWEET GPS: %s %u bytes: %s%s\n", tag, n, line, n > 24 ? "..." : "");
++	printf("SWEET GPS: %s %s %u bytes: %s%s\n", lk->name, tag, n, line, n > 24 ? "..." : "");
+ }
+ 
+ static void
+-gp_dma_stop(uint32_t base)                                  /* base 0x18c10100 (A2D) / 0x18c10200 (D2A) */
++gp_dma_stop(uint32_t base)                                  /* base: DMA channel 1-4 at 0x18c10100 + 0x100 x (n - 1) */
+ {
+ 	gp_field(base + 0x18, 1u << 15, 15, 0);                  /* START_STR */
+ 	gp_field(base + 0x20, 1u << 15, 15, 1);                  /* ACKINT */
+@@ -7275,116 +7343,116 @@ gp_dma_start(uint32_t base, uint32_t con, uint32_t off, uint32_t words)
+ 
+ /* gps_dl_hal_mcub_flag_handler */
+ static void
+-gp_mcub(void)
++gp_mcub(struct gp_link *lk)
+ {
+ 	for (int i = 0; i < 4; i++) {
+-		uint32_t f = gp_rd(0x18c73024), d0 = gp_rd(0x18c73050) & 0xffffu, d1 = gp_rd(0x18c73054) & 0xffffu;
++		uint32_t f = gp_rd(lk->usrt + 0x24), d0 = gp_rd(lk->usrt + 0x50) & 0xffffu, d1 = gp_rd(lk->usrt + 0x54) & 0xffffu;
+ 		if (f == 0) {
+ 			return;
+ 		}
+-		gp_wr(0x18c73024, f);                                /* clear before handling */
+-		int before = gp_dsp;
++		gp_wr(lk->usrt + 0x24, f);                           /* clear before handling */
++		int before = lk->dsp;
+ 		if (f == 0xdeadfeedu) {
+-			printf("SWEET GPS: d2a 0xdeadfeed: connsys trouble\n");
++			printf("SWEET GPS: %s d2a 0xdeadfeed: connsys trouble\n", lk->name);
+ 			return;
+ 		}
+-		if ((f & 8u) && (gp_dsp == GP_DSP_TURNED_ON || gp_dsp == GP_DSP_WORKING)) {
+-			gp_dsp = GP_DSP_RESET_DONE;                      /* ready to write */
++		if ((f & 8u) && (lk->dsp == GP_DSP_TURNED_ON || lk->dsp == GP_DSP_WORKING)) {
++			lk->dsp = GP_DSP_RESET_DONE;                     /* ready to write */
+ 		}
+ 		if (f & 1u) {
+ 			if (d1 == 0xdeadu || d1 == 0xbeefu) {
+-				printf("SWEET GPS: d2a RAM code ready with d1 %#x: DSP error\n", d1);
+-			} else if (gp_dsp == GP_DSP_RESET_DONE) {
+-				gp_dsp = GP_DSP_WORKING;
++				printf("SWEET GPS: %s d2a RAM code ready with d1 %#x: DSP error\n", lk->name, d1);
++			} else if (lk->dsp == GP_DSP_RESET_DONE) {
++				lk->dsp = GP_DSP_WORKING;
+ 			}
+ 		}
+-		gp_n_mcub++;
+-		if (gp_n_mcub <= 24 || gp_dsp != before) {
+-			printf("SWEET GPS: d2a flag %#x d0 %#x d1 %#x: DSP %s%s%s\n", f, d0, d1, gp_dsp_name[before],
+-			    gp_dsp != before ? " -> " : "", gp_dsp != before ? gp_dsp_name[gp_dsp] : "");
++		lk->n_mcub++;
++		if (lk->n_mcub <= 24 || lk->dsp != before) {
++			printf("SWEET GPS: %s d2a flag %#x d0 %#x d1 %#x: DSP %s%s%s\n", lk->name, f, d0, d1, gp_dsp_name[before],
++			    lk->dsp != before ? " -> " : "", lk->dsp != before ? gp_dsp_name[lk->dsp] : "");
+ 		}
+ 	}
+ }
+ 
+ static void
+-gp_rx_service(void)
++gp_rx_service(struct gp_link *lk)
+ {
+-	uint32_t sta = gp_rd(0x18c7300c);
+-	if (gp_rx_dma) {
+-		int full = (int)((gp_rd(0x18c1021c) >> 15) & 1u), nodata = (int)((sta >> 1) & 1u);
++	uint32_t sta = gp_rd(lk->usrt + 0x0c);
++	if (lk->rx_dma) {
++		int full = (int)((gp_rd(lk->dma_d2a + 0x1c) >> 15) & 1u), nodata = (int)((sta >> 1) & 1u);
+ 		if (!full && !nodata) {
+ 			return;
+ 		}
+ 		uint32_t got = GP_DMA_BUF;
+ 		if (!full) {
+-			uint32_t left = (gp_rd(0x18c10224) & 0xffffu) * 4u;
++			uint32_t left = (gp_rd(lk->dma_d2a + 0x24) & 0xffffu) * 4u;
+ 			got = left <= GP_DMA_BUF ? GP_DMA_BUF - left : 0;
+ 		}
+-		gp_dma_stop(0x18c10200);
++		gp_dma_stop(lk->dma_d2a);
+ 		if (nodata) {
+-			gp_field(0x18c7300c, 2u, 1, 1);                  /* clear "no data" */
+-			gp_n_nodata++;
++			gp_field(lk->usrt + 0x0c, 2u, 1, 1);              /* clear "no data" */
++			lk->n_nodata++;
+ 		} else {
+-			gp_n_full++;
++			lk->n_full++;
+ 		}
+-		uint32_t room = GP_RING - (gp_rx_w - gp_rx_r);
++		uint32_t room = GP_RING - (lk->rx_w - lk->rx_r);
+ 		if (got > room) {
+-			printf("SWEET GPS: RX ring full: %u bytes dropped\n", got - room);
++			printf("SWEET GPS: %s RX ring full: %u bytes dropped\n", lk->name, got - room);
+ 			got = room;
+ 		}
+ 		for (uint32_t i = 0; i < got; i++) {
+-			gp_rxr[(gp_rx_w + i) % GP_RING] = *(volatile uint8_t *)(gp_emi + GP_RXB_OFF + i);
++			lk->rxr[(lk->rx_w + i) % GP_RING] = *(volatile uint8_t *)(gp_emi + lk->rxb + i);
+ 		}
+-		if (gp_n_rx < 12) {
++		if (lk->n_rx < 12) {
+ 			uint8_t peek[24];
+ 			for (uint32_t i = 0; i < got && i < sizeof(peek); i++) {
+-				peek[i] = gp_rxr[(gp_rx_w + i) % GP_RING];
++				peek[i] = lk->rxr[(lk->rx_w + i) % GP_RING];
+ 			}
+-			gp_hex(full ? "RX (buffer full)" : "RX", peek, got);
++			gp_hex(lk, full ? "RX (buffer full)" : "RX", peek, got);
+ 		}
+-		gp_rx_w += got;
+-		gp_b_rx += got;
+-		gp_n_rx++;
+-		gp_rx_dma = 0;
+-		gp_emi_req(1u, 0);
+-		wakeup(&gp_rx_w);
+-		selwakeup(&gp_rsel);
+-		sta = gp_rd(0x18c7300c);
++		lk->rx_w += got;
++		lk->b_rx += got;
++		lk->n_rx++;
++		lk->rx_dma = 0;
++		gp_emi_req(lk->emi_rx, 0);
++		wakeup(&lk->rx_w);
++		selwakeup(&lk->rsel);
++		sta = gp_rd(lk->usrt + 0x0c);
+ 	}
+-	if (!gp_rx_dma && ((sta >> 3) & 1u) && GP_RING - (gp_rx_w - gp_rx_r) >= GP_DMA_BUF) {
+-		gp_emi_req(1u, 1);
+-		gp_dma_start(0x18c10200, 0x0007801au, GP_RXB_OFF, GP_DMA_BUF / 4);
+-		gp_rx_dma = 1;
++	if (!lk->rx_dma && ((sta >> 3) & 1u) && GP_RING - (lk->rx_w - lk->rx_r) >= GP_DMA_BUF) {
++		gp_emi_req(lk->emi_rx, 1);
++		gp_dma_start(lk->dma_d2a, lk->con_d2a, lk->rxb, GP_DMA_BUF / 4);
++		lk->rx_dma = 1;
+ 	}
+ }
+ 
+ static void
+-gp_tx_service(void)
++gp_tx_service(struct gp_link *lk)
+ {
+-	if (gp_tx_dma) {
+-		if (((gp_rd(0x18c1011c) >> 15) & 1u) == 0) {
++	if (lk->tx_dma) {
++		if (((gp_rd(lk->dma_a2d + 0x1c) >> 15) & 1u) == 0) {
+ 			uint64_t two_s = 0;
+ 			nanoseconds_to_absolutetime(2ULL * NSEC_PER_SEC, &two_s);
+-			if (mach_absolute_time() - gp_tx_dma_at > two_s && gp_n_txto < 3) {
+-				gp_n_txto++;
+-				gp_tx_dma_at = mach_absolute_time();
+-				printf("SWEET GPS: TX DMA of %u bytes not done yet (RLCT %u, DSP %s)\n", gp_tx_dma_len,
+-				    gp_rd(0x18c10124) & 0xffffu, gp_dsp_name[gp_dsp]);
++			if (mach_absolute_time() - lk->tx_dma_at > two_s && lk->n_txto < 3) {
++				lk->n_txto++;
++				lk->tx_dma_at = mach_absolute_time();
++				printf("SWEET GPS: %s TX DMA of %u bytes not done yet (RLCT %u, DSP %s)\n", lk->name, lk->tx_dma_len,
++				    gp_rd(lk->dma_a2d + 0x24) & 0xffffu, gp_dsp_name[lk->dsp]);
+ 			}
+ 			return;
+ 		}
+-		gp_dma_stop(0x18c10100);
+-		gp_tx_r += gp_tx_dma_len;
+-		gp_b_tx += gp_tx_dma_len;
+-		gp_tx_dma = 0;
+-		gp_emi_req(2u, 0);
+-		wakeup(&gp_tx_r);
+-		selwakeup(&gp_wsel);
++		gp_dma_stop(lk->dma_a2d);
++		lk->tx_r += lk->tx_dma_len;
++		lk->b_tx += lk->tx_dma_len;
++		lk->tx_dma = 0;
++		gp_emi_req(lk->emi_tx, 0);
++		wakeup(&lk->tx_r);
++		selwakeup(&lk->wsel);
+ 	}
+-	if (gp_dsp < GP_DSP_RESET_DONE) {
++	if (lk->dsp < GP_DSP_RESET_DONE) {
+ 		return;
+ 	}
+-	uint32_t n = (gp_tx_w - gp_tx_r) & ~3u;
++	uint32_t n = (lk->tx_w - lk->tx_r) & ~3u;
+ 	if (n == 0) {
+ 		return;
+ 	}
+@@ -7392,22 +7460,22 @@ gp_tx_service(void)
+ 		n = GP_DMA_BUF;
+ 	}
+ 	for (uint32_t i = 0; i < n; i++) {
+-		*(volatile uint8_t *)(gp_emi + GP_TXB_OFF + i) = gp_txr[(gp_tx_r + i) % GP_RING];
++		*(volatile uint8_t *)(gp_emi + lk->txb + i) = lk->txr[(lk->tx_r + i) % GP_RING];
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	if (gp_n_tx < 12) {
++	if (lk->n_tx < 12) {
+ 		uint8_t peek[24];
+ 		for (uint32_t i = 0; i < n && i < sizeof(peek); i++) {
+-			peek[i] = gp_txr[(gp_tx_r + i) % GP_RING];
++			peek[i] = lk->txr[(lk->tx_r + i) % GP_RING];
+ 		}
+-		gp_hex("TX", peek, n);
++		gp_hex(lk, "TX", peek, n);
+ 	}
+-	gp_n_tx++;
+-	gp_emi_req(2u, 1);
+-	gp_dma_start(0x18c10100, 0x00128016u, GP_TXB_OFF, n / 4);
+-	gp_tx_dma = 1;
+-	gp_tx_dma_len = n;
+-	gp_tx_dma_at = mach_absolute_time();
++	lk->n_tx++;
++	gp_emi_req(lk->emi_tx, 1);
++	gp_dma_start(lk->dma_a2d, lk->con_a2d, lk->txb, n / 4);
++	lk->tx_dma = 1;
++	lk->tx_dma_len = n;
++	lk->tx_dma_at = mach_absolute_time();
+ }
+ 
+ static void
+@@ -7418,15 +7486,28 @@ gp_link_thread(void *arg __unused, wait_result_t wr __unused)
+ 	nanoseconds_to_absolutetime(10ULL * NSEC_PER_SEC, &ten);
+ 	next_stat = mach_absolute_time() + ten;
+ 	lck_mtx_lock(&gp_lock);
+-	while (gp_dev_open) {
+-		gp_mcub();
+-		gp_rx_service();
+-		gp_tx_service();
++	while (GP_ANY_OPEN()) {
++		for (int l = 0; l < 2; l++) {
++			struct gp_link *lk = &gp_lk[l];
++			if (!lk->open) {
++				continue;
++			}
++			gp_mcub(lk);
++			gp_rx_service(lk);
++			gp_tx_service(lk);
++		}
+ 		uint64_t now = mach_absolute_time();
+ 		if (now >= next_stat) {
+-			printf("SWEET GPS: link: DSP %s; from the DSP %u bytes in %u bursts (%u ended by no-data, %u full); "
+-			    "to it %u bytes in %u DMAs; %u mailbox flags; host rings rx %u tx %u\n", gp_dsp_name[gp_dsp], gp_b_rx,
+-			    gp_n_rx, gp_n_nodata, gp_n_full, gp_b_tx, gp_n_tx, gp_n_mcub, gp_rx_w - gp_rx_r, gp_tx_w - gp_tx_r);
++			for (int l = 0; l < 2; l++) {
++				struct gp_link *lk = &gp_lk[l];
++				if (!lk->open) {
++					continue;
++				}
++				printf("SWEET GPS: link %s: DSP %s; from the DSP %u bytes in %u bursts (%u ended by no-data, %u full); "
++				    "to it %u bytes in %u DMAs; %u mailbox flags; host rings rx %u tx %u\n", lk->name, gp_dsp_name[lk->dsp],
++				    lk->b_rx, lk->n_rx, lk->n_nodata, lk->n_full, lk->b_tx, lk->n_tx, lk->n_mcub, lk->rx_w - lk->rx_r,
++				    lk->tx_w - lk->tx_r);
++			}
+ 			if (n_stat++ == 1) {
+ 				gp_rf_dump("running");                  /* 0313: 20 s in, searching */
+ 			}
+@@ -7442,122 +7523,139 @@ gp_link_thread(void *arg __unused, wait_result_t wr __unused)
+ 	/* returning ends the thread (Call_continuation -> thread_terminate) */
+ }
+ 
+-static void gp_close_locked(void);
++static void gp_close_locked(struct gp_link *lk);
+ 
+ static int
+ gpsdl_open(dev_t dev, int flags __unused, int devtype __unused, proc_t p __unused)
+ {
+-	if (minor(dev) != 0) {
++	int m = minor(dev);
++	if (m != 0 && m != 1) {
+ 		return ENXIO;
+ 	}
++	struct gp_link *lk = &gp_lk[m];
+ 	lck_mtx_lock(&gp_lock);
+-	if (gp_dev_open) {
+-		gp_dev_open++;                                      /* gps_each_device_open: one link, any opener */
++	if (lk->open) {
++		lk->open++;                                         /* gps_each_device_open: one link, any opener */
+ 		lck_mtx_unlock(&gp_lock);
+ 		return 0;
+ 	}
+-	if (gp_thread_on) {
++	if (gp_thread_on && !GP_ANY_OPEN()) {
+ 		lck_mtx_unlock(&gp_lock);
+ 		return EBUSY;                                       /* the last close is still finishing */
+ 	}
+ 	if (gp_emi == 0) {
+ 		gp_emi = ml_io_map(GP_EMI_PA, GP_EMI_SIZE);
+ 	}
+-	if (gp_rxr == NULL) {
+-		gp_rxr = kalloc_data(GP_RING, Z_WAITOK | Z_ZERO);
+-		gp_txr = kalloc_data(GP_RING, Z_WAITOK | Z_ZERO);
++	if (lk->rxr == NULL) {
++		lk->rxr = kalloc_data(GP_RING, Z_WAITOK | Z_ZERO);
++		lk->txr = kalloc_data(GP_RING, Z_WAITOK | Z_ZERO);
+ 	}
+-	if (gp_emi == 0 || gp_rxr == NULL || gp_txr == NULL) {
++	if (gp_emi == 0 || lk->rxr == NULL || lk->txr == NULL) {
+ 		lck_mtx_unlock(&gp_lock);
+ 		return ENOMEM;
+ 	}
+-	printf("SWEET GPS: /dev/gpsdl0 open: L1 power on (gpsx %d)\n", wp210_gps_exp);
+-	gp_exp = wp210_gps_exp;
+-	gp_rf_dump("before");
+-	if (gp_exp & 1) {
+-		gp_xo_force(1);
++	int first = !GP_ANY_ON();
++	printf("SWEET GPS: /dev/gpsdl%d open: %s power on (gpsx %d)%s\n", m, lk->name, wp210_gps_exp, first ? "" : ", GPS common already on");
++	if (first) {
++		gp_exp = wp210_gps_exp;
++		gp_rf_dump("before");
++		if (gp_exp & 1) {
++			gp_xo_force(1);
++		}
+ 	}
+-	wf_gps_locked(3);
+-	gp_rf_dump("L1 on");
+-	if (!gp_common_on || !gp_l1_on || ((gp_rd(0x18c73024) & 8u) == 0)) {
+-		printf("SWEET GPS: /dev/gpsdl0 open FAILED: GPS off again\n");
+-		gp_off_steps();
+-		gp_xo_force(0);
++	wf_gps_locked(3 + m);
++	if (first) {
++		gp_rf_dump(m == 0 ? "L1 on" : "L5 on");
++	}
++	if (!gp_common_on || !lk->on || ((gp_rd(lk->usrt + 0x24) & 8u) == 0)) {
++		printf("SWEET GPS: /dev/gpsdl%d open FAILED: %s DSP off again%s\n", m, lk->name, GP_ANY_OPEN() ? "" : ", GPS common off");
++		gp_dsp_off_steps(lk);
++		if (!GP_ANY_OPEN()) {
++			gp_off_steps();
++			gp_xo_force(0);
++		}
+ 		lck_mtx_unlock(&gp_lock);
+ 		return EIO;
+ 	}
+-	gp_lna(1);
+-	gp_rx_r = gp_rx_w = gp_tx_r = gp_tx_w = 0;
+-	gp_rx_dma = gp_tx_dma = 0;
+-	gp_emi_users = 0;
+-	gp_n_rx = gp_n_tx = gp_n_mcub = gp_b_rx = gp_b_tx = gp_n_nodata = gp_n_full = gp_n_txto = 0;
+-	gp_dsp = GP_DSP_TURNED_ON;
++	gp_lna(lk, 1);
++	lk->rx_r = lk->rx_w = lk->tx_r = lk->tx_w = 0;
++	lk->rx_dma = lk->tx_dma = 0;
++	gp_emi_req(lk->emi_rx | lk->emi_tx, 0);
++	lk->n_rx = lk->n_tx = lk->n_mcub = lk->b_rx = lk->b_tx = lk->n_nodata = lk->n_full = lk->n_txto = 0;
++	lk->dsp = GP_DSP_TURNED_ON;
+ 	gp_field(0x180601ac, 1u, 0, 1);                         /* GPS keeps conninfra awake while open */
+-	gp_dev_open = 1;
+-	thread_t th;
+-	if (kernel_thread_start(gp_link_thread, NULL, &th) != KERN_SUCCESS) {
+-		printf("SWEET GPS: no link thread\n");
+-		gp_close_locked();
+-		lck_mtx_unlock(&gp_lock);
+-		return ENOMEM;
++	lk->open = 1;
++	if (!gp_thread_on) {
++		thread_t th;
++		if (kernel_thread_start(gp_link_thread, NULL, &th) != KERN_SUCCESS) {
++			printf("SWEET GPS: no link thread\n");
++			gp_close_locked(lk);
++			lck_mtx_unlock(&gp_lock);
++			return ENOMEM;
++		}
++		gp_thread_on = 1;
++		thread_deallocate(th);
+ 	}
+-	gp_thread_on = 1;
+-	thread_deallocate(th);
+ 	lck_mtx_unlock(&gp_lock);
+ 	return 0;
+ }
+ 
+ static void
+-gp_close_locked(void)
+-{
+-	gp_dev_open = 0;
+-	wakeup(&gp_thread_on);
+-	while (gp_thread_on) {
+-		(void)msleep(&gp_thread_on, &gp_lock, PZERO, "gpsdl close", NULL);
+-	}
+-	if (gp_rx_dma) {
+-		gp_dma_stop(0x18c10200);
+-	}
+-	if (gp_tx_dma) {
+-		gp_dma_stop(0x18c10100);
++gp_close_locked(struct gp_link *lk)
++{
++	lk->open = 0;
++	if (lk->rx_dma) {
++		gp_dma_stop(lk->dma_d2a);
++	}
++	if (lk->tx_dma) {
++		gp_dma_stop(lk->dma_a2d);
++	}
++	lk->rx_dma = lk->tx_dma = 0;
++	gp_emi_req(lk->emi_rx | lk->emi_tx, 0);
++	gp_lna(lk, 0);
++	printf("SWEET GPS: /dev/gpsdl%d close: %s DSP %s; from the DSP %u bytes in %u bursts, to it %u bytes in %u DMAs, %u mailbox flags\n",
++	    lk == &gp_lk[0] ? 0 : 1, lk->name, gp_dsp_name[lk->dsp], lk->b_rx, lk->n_rx, lk->b_tx, lk->n_tx, lk->n_mcub);
++	lk->dsp = GP_DSP_OFF;
++	gp_dsp_off_steps(lk);
++	if (!GP_ANY_OPEN()) {
++		wakeup(&gp_thread_on);
++		while (gp_thread_on) {
++			(void)msleep(&gp_thread_on, &gp_lock, PZERO, "gpsdl close", NULL);
++		}
++		gp_off_steps();
++		gp_xo_force(0);
+ 	}
+-	gp_rx_dma = gp_tx_dma = 0;
+-	gp_emi_req(3u, 0);
+-	gp_lna(0);
+-	printf("SWEET GPS: /dev/gpsdl0 close: DSP %s; from the DSP %u bytes in %u bursts, to it %u bytes in %u DMAs, %u mailbox flags\n",
+-	    gp_dsp_name[gp_dsp], gp_b_rx, gp_n_rx, gp_b_tx, gp_n_tx, gp_n_mcub);
+-	gp_dsp = GP_DSP_OFF;
+-	gp_off_steps();
+-	gp_xo_force(0);
+-	wakeup(&gp_rx_w);
+-	wakeup(&gp_tx_r);
+-	selwakeup(&gp_rsel);
+-	selwakeup(&gp_wsel);
++	wakeup(&lk->rx_w);
++	wakeup(&lk->tx_r);
++	selwakeup(&lk->rsel);
++	selwakeup(&lk->wsel);
+ }
+ 
+ static int
+-gpsdl_close(dev_t dev __unused, int flags __unused, int devtype __unused, proc_t p __unused)
++gpsdl_close(dev_t dev, int flags __unused, int devtype __unused, proc_t p __unused)
+ {
++	struct gp_link *lk = &gp_lk[minor(dev) & 1];
+ 	lck_mtx_lock(&gp_lock);
+-	if (gp_dev_open > 1) {
+-		gp_dev_open--;
+-	} else if (gp_dev_open == 1) {
+-		gp_close_locked();
++	if (lk->open > 1) {
++		lk->open--;
++	} else if (lk->open == 1) {
++		gp_close_locked(lk);
+ 	}
+ 	lck_mtx_unlock(&gp_lock);
+ 	return 0;
+ }
+ 
+ static int
+-gpsdl_read(dev_t dev __unused, struct uio *uio, int ioflag)
++gpsdl_read(dev_t dev, struct uio *uio, int ioflag)
+ {
++	struct gp_link *lk = &gp_lk[minor(dev) & 1];
+ 	uint8_t tmp[GP_IO_MAX];
+ 	uint32_t n;
+ 	int err = 0;
+ 
+ 	lck_mtx_lock(&gp_lock);
+-	while (gp_rx_w == gp_rx_r) {
+-		if (!gp_dev_open) {
++	while (lk->rx_w == lk->rx_r) {
++		if (!lk->open) {
+ 			lck_mtx_unlock(&gp_lock);
+ 			return EIO;
+ 		}
+@@ -7565,13 +7663,13 @@ gpsdl_read(dev_t dev __unused, struct uio *uio, int ioflag)
+ 			lck_mtx_unlock(&gp_lock);
+ 			return EWOULDBLOCK;
+ 		}
+-		err = msleep(&gp_rx_w, &gp_lock, PZERO | PCATCH, "gpsdl rd", NULL);
++		err = msleep(&lk->rx_w, &gp_lock, PZERO | PCATCH, "gpsdl rd", NULL);
+ 		if (err != 0) {
+ 			lck_mtx_unlock(&gp_lock);
+ 			return err;
+ 		}
+ 	}
+-	n = gp_rx_w - gp_rx_r;
++	n = lk->rx_w - lk->rx_r;
+ 	if (n > GP_IO_MAX) {
+ 		n = GP_IO_MAX;
+ 	}
+@@ -7579,16 +7677,17 @@ gpsdl_read(dev_t dev __unused, struct uio *uio, int ioflag)
+ 		n = (uint32_t)uio_resid(uio);
+ 	}
+ 	for (uint32_t i = 0; i < n; i++) {
+-		tmp[i] = gp_rxr[(gp_rx_r + i) % GP_RING];
++		tmp[i] = lk->rxr[(lk->rx_r + i) % GP_RING];
+ 	}
+-	gp_rx_r += n;
++	lk->rx_r += n;
+ 	lck_mtx_unlock(&gp_lock);
+ 	return uiomove((caddr_t)tmp, (int)n, uio);
+ }
+ 
+ static int
+-gpsdl_write(dev_t dev __unused, struct uio *uio, int ioflag)
++gpsdl_write(dev_t dev, struct uio *uio, int ioflag)
+ {
++	struct gp_link *lk = &gp_lk[minor(dev) & 1];
+ 	uint8_t tmp[GP_IO_MAX];
+ 	user_ssize_t want = uio_resid(uio);
+ 	uint32_t n = want > (user_ssize_t)GP_IO_MAX ? GP_IO_MAX : (uint32_t)want;  /* as gps_each_device_write */
+@@ -7598,8 +7697,8 @@ gpsdl_write(dev_t dev __unused, struct uio *uio, int ioflag)
+ 	}
+ 	uint32_t padded = (n + 3u) & ~3u;                       /* 4-byte DMA mode: gdl_dma_buf_buf_to_entry pads with zeros */
+ 	lck_mtx_lock(&gp_lock);
+-	while (GP_RING - (gp_tx_w - gp_tx_r) < padded) {
+-		if (!gp_dev_open) {
++	while (GP_RING - (lk->tx_w - lk->tx_r) < padded) {
++		if (!lk->open) {
+ 			lck_mtx_unlock(&gp_lock);
+ 			return EIO;
+ 		}
+@@ -7607,25 +7706,26 @@ gpsdl_write(dev_t dev __unused, struct uio *uio, int ioflag)
+ 			lck_mtx_unlock(&gp_lock);
+ 			return EWOULDBLOCK;
+ 		}
+-		err = msleep(&gp_tx_r, &gp_lock, PZERO | PCATCH, "gpsdl wr", NULL);
++		err = msleep(&lk->tx_r, &gp_lock, PZERO | PCATCH, "gpsdl wr", NULL);
+ 		if (err != 0) {
+ 			lck_mtx_unlock(&gp_lock);
+ 			return err;
+ 		}
+ 	}
+ 	for (uint32_t i = 0; i < padded; i++) {
+-		gp_txr[(gp_tx_w + i) % GP_RING] = i < n ? tmp[i] : 0;
++		lk->txr[(lk->tx_w + i) % GP_RING] = i < n ? tmp[i] : 0;
+ 	}
+-	gp_tx_w += padded;
++	lk->tx_w += padded;
+ 	wakeup(&gp_thread_on);
+ 	lck_mtx_unlock(&gp_lock);
+ 	return 0;
+ }
+ 
+ static int
+-gpsdl_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_t p __unused)
++gpsdl_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag __unused, proc_t p __unused)
+ {
+ 	static unsigned logged;
++	struct gp_link *lk = &gp_lk[minor(dev) & 1];
+ 	if (cmd != GPSDL_XIOC) {
+ 		return ENOTTY;
+ 	}
+@@ -7643,7 +7743,8 @@ gpsdl_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, pro
+ 		x->ret = -EINVAL;
+ 		break;
+ 	case 12:                                                /* GPSDL_IOC_TRIGGER_ASSERT */
+-		printf("SWEET GPS: ioctl 12 (trigger assert, reason %llu): not done, DSP %s\n", x->arg, gp_dsp_name[gp_dsp]);
++		printf("SWEET GPS: %s ioctl 12 (trigger assert, reason %llu): not done, DSP %s\n", lk->name, x->arg,
++		    gp_dsp_name[lk->dsp]);
+ 		x->ret = 0;
+ 		break;
+ 	default:
+@@ -7651,25 +7752,26 @@ gpsdl_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, pro
+ 		break;
+ 	}
+ 	if (logged++ < 64) {
+-		printf("SWEET GPS: ioctl %u (arg %#llx) -> %lld\n", x->cmd, x->arg, x->ret);
++		printf("SWEET GPS: %s ioctl %u (arg %#llx) -> %lld\n", lk->name, x->cmd, x->arg, x->ret);
+ 	}
+ 	return 0;
+ }
+ 
+ static int
+-gpsdl_select(dev_t dev __unused, int which, void *wql, proc_t p)
++gpsdl_select(dev_t dev, int which, void *wql, proc_t p)
+ {
++	struct gp_link *lk = &gp_lk[minor(dev) & 1];
+ 	int ready = 0;
+ 	lck_mtx_lock(&gp_lock);
+ 	if (which == FREAD) {
+-		ready = gp_rx_w != gp_rx_r || !gp_dev_open;
++		ready = lk->rx_w != lk->rx_r || !lk->open;
+ 		if (!ready) {
+-			selrecord(p, &gp_rsel, wql);
++			selrecord(p, &lk->rsel, wql);
+ 		}
+ 	} else if (which == FWRITE) {
+-		ready = GP_RING - (gp_tx_w - gp_tx_r) >= GP_IO_MAX || !gp_dev_open;
++		ready = GP_RING - (lk->tx_w - lk->tx_r) >= GP_IO_MAX || !lk->open;
+ 		if (!ready) {
+-			selrecord(p, &gp_wsel, wql);
++			selrecord(p, &lk->wsel, wql);
+ 		}
+ 	}
+ 	lck_mtx_unlock(&gp_lock);
+@@ -7706,7 +7808,8 @@ gp_dev_init(void)
+ 		return;
+ 	}
+ 	devfs_make_node(makedev(gp_dev_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "gpsdl0");
+-	printf("SWEET GPS: /dev/gpsdl0 ready (L1 data link, polled)\n");
++	devfs_make_node(makedev(gp_dev_major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "gpsdl1");
++	printf("SWEET GPS: /dev/gpsdl0 (L1) and /dev/gpsdl1 (L5) ready (data links, polled)\n");
+ }
+ 
+ /* the Wi-Fi thread for iOS: never returns */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 0abbf3a..f7c9621 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1997,7 +1997,7 @@ sweet_ctl_write(struct uio *uio)
+ 	}
+ 	if (wl == 3 && strncmp(p, "gps", 3) == 0) {
+ 		/* "gps N" (0310): GPS bring-up steps, run by the Wi-Fi thread (Wi-Fi must be running):
+-		 * 1 read only, 2 GPS common power-on, 3 + L1 DSP up to its ROM's answer, 0 off */
++		 * 1 read only, 2 GPS common power-on, 3 + L1 DSP up to its ROM's answer, 4 + L5 DSP (0316), 0 off */
+ 		wp210_gps_req = (int)arg + 1;
+ 		printf("SWEET CTL: gps %u requested (handled by the Wi-Fi thread)\n", arg);
+ 		return 0;
