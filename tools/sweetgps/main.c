@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/ucontext.h>
 #include <time.h>
 #include <unistd.h>
 #include "sweetgps.h"
@@ -287,6 +288,29 @@ hexlog(const char *what, const uint8_t *b, size_t n)
 }
 
 static void on_term(int s) { (void)s; stop_now = 1; }
+
+static unsigned long
+loff(uint64_t a)
+{
+	return a >= (uint64_t)lm_base && a < (uint64_t)lm_base + lm_span ? (unsigned long)(a - (uint64_t)lm_base) : 0;
+}
+/* a crash inside libmnl: report it in libmnl offsets (mnl.ann), with the frame-pointer chain */
+static void
+on_crash(int sig, siginfo_t *si, void *ucv)
+{
+	ucontext_t *uc = ucv;
+	uint64_t pc = uc->uc_mcontext->__ss.__pc, lr = uc->uc_mcontext->__ss.__lr, fp = uc->uc_mcontext->__ss.__fp;
+	sg_log("FATAL: signal %d, fault address %p, pc %#llx (libmnl +%#lx), lr %#llx (+%#lx), sp %#llx",
+	    sig, si->si_addr, (unsigned long long)pc, loff(pc), (unsigned long long)lr, loff(lr),
+	    (unsigned long long)uc->uc_mcontext->__ss.__sp);
+	for (int i = 0; i < 16 && fp != 0 && (fp & 15) == 0 && fp > 0x100000000ull && fp < 0x800000000ull; i++) {
+		uint64_t ra = ((uint64_t *)fp)[1];
+		sg_log("  frame %d: return %#llx (libmnl +%#lx)", i, (unsigned long long)ra, loff(ra));
+		fp = ((uint64_t *)fp)[0];
+	}
+	signal(sig, SIG_DFL);
+	abort();
+}
 static volatile int stop_done;
 
 /* the stop call can hang inside libmnl: run it with a time limit */
@@ -379,6 +403,14 @@ main(int argc, char **argv)
 		r = del(opt_delete);
 		sg_log("mtk_gps_delete_nv_data(%#x) -> %d", opt_delete, r);
 	}
+	struct sigaction ca;
+	memset(&ca, 0, sizeof ca);
+	ca.sa_sigaction = on_crash;
+	ca.sa_flags = SA_SIGINFO | SA_RESETHAND;
+	sigaction(SIGSEGV, &ca, NULL);
+	sigaction(SIGBUS, &ca, NULL);
+	sigaction(SIGILL, &ca, NULL);
+	sigaction(SIGFPE, &ca, NULL);
 	signal(SIGTERM, on_term);
 	signal(SIGINT, on_term);
 	signal(SIGHUP, on_term);

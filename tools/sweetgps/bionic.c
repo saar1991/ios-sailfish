@@ -423,7 +423,7 @@ b_fopen(const char *p, const char *mode)
 }
 
 /* termios: only for the NMEA tty ports, which "UseCallback" avoids */
-static int b_tcgetattr(int fd, void *t) { (void)fd; memset(t, 0, 60); return 0; }
+static int b_tcgetattr(int fd, void *t) { (void)fd; memset(t, 0, 36); return 0; }   /* bionic struct termios: 4 x u32 + c_line + c_cc[19] = 36 bytes */
 static int b_tcsetattr(int fd, int a, const void *t) { (void)fd; (void)a; (void)t; return 0; }
 static int b_tcflush(int fd, int q) { (void)fd; (void)q; return 0; }
 static int b_cfsetspeed(void *t, unsigned s) { (void)t; (void)s; return 0; }
@@ -472,10 +472,12 @@ static char *b___strcat_chk(char *d, const char *s, size_t dl) { (void)dl; retur
 static char *b___strcpy_chk(char *d, const char *s, size_t dl) { (void)dl; return strcpy(d, s); }
 static void *b___memcpy_chk(void *d, const void *s, size_t n, size_t dl) { (void)dl; return memmove(d, s, n); }
 static void *b___memset_chk(void *d, int c, size_t n, size_t dl) { (void)dl; return memset(d, c, n); }
-static void
+static void __attribute__((noinline))
 b___stack_chk_fail(void)
 {
-	sg_log("FATAL: libmnl stack protector fired");
+	uint8_t *ra = __builtin_return_address(0);
+	sg_log("FATAL: libmnl stack protector fired, in the function calling from +%#lx",
+	    (unsigned long)(ra - lm_base - 4));
 	abort();
 }
 static void b___cxa_finalize(void *d) { (void)d; }
@@ -561,7 +563,7 @@ lva_slots(const char *fmt, char *ofmt, size_t ofn, struct lva *a, uint64_t *slot
 	int n = 0;
 	size_t o = 0;
 	const char *p = fmt;
-	while (*p && o + 4 < ofn) {
+	while (*p && o + 16 < ofn) {
 		if (*p != '%') {
 			ofmt[o++] = *p++;
 			continue;
@@ -577,14 +579,14 @@ lva_slots(const char *fmt, char *ofmt, size_t ofn, struct lva *a, uint64_t *slot
 			suppress = 1;
 			ofmt[o++] = *p++;
 		}
-		while (*p && strchr("-+ #0'", *p) && o + 4 < ofn) {
+		while (*p && strchr("-+ #0'", *p) && o + 16 < ofn) {
 			ofmt[o++] = *p++;
 		}
 		if (*p == '*') {
 			if (n < NSLOT) slot[n++] = lva_int(a);
 			ofmt[o++] = *p++;
 		}
-		while (*p >= '0' && *p <= '9' && o + 4 < ofn) {
+		while (*p >= '0' && *p <= '9' && o + 16 < ofn) {
 			ofmt[o++] = *p++;
 		}
 		if (*p == '.') {
@@ -593,11 +595,11 @@ lva_slots(const char *fmt, char *ofmt, size_t ofn, struct lva *a, uint64_t *slot
 				if (n < NSLOT) slot[n++] = lva_int(a);
 				ofmt[o++] = *p++;
 			}
-			while (*p >= '0' && *p <= '9' && o + 4 < ofn) {
+			while (*p >= '0' && *p <= '9' && o + 16 < ofn) {
 				ofmt[o++] = *p++;
 			}
 		}
-		while (*p && strchr("hlLqjzt", *p) && o + 4 < ofn) {
+		while (*p && strchr("hlLqjzt", *p) && o + 16 < ofn) {
 			ofmt[o++] = *p++;
 		}
 		char c = *p;
@@ -619,7 +621,7 @@ lva_slots(const char *fmt, char *ofmt, size_t ofn, struct lva *a, uint64_t *slot
 			ofmt[o++] = c;
 			if (*p == '^') ofmt[o++] = *p++;
 			if (*p == ']') ofmt[o++] = *p++;
-			while (*p && *p != ']' && o + 4 < ofn) ofmt[o++] = *p++;
+			while (*p && *p != ']' && o + 16 < ofn) ofmt[o++] = *p++;
 			if (*p == ']') ofmt[o++] = *p++;
 			if (!suppress && n < NSLOT) slot[n++] = lva_int(a);
 			continue;
@@ -650,7 +652,7 @@ l_vsnprintf(char *buf, size_t n, const char *fmt, struct lva *ap)
 	return vsnprintf(buf, n, f2, v);
 }
 static int b___vsnprintf_chk(char *b, size_t n, int fl, size_t sl, const char *fmt, struct lva *ap) { (void)fl; (void)sl; return l_vsnprintf(b, n, fmt, ap); }
-static int b___vsprintf_chk(char *b, int fl, size_t sl, const char *fmt, struct lva *ap) { (void)fl; return l_vsnprintf(b, sl ? sl : 4096, fmt, ap); }
+static int b___vsprintf_chk(char *b, int fl, size_t sl, const char *fmt, struct lva *ap) { (void)fl; return l_vsnprintf(b, sl > 0x7fffffff ? 0x7fffffff : sl, fmt, ap); }
 int
 l_vfprintf(FILE *f, const char *fmt, struct lva *ap)
 {
