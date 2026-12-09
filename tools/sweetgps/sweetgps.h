@@ -24,6 +24,10 @@ const char *sg_map_path(const char *in, char *buf, size_t n);
 extern int sg_trace_io;
 extern FILE *sg_cap;
 extern volatile unsigned long sg_n_read, sg_n_write, sg_b_read, sg_b_write;
+/* loc.m */
+int loc_feed(double lat, double lon, double alt, double hacc, double vacc, double speed, double sacc, double course,
+    double cacc, double when);
+void loc_stop(void);
 /* agps.c */
 void agps_download(int wait_s);
 void agps_inject(void);

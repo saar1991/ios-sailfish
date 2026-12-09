@@ -31,7 +31,7 @@ static uint8_t drv_cfg[0x434];
 static volatile int stop_now;
 static FILE *nmea_f, *dbg_f;
 static unsigned long n_nmea, n_app, n_dbg, n_events, b_dbg;
-static char last_gga[160], last_rmc[160], last_gsa[160];
+static char last_gga[160], last_rmc[160], last_gsa[160], last_acc[160];
 static int gsv_inview;
 static pthread_mutex_t nm_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -43,6 +43,8 @@ static int opt_run = 300, opt_l5 = 0, opt_stop = 1, opt_agps_ret = -1, opt_captu
 static int opt_capid = 146;
 /* assistance data (agps.c): download at start (agps 0 = only use files already there), wait at most agps_wait s */
 static int opt_agps = 1, opt_agps_wait = 25;
+/* fixes to iOS's locationd (loc.m, CLSimulationManager): "loc 0" in the conf turns it off */
+static int opt_loc = 1;
 static uint32_t opt_delete = 0;
 static struct { int drv; uint32_t off, size; uint64_t val; char str[128]; int is_str; } ovr[64];
 static int novr;
@@ -75,6 +77,7 @@ load_conf(void)
 		else if (!strcmp(a, "cal")) opt_cal = atoi(b);
 		else if (!strcmp(a, "capid")) opt_capid = atoi(b);
 		else if (!strcmp(a, "agps")) opt_agps = atoi(b);
+		else if (!strcmp(a, "loc")) opt_loc = atoi(b);
 		else if (!strcmp(a, "agps_wait")) opt_agps_wait = atoi(b);
 		else if (!strcmp(a, "prop") && n == 3) sg_set_prop(b, c);
 		else if ((!strcmp(a, "init") || !strcmp(a, "drv") || !strcmp(a, "drvstr")) && n >= 3 && novr < 64) {
@@ -132,6 +135,7 @@ nmea_line(const char *tag, const char *buf, uint32_t len)
 		if (!strncmp(t, "GGA", 3)) strlcpy(last_gga, line, sizeof last_gga);
 		else if (!strncmp(t, "RMC", 3)) strlcpy(last_rmc, line, sizeof last_rmc);
 		else if (!strncmp(t, "GSA", 3)) strlcpy(last_gsa, line, sizeof last_gsa);
+		else if (!strncmp(t, "ACCURACY", 8)) strlcpy(last_acc, line, sizeof last_acc);
 		else if (!strncmp(t, "GSV", 3)) {
 			char f[16];
 			if (nmea_field(line, 3, f, sizeof f)) gsv_inview = atoi(f);
@@ -406,6 +410,80 @@ stop_thread(void *p)
 	return NULL;
 }
 
+/* NMEA ddmm.mmmm + hemisphere -> degrees */
+static double
+nmea_deg(const char *v, const char *h)
+{
+	double x = atof(v);
+	int d = (int)(x / 100.0);
+	double deg = d + (x - d * 100.0) / 60.0;
+	return (h[0] == 'S' || h[0] == 'W') ? -deg : deg;
+}
+
+/* the latest fix (GGA + RMC + MediaTek's $GNACCURACY) to locationd, once per new GGA time */
+static void
+loc_from_nmea(void)
+{
+	static char fed[16];
+	char gga[160], rmc[160], acc[160];
+	pthread_mutex_lock(&nm_mu);
+	strlcpy(gga, last_gga, sizeof gga);
+	strlcpy(rmc, last_rmc, sizeof rmc);
+	strlcpy(acc, last_acc, sizeof acc);
+	pthread_mutex_unlock(&nm_mu);
+	char tm[16] = "", q[8] = "", lat[24] = "", ns[4] = "", lon[24] = "", ew[4] = "", hd[12] = "", alt[16] = "";
+	nmea_field(gga, 1, tm, sizeof tm);
+	nmea_field(gga, 6, q, sizeof q);
+	if (!tm[0] || atoi(q) == 0 || !strcmp(tm, fed)) {
+		return;
+	}
+	nmea_field(gga, 2, lat, sizeof lat);
+	nmea_field(gga, 3, ns, sizeof ns);
+	nmea_field(gga, 4, lon, sizeof lon);
+	nmea_field(gga, 5, ew, sizeof ew);
+	nmea_field(gga, 8, hd, sizeof hd);
+	nmea_field(gga, 9, alt, sizeof alt);
+	if (!lat[0] || !lon[0]) {
+		return;
+	}
+	strlcpy(fed, tm, sizeof fed);
+	double speed = -1, course = -1, when = (double)time(NULL);
+	char st[4] = "", kn[16] = "", cs[16] = "", date[16] = "", rtm[16] = "";
+	nmea_field(rmc, 1, rtm, sizeof rtm);
+	nmea_field(rmc, 2, st, sizeof st);
+	nmea_field(rmc, 7, kn, sizeof kn);
+	nmea_field(rmc, 8, cs, sizeof cs);
+	nmea_field(rmc, 9, date, sizeof date);
+	if (st[0] == 'A') {
+		if (kn[0]) speed = atof(kn) * 0.514444;
+		if (cs[0]) course = atof(cs);
+		if (strlen(date) == 6 && strlen(rtm) >= 6) {
+			struct tm t = {0};
+			t.tm_mday = (date[0] - '0') * 10 + (date[1] - '0');
+			t.tm_mon = (date[2] - '0') * 10 + (date[3] - '0') - 1;
+			t.tm_year = 100 + (date[4] - '0') * 10 + (date[5] - '0');
+			t.tm_hour = (rtm[0] - '0') * 10 + (rtm[1] - '0');
+			t.tm_min = (rtm[2] - '0') * 10 + (rtm[3] - '0');
+			t.tm_sec = (rtm[4] - '0') * 10 + (rtm[5] - '0');
+			time_t u = timegm(&t);
+			if (u > 0) when = (double)u + atof(rtm + 6);
+		}
+	}
+	/* $GNACCURACY: horizontal (m), course (deg), speed (m/s), vertical (m) */
+	double hacc = hd[0] ? atof(hd) * 5.0 : 50.0, cacc = -1, sacc = -1, vacc = 30.0;
+	char a1[16] = "", a2[16] = "", a3[16] = "", a4[16] = "";
+	if (acc[0] && nmea_field(acc, 1, a1, sizeof a1) && nmea_field(acc, 2, a2, sizeof a2) && nmea_field(acc, 3, a3, sizeof a3) &&
+	    nmea_field(acc, 4, a4, sizeof a4)) {
+		hacc = atof(a1);
+		cacc = atof(a2);
+		sacc = atof(a3);
+		vacc = atof(a4);
+	}
+	if (speed < 0) sacc = -1;
+	if (course < 0) cacc = -1;
+	loc_feed(nmea_deg(lat, ns), nmea_deg(lon, ew), alt[0] ? atof(alt) : 0.0, hacc, vacc, speed, sacc, course, cacc, when);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -538,6 +616,9 @@ main(int argc, char **argv)
 	time_t t0 = time(NULL), last = 0;
 	while (!stop_now && time(NULL) - t0 < opt_run) {
 		sleep(1);
+		if (opt_loc) {
+			loc_from_nmea();
+		}
 		time_t now = time(NULL);
 		if (now - last >= 5) {
 			last = now;
@@ -558,6 +639,9 @@ main(int argc, char **argv)
 		}
 	}
 	sg_log("stopping (%s)", stop_now ? "signal" : "time");
+	if (opt_loc) {
+		loc_stop();
+	}
 	if (stop && opt_stop) {
 		pthread_t th;
 		pthread_create(&th, NULL, stop_thread, (void *)stop);
