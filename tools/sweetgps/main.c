@@ -78,6 +78,9 @@ load_conf(void)
 		else if (!strcmp(a, "capid")) opt_capid = atoi(b);
 		else if (!strcmp(a, "agps")) opt_agps = atoi(b);
 		else if (!strcmp(a, "loc")) opt_loc = atoi(b);
+		else if (!strcmp(a, "locdelivery")) loc_opt_delivery = atoi(b);
+		else if (!strcmp(a, "locrepeat")) loc_opt_repeat = atoi(b);
+		else if (!strcmp(a, "locnow")) loc_opt_now = atoi(b);
 		else if (!strcmp(a, "agps_wait")) opt_agps_wait = atoi(b);
 		else if (!strcmp(a, "prop") && n == 3) sg_set_prop(b, c);
 		else if ((!strcmp(a, "init") || !strcmp(a, "drv") || !strcmp(a, "drvstr")) && n >= 3 && novr < 64) {

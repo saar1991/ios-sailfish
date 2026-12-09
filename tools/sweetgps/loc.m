@@ -19,6 +19,7 @@
 
 #include "sweetgps.h"
 
+int loc_opt_delivery = 0, loc_opt_repeat = 1, loc_opt_now = 1; /* conf: locdelivery, locrepeat, locnow */
 static CLLocation *loc_last_fed; /* the last fix handed to locationd (only compared, never logged) */
 
 int proc_listallpids(void *buffer, int buffersize);
@@ -371,7 +372,13 @@ loc_feed(double lat, double lon, double alt, double hacc, double vacc, double sp
 				return -1;
 			}
 			loc_sim = [[c alloc] init];
-			sg_log("loc: CLSimulationManager %p", (__bridge void *)loc_sim);
+			/* locsim (udevs) documents these: delivery 0 = pass through, 1 = consider other factors; repeat
+			 * 0 = unavailable after the entry, 1 = keep the last location. Run 2026-12-10 00:25 with the defaults: 120+
+			 * fixes given, Safari's geolocation page got nothing. */
+			loc_sim.locationDeliveryBehavior = (uint8_t)loc_opt_delivery;
+			loc_sim.locationRepeatBehavior = (uint8_t)loc_opt_repeat;
+			sg_log("loc: CLSimulationManager %p, delivery %d, repeat %d, timestamps %s", (__bridge void *)loc_sim,
+			    loc_sim.locationDeliveryBehavior, loc_sim.locationRepeatBehavior, loc_opt_now ? "now" : "GPS time");
 			loc_cs_log("first fix");
 		}
 		CLLocationCoordinate2D co = CLLocationCoordinate2DMake(lat, lon);
@@ -383,7 +390,7 @@ loc_feed(double lat, double lon, double alt, double hacc, double vacc, double sp
 		                                        courseAccuracy:cacc
 		                                                 speed:speed
 		                                         speedAccuracy:sacc
-		                                             timestamp:[NSDate dateWithTimeIntervalSince1970:when]];
+		                                             timestamp:loc_opt_now ? [NSDate date] : [NSDate dateWithTimeIntervalSince1970:when]];
 		@synchronized([CLLocation class]) {
 			loc_last_fed = l;
 		}
