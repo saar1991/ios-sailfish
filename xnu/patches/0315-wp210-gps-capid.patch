@@ -1,0 +1,83 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 21e44c9..1d01f0d 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -6774,7 +6774,20 @@ gp_rf_dump(const char *tag)
+ 	char line[400] = "";
+ 	int o;
+ #define GP_APP(...) do { if (o < (int)sizeof(line) - 1) { o += snprintf(line + o, sizeof(line) - (size_t)o, __VA_ARGS__); if (o > (int)sizeof(line) - 1) o = (int)sizeof(line) - 1; } } while (0)
+-	static const uint32_t dcxo[] = { 0x7a0, 0x558, 0x559, 0x79b, 0x54e, 0x54f };
++	/* 0315: + CAPID (RG_XO_CDAC_FPM 0x7c0) and AAC (0x7c2); at open also the whole DCXO block 0x780-0x7cf */
++	static const uint32_t dcxo[] = { 0x7a0, 0x558, 0x559, 0x79b, 0x54e, 0x54f, 0x7c0, 0x7c2 };
++	if (strcmp(tag, "before") == 0) {
++		for (uint32_t base = 0x780; base < 0x7d0; base += 0x28) {
++			o = 0;
++			line[0] = 0;
++			for (uint32_t a = base; a < base + 0x28; a++) {
++				uint32_t x = 0xff;
++				int r = wp210_pmic_rd(9, a, &x);
++				GP_APP(r ? " --" : " %02x", x & 0xffu);
++			}
++			printf("SWEET GPS: RF %s: MT6685 DCXO %#x-%#x:%s\n", tag, base, base + 0x27, line);
++		}
++	}
+ 	o = 0;
+ 	line[0] = 0;
+ 	for (int i = 0; i < (int)(sizeof(dcxo) / sizeof(dcxo[0])); i++) {
+@@ -6852,6 +6865,33 @@ gp_rf_dump(const char *tag)
+ }
+ #undef GP_APP
+ 
++/*
++ * 0315: the crystal trim. MT6685 DCXO_CDAC_CW1 0x7c0 = RG_XO_CDAC_FPM (8 bits, "CAPID"), DCXO_AAC_CW1 0x7c2
++ * (RG_XO_AAC_FPM_SWEN bits 6:0), as MediaTek's gps_meta_capid_util (chip/mt6685_pmic_chip.c) and clkbuf.ko
++ * (/sys/kernel/clk_buf/clk_buf_capid). The preloader loads the calibrated CAPID ("MT6685 load DCXO CAPID done!").
++ * sweetgps runs 7/8: the GPS clock on iOS is about 3.5 ppm below where Android's calibration puts it, so
++ * compare the CAPID with Android's. "capid N" in /dev/sweetctl: N 1-255 writes it (decimal), 0 only logs it.
++ */
++int wp210_gps_capid(uint32_t v);
++int
++wp210_gps_capid(uint32_t v)
++{
++	uint32_t old = 0xff, aac = 0xff, now = 0xff;
++	if (wp210_pmic_rd(9, 0x7c0, &old) != 0) {
++		printf("SWEET GPS: DCXO CAPID: read of 0x7c0 failed\n");
++		return EIO;
++	}
++	(void)wp210_pmic_rd(9, 0x7c2, &aac);
++	if (v >= 1 && v <= 255) {
++		(void)wp210_pmic_wr(9, 0x7c0, v);
++		(void)wp210_pmic_rd(9, 0x7c0, &now);
++		printf("SWEET GPS: DCXO CAPID (0x7c0) %#x -> %#x (asked %#x), AAC (0x7c2) %#x\n", old, now, v, aac);
++	} else {
++		printf("SWEET GPS: DCXO CAPID (0x7c0) %#x, AAC (0x7c2) %#x\n", old, aac);
++	}
++	return 0;
++}
++
+ /* "gpsx" bit 0: XO_RFCK1B on in SW mode (on = 1) or back to the saved value (on = 0) */
+ static void
+ gp_xo_force(int on)
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 7ffddae..0abbf3a 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1880,6 +1880,7 @@ extern int wp210_vibrate(uint32_t ms);
+ extern int wp210_torch(int on);
+ extern int wp210_tone(uint32_t mode, uint32_t ms);
+ extern int wp210_wifi(uint32_t stage);
++extern int wp210_gps_capid(uint32_t v);             /* sweet_keys.c, 0315 */
+ extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
+ extern volatile int wp210_rtc_write_req;       /* sweet_keys.c, 0304 */
+ extern volatile int wp210_fg_report_req;       /* sweet_keys.c, 0306 */
+@@ -2009,6 +2010,10 @@ sweet_ctl_write(struct uio *uio)
+ 		    (arg & 1) ? "forced on" : "as is", (arg & 2) ? "forced on" : "DSP control");
+ 		return 0;
+ 	}
++	if (wl == 5 && strncmp(p, "capid", 5) == 0) {
++		/* "capid N" (0315): MT6685 DCXO crystal trim 0x7c0, N 1-255 (decimal) writes it, 0 logs it */
++		return wp210_gps_capid(arg);
++	}
+ 	if (wl == 6 && strncmp(p, "growfs", 6) == 0) {
+ 		/* "growfs" (0305): report; "growfs 1": grow / (HFS) up to the log area */
+ 		return sweet_growfs(arg);
