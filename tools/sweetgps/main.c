@@ -41,6 +41,8 @@ static int opt_run = 300, opt_l5 = 0, opt_stop = 1, opt_agps_ret = -1, opt_captu
  * read the modem's calibration; Android's modem then sets the calibrated value (this phone: 0x92 = 146).
  * Without it the GPS clock is ~3.5 ppm off and the satellites are not found. "capid 0" in the conf skips it. */
 static int opt_capid = 146;
+/* assistance data (agps.c): download at start (agps 0 = only use files already there), wait at most agps_wait s */
+static int opt_agps = 1, opt_agps_wait = 25;
 static uint32_t opt_delete = 0;
 static struct { int drv; uint32_t off, size; uint64_t val; char str[128]; int is_str; } ovr[64];
 static int novr;
@@ -72,6 +74,8 @@ load_conf(void)
 		else if (!strcmp(a, "capture")) opt_capture = atoi(b);
 		else if (!strcmp(a, "cal")) opt_cal = atoi(b);
 		else if (!strcmp(a, "capid")) opt_capid = atoi(b);
+		else if (!strcmp(a, "agps")) opt_agps = atoi(b);
+		else if (!strcmp(a, "agps_wait")) opt_agps_wait = atoi(b);
 		else if (!strcmp(a, "prop") && n == 3) sg_set_prop(b, c);
 		else if ((!strcmp(a, "init") || !strcmp(a, "drv") || !strcmp(a, "drvstr")) && n >= 3 && novr < 64) {
 			ovr[novr].drv = a[0] == 'd';
@@ -424,6 +428,9 @@ main(int argc, char **argv)
 		sg_log("capid: %d (%#x) -> /dev/sweetctl: %s", opt_capid, opt_capid, w == n ? "ok" : strerror(errno));
 		if (cfd >= 0) close(cfd);
 	}
+	if (opt_agps) {
+		agps_download(opt_agps_wait);
+	}
 	nmea_f = fopen(SG_ROOT "/nmea.txt", "a");
 	dbg_f = fopen(SG_ROOT "/log/mnl-dbg.bin", "w");
 	if (opt_capture) {
@@ -503,6 +510,7 @@ main(int argc, char **argv)
 	signal(SIGHUP, on_term);
 	r = run(init_cfg, drv_cfg);
 	sg_log("mtk_gps_mnl_run -> %d%s", r, r == 18 ? " (ok)" : "");
+	agps_inject();                                          /* as mnld's linux_gps_init after mtk_gps_mnl_run */
 
 	time_t t0 = time(NULL), last = 0;
 	while (!stop_now && time(NULL) - t0 < opt_run) {
