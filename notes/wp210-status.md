@@ -112,6 +112,10 @@ The layout is the same as in the History section: the volume starts at device bl
 
 ## Boot images
 
+**Rule (2026-12-09): build every boot image with `notes/scripts/build-boot.sh NAME`** (the user keeps a copy in wp210-shim and runs `bash /mnt/c/Users/artzi123/Downloads/wp210-shim/build-boot.sh NAME` in WSL). It refuses to build unless the device tree is `wp210-bigfirst-wlan.adt` (sha256 09487b77…), the boot-args are `args-fbbuf2.txt` (sha256 of the 586 characters 9f73a13f…) and the stock boot.img matches; it checks the kernel ("IP clocks") and, after mkpayload, that the payload's device tree has the wlan node and the boot-args. **Never give hand-written mkpayload steps again**, and never `wp210.adt`: no /arm-io/wlan node means launchd never starts wifid (Settings: Wi-Fi off, the switch dead), and its CPU order is wrong. That happened with 0287 and again with the first 0313 image, because the manual steps below named wp210.adt. When the device tree or the boot-args change on purpose, update the checksums in the script in the same commit.
+
+The manual steps below are the reference for what the script does:
+
 ```
 python3 tools/mkpayload.py KERNEL wp210.adt payload.bin --cmdline "$(cat args-X.txt)"
 bash wp210/loader/build.sh STOCK_BOOT payload.bin wp210-boot-X.img
