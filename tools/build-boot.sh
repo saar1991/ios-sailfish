@@ -1,0 +1,78 @@
+#!/bin/bash
+# build-boot.sh NAME - the one way to make a WP210 iOS boot image (run in WSL).
+#
+#   bash /mnt/c/Users/artzi123/Downloads/wp210-shim/build-boot.sh 0313w
+#
+# Takes the kernel from wp210-shim\xnu-kernel.zip and writes wp210-shim\wp210-boot-NAME.img.
+# It refuses to build unless every input is the known-good one:
+#   - device tree: wp210-bigfirst-wlan.adt (in wp210-shim). It has the big cores first and the
+#     /arm-io/wlan node; without that node launchd never starts wifid (Settings shows Wi-Fi off and
+#     the switch does nothing). wp210.adt is WRONG (no wlan node, cores in DT order): 0287 and the
+#     first 0313 image (2026-12-09) both broke Wi-Fi in iOS that way.
+#   - boot-args: ~/ios-sailfish/args-fbbuf2.txt (586 characters)
+#   - stock boot.img from the firmware package
+#   - the kernel must contain the "IP clocks" string (a WP210 kernel, not an old download)
+# and it checks the payload afterwards (wlan node and boot-args inside).
+# When the device tree or the boot-args change on purpose, change the checksums here.
+set -euo pipefail
+
+NAME=${1:?usage: build-boot.sh NAME   (for example 0313w)}
+SHIM=/mnt/c/Users/artzi123/Downloads/wp210-shim
+REPO=${REPO:-$HOME/ios-sailfish}
+ZIP=$SHIM/xnu-kernel.zip
+ADT=$SHIM/wp210-bigfirst-wlan.adt
+ADT_SHA=09487b77216ea797f65ce4c185ae5a4e31d41d40277b90f968c0ebf87dffa088
+ARGS=$REPO/args-fbbuf2.txt
+ARGS_SHA=9f73a13fe91d5651488d03dad6041057456fb987b66c209782ea6bc5f1ea2eb0
+STOCK=/mnt/c/Users/artzi123/Downloads/OUKITEL_WP210_EEA_V11_20251201/boot.img
+STOCK_SHA=74d48f32800d8c3a8e63919bd8383681ab8fd0e949611e231aa7e6842d215aa9
+WORK=$HOME/wp210-build/k-$NAME
+OUT=$REPO/wp210-boot-$NAME.img
+
+fail() { echo "STOP: $*" >&2; exit 1; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+for f in "$ZIP" "$ADT" "$ARGS" "$STOCK" "$REPO/tools/mkpayload.py" "$REPO/wp210/loader/build.sh"; do
+	[ -f "$f" ] || fail "missing $f"
+done
+[ "$(sha "$ADT")" = "$ADT_SHA" ] || fail "$ADT is not wp210-bigfirst-wlan.adt (sha256 $(sha "$ADT"), want ${ADT_SHA:0:16}...)"
+[ "$(sha "$STOCK")" = "$STOCK_SHA" ] || fail "$STOCK is not the stock boot.img (sha256 $(sha "$STOCK"))"
+CMDLINE=$(cat "$ARGS")
+[ -n "$CMDLINE" ] || fail "$ARGS is empty"
+[ ${#CMDLINE} -le 608 ] || fail "boot-args are ${#CMDLINE} characters (limit 608)"
+[ "$(printf '%s' "$CMDLINE" | sha256sum | cut -d' ' -f1)" = "$ARGS_SHA" ] ||
+	fail "$ARGS is not args-fbbuf2.txt (${#CMDLINE} characters, want 586); if the boot-args changed on purpose, update ARGS_SHA in this script"
+echo "ok: device tree wp210-bigfirst-wlan.adt, boot-args ${#CMDLINE} characters, stock boot.img"
+
+rm -rf "$WORK"
+mkdir -p "$WORK"
+python3 -m zipfile -e "$ZIP" "$WORK/"
+KERNEL=$WORK/kernel.development.sweet
+[ -f "$KERNEL" ] || fail "no kernel.development.sweet in $ZIP"
+n=$(grep -a -c 'IP clocks' "$KERNEL" || true)
+[ "$n" -ge 1 ] || fail "the kernel in $ZIP has no 'IP clocks' string (old or wrong download?)"
+echo "ok: kernel $(sha "$KERNEL" | cut -c1-16)... from $(ls -l --time-style=+%Y-%m-%d.%H:%M "$ZIP" | awk '{print $6}')"
+
+cd "$REPO"
+python3 tools/mkpayload.py "$KERNEL" "$ADT" "$REPO/payload-$NAME.bin" --cmdline "$CMDLINE"
+python3 - "$REPO/payload-$NAME.bin" "$CMDLINE" <<'EOF' || fail "payload check failed"
+import struct, sys
+p = open(sys.argv[1], 'rb').read()
+assert p[:8] == b'SWEETXNU', 'not a SWEETXNU payload'
+adt_off, adt_size = struct.unpack_from('<QQ', p, 0x20)
+adt = p[adt_off:adt_off + adt_size]
+assert b'wlan-pcie,sailfish' in adt, 'the device tree in the payload has no wlan node'
+cmd = p[0x48:0x48 + 608].split(b'\0')[0].decode()
+assert cmd == sys.argv[2], 'the boot-args in the payload differ'
+print('ok: payload has the wlan node and the boot-args')
+EOF
+
+cd "$REPO/wp210/loader"
+bash build.sh "$STOCK" "$REPO/payload-$NAME.bin" "$OUT"
+cp "$OUT" "$SHIM/"
+echo
+echo "built $SHIM/wp210-boot-$NAME.img ($(stat -c %s "$OUT") bytes, sha256 $(sha "$OUT" | cut -c1-16)...)"
+echo "next, in cmd:"
+echo "  scp wp210-boot-$NAME.img root@192.168.7.2:/var/mobile/"
+echo "  ssh root@192.168.7.2 \"wp210-flash --check /var/mobile/wp210-boot-$NAME.img\""
+echo "  (only after CHECK PASSED) ssh root@192.168.7.2 \"wp210-flash --install /var/mobile/wp210-boot-$NAME.img\""
