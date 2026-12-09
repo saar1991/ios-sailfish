@@ -1,9 +1,9 @@
 /*
  * mnllog MSG - send one command to Android mnld's logger socket (abstract AF_UNIX datagram
  * "mtk_mtklogger2mnld", the socket MTK's DebugLoggerUI uses) and print mnld's answer, which it sends
- * to "mtk_mnld2mtklogger". Commands seen in mnld 11_1.01: "deep_start,1" (log via the debuglogger
- * path), "deep_start,2" (libmnl debug log to /data/vendor/gps/gpsdebug.log), "deep_stop",
- * "set_storage_path,PATH". Static, no libc: run as root (su) on the phone.
+ * to "mtk_mnld2mtklogger". Commands in mnld 11_1.01: "set_storage_path,DIR/" (log base becomes
+ * DIR + "debuglogger/connsyslog/gpshost/", which must exist), "deep_start" (libmnl debug log into
+ * BASE/CSLog_<time>/GPS_HOST*, from the next GPS start, or at once if GPS runs), "deep_stop". Static, no libc: run as root (su) on the phone.
  * Build: clang --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector -nostdlib -static
  *        -fuse-ld=lld -o mnllog mnllog.c
  */
