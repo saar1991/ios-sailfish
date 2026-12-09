@@ -64,7 +64,12 @@ loc_cs_log(const char *when)
  * with the authorizeapplications entitlement. Logs accuracy, age, "simulated" and the distance to the last fix
  * sweetgps gave; never the position. Delegate calls arrive on a dispatch queue, no run loop needed.
  */
-#define SG_LOC_BUNDLE "/var/mobile/gps/SweetGPS.bundle"
+/* /var is a link to /private/var: CoreLocation may key the bundle by its real path, so both are authorized and
+ * the listener uses the real one (run 2026-12-10 00:00: authorized as /var/..., the listener still got 0 + denied) */
+#define SG_LOC_BUNDLE "/private/var/mobile/gps/SweetGPS.bundle"
+#define SG_LOC_BUNDLE_LINK "/var/mobile/gps/SweetGPS.bundle"
+static int w_tries;
+static void loc_watch_make(void);
 @interface SGLocWatch : NSObject <CLLocationManagerDelegate>
 @end
 static unsigned long w_n;
@@ -85,6 +90,11 @@ static unsigned long w_n;
 - (void)locationManager:(CLLocationManager *)m didFailWithError:(NSError *)e
 {
 	sg_log("locwatch: error %s", e.description.UTF8String);
+	if (e.code == kCLErrorDenied && w_tries < 4) { /* make a new client after 10 s: the authorization may land late */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+			loc_watch_make();
+		});
+	}
 }
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)m
 {
@@ -116,7 +126,17 @@ loc_watch_start(void)
 			@"CFBundleDisplayName" : @"SweetGPS", @"CFBundlePackageType" : @"BNDL",
 			@"NSLocationUsageDescription" : @"GPS bring-up test" };
 		[info writeToFile:[bp stringByAppendingPathComponent:@"Info.plist"] atomically:YES];
+		for (NSString *p in @[ @SG_LOC_BUNDLE_LINK, @SG_LOC_BUNDLE ]) {
+			if (loc_bundle_status(p) != 3) {
+				SEL s0 = NSSelectorFromString(@"setAuthorizationStatus:forBundlePath:");
+				if ([CLLocationManager respondsToSelector:s0]) {
+					((void (*)(id, SEL, BOOL, id))objc_msgSend)([CLLocationManager class], s0, YES, p);
+				}
+			}
+		}
+		usleep(300000);
 		int st = loc_bundle_status(bp);
+		sg_log("locwatch: bundle authorization: %s %d, %s %d", SG_LOC_BUNDLE_LINK, loc_bundle_status(@SG_LOC_BUNDLE_LINK), SG_LOC_BUNDLE, st);
 		if (st != 3) {
 			SEL s = NSSelectorFromString(@"setAuthorizationStatus:forBundlePath:");
 			if ([CLLocationManager respondsToSelector:s]) {
@@ -137,16 +157,28 @@ loc_watch_start(void)
 		}
 		w_del = [SGLocWatch new];
 		w_q = dispatch_queue_create("sweetgps.locwatch", DISPATCH_QUEUE_SERIAL);
+		loc_watch_make();
+	}
+}
+
+static void
+loc_watch_make(void)
+{
+	@autoreleasepool {
 		SEL init = NSSelectorFromString(@"initWithEffectiveBundlePath:delegate:onQueue:");
 		CLLocationManager *m = [CLLocationManager alloc];
 		if (![m respondsToSelector:init]) {
 			sg_log("locwatch: no initWithEffectiveBundlePath:delegate:onQueue:");
 			return;
 		}
-		w_mgr = ((id (*)(id, SEL, id, id, id))objc_msgSend)(m, init, bp, w_del, w_q);
+		if (w_mgr != nil) {
+			[w_mgr stopUpdatingLocation];
+		}
+		w_tries++;
+		w_mgr = ((id (*)(id, SEL, id, id, id))objc_msgSend)(m, init, @SG_LOC_BUNDLE, w_del, w_q);
 		w_mgr.desiredAccuracy = kCLLocationAccuracyBest;
 		[w_mgr startUpdatingLocation];
-		sg_log("locwatch: listening as %s", SG_LOC_BUNDLE);
+		sg_log("locwatch: listening as %s (client %d)", SG_LOC_BUNDLE, w_tries);
 	}
 }
 
