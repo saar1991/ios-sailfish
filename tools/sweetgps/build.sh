@@ -11,9 +11,14 @@ mkdir -p out
 "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -g -Wall -Wextra -Wno-unused-parameter \
 	-Wno-deprecated-declarations \
 	-o out/sweetgps main.c bionic.c elfload.c agps.c pref.c lvarargs.S out/loc.o -framework CoreFoundation -framework CFNetwork \
-	-framework Foundation -framework CoreLocation
+	-framework Foundation -framework CoreLocation -framework Security
 cp out/sweetgps out/sweetgps.unsigned
-codesign -f -s - --entitlements ent.plist out/sweetgps
-codesign -dvvv --entitlements - out/sweetgps 2>&1 | head -20
+codesign -f -s - --generate-entitlement-der --entitlements ent.plist out/sweetgps
+codesign -dvvv --entitlements - out/sweetgps 2>&1 | head -40
+python3 -c "import struct,sys
+d=open('out/sweetgps','rb').read()
+m=d.rfind(b'\\xfa\\xde\\x0c\\xc0')
+n=struct.unpack('>I',d[m+8:m+12])[0]
+print('signature blobs:',[hex(struct.unpack('>I',d[m+12+8*i:m+16+8*i])[0]) for i in range(n)])"
 file out/sweetgps
 shasum -a 256 out/sweetgps

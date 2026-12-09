@@ -20,5 +20,7 @@
 	<true/>
 	<key>com.apple.locationd.effective_bundle</key>
 	<true/>
+	<key>com.apple.locationd.preauthorized</key>
+	<true/>
 </dict>
 </plist>

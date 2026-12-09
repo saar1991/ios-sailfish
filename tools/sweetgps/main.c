@@ -498,6 +498,10 @@ main(int argc, char **argv)
 		loc_status();
 		return 0;
 	}
+	if (argc > 1 && !strcmp(argv[1], "locwatch")) { /* loc.m: an ordinary CoreLocation client */
+		loc_watch(argc > 2 ? atoi(argv[2]) : 30);
+		return 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "pref")) { /* pref.c: read or change one iOS setting */
 		return pref_cmd(argc - 2, argv + 2);
 	}

@@ -10,6 +10,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <signal.h>
@@ -18,6 +19,75 @@
 
 int proc_listallpids(void *buffer, int buffersize);
 int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+typedef struct __SecTask *SecTaskRef;
+SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
+CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
+
+/*
+ * Can the system see sweetgps's entitlements? locationd checks them per XPC connection (simulation,
+ * authorizeapplications); the kernel (sweet_amfi.c) gives them out only for CS_VALID processes, the DER blob
+ * straight from the signature. Logs the code-signing flags, the XML and DER blob sizes the kernel returns and
+ * what the Security framework reads for com.apple.locationd.simulation.
+ */
+void
+loc_cs_log(const char *when)
+{
+	static uint8_t buf[65536];
+	uint32_t fl = 0;
+	int r = csops(getpid(), 0 /* CS_OPS_STATUS */, &fl, sizeof fl);
+	sg_log("cs %s: flags %#x (r %d): valid %d signed %d platform %d debugged %d get-task-allow %d hard %d kill %d", when, fl, r,
+	    !!(fl & 0x1), !!(fl & 0x20000000), !!(fl & 0x4000000), !!(fl & 0x10000000), !!(fl & 0x4), !!(fl & 0x100), !!(fl & 0x200));
+	for (unsigned op = 7; op <= 16; op += 9) { /* 7 CS_OPS_ENTITLEMENTS_BLOB (XML), 16 CS_OPS_DER_ENTITLEMENTS_BLOB */
+		memset(buf, 0, 8);
+		r = csops(getpid(), op, buf, sizeof buf);
+		uint32_t len = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
+		sg_log("cs %s: %s entitlements blob: r %d errno %d, magic %02x%02x%02x%02x, %u bytes", when, op == 7 ? "XML" : "DER", r,
+		    r ? errno : 0, buf[0], buf[1], buf[2], buf[3], len);
+	}
+	SecTaskRef t = SecTaskCreateFromSelf(NULL);
+	CFTypeRef v = t ? SecTaskCopyValueForEntitlement(t, CFSTR("com.apple.locationd.simulation"), NULL) : NULL;
+	sg_log("cs %s: Security framework sees com.apple.locationd.simulation = %s", when, v == kCFBooleanTrue ? "true" : v ? "other" : "nothing");
+	if (v) CFRelease(v);
+	if (t) CFRelease(t);
+}
+
+/* "sweetgps locwatch N": an ordinary CoreLocation client for N s. Shows what locationd hands out (no positions logged). */
+@interface SGLocWatch : NSObject <CLLocationManagerDelegate>
+@end
+@implementation SGLocWatch
+- (void)locationManager:(CLLocationManager *)m didUpdateLocations:(NSArray<CLLocation *> *)locs
+{
+	CLLocation *l = locs.lastObject;
+	sg_log("locwatch: location: accuracy %.1f m, age %.1f s, simulated %d", l.horizontalAccuracy, -[l.timestamp timeIntervalSinceNow],
+	    l.sourceInformation ? l.sourceInformation.isSimulatedBySoftware : -1);
+}
+- (void)locationManager:(CLLocationManager *)m didFailWithError:(NSError *)e
+{
+	sg_log("locwatch: error %s", e.description.UTF8String);
+}
+- (void)locationManagerDidChangeAuthorization:(CLLocationManager *)m
+{
+	sg_log("locwatch: authorization %d (0 not asked, 2 denied, 3 always, 4 while using)", m.authorizationStatus);
+}
+@end
+
+void
+loc_watch(int secs)
+{
+	@autoreleasepool {
+		loc_cs_log("locwatch");
+		SGLocWatch *d = [SGLocWatch new];
+		CLLocationManager *m = [CLLocationManager new];
+		m.delegate = d;
+		m.desiredAccuracy = kCLLocationAccuracyBest;
+		[m startUpdatingLocation];
+		sg_log("locwatch: listening %d s", secs);
+		[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:secs]];
+		[m stopUpdatingLocation];
+		sg_log("locwatch: done");
+	}
+}
 
 #include "sweetgps.h"
 
@@ -143,6 +213,7 @@ loc_status(void)
 		}
 		sg_log("loc: Location Services %s", [CLLocationManager locationServicesEnabled] ? "on" : "off");
 		sg_log("loc: Maps permission %d (0 not asked, 2 denied, 3 always, 4 while using)", loc_app_status(@"com.apple.Maps"));
+		loc_cs_log("locstatus");
 	}
 }
 
@@ -189,6 +260,7 @@ loc_feed(double lat, double lon, double alt, double hacc, double vacc, double sp
 			}
 			loc_sim = [[c alloc] init];
 			sg_log("loc: CLSimulationManager %p", (__bridge void *)loc_sim);
+			loc_cs_log("first fix");
 		}
 		CLLocationCoordinate2D co = CLLocationCoordinate2DMake(lat, lon);
 		CLLocation *l = [[CLLocation alloc] initWithCoordinate:co
