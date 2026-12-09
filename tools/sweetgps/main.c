@@ -494,6 +494,13 @@ main(int argc, char **argv)
 		loc_prepare();
 		return 0;
 	}
+	if (argc > 1 && !strcmp(argv[1], "locstatus")) { /* only looks (loc.m), changes nothing */
+		loc_status();
+		return 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "pref")) { /* pref.c: read or change one iOS setting */
+		return pref_cmd(argc - 2, argv + 2);
+	}
 	mkdir(SG_ROOT "/etc", 0755);
 	mkdir(SG_ROOT "/sock", 0755);
 	const char *lib = argc > 2 ? argv[2] : SG_ROOT "/libmnl.so";

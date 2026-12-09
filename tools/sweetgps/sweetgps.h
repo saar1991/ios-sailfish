@@ -29,6 +29,8 @@ int loc_feed(double lat, double lon, double alt, double hacc, double vacc, doubl
     double cacc, double when);
 void loc_stop(void);
 void loc_prepare(void);
+void loc_status(void);
+int pref_cmd(int argc, char **argv);
 /* agps.c */
 void agps_download(int wait_s);
 void agps_inject(void);

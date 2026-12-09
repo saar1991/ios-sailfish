@@ -129,6 +129,23 @@ loc_pref_on(void)
 	return on;
 }
 
+/* "sweetgps locstatus": only looks, changes nothing */
+void
+loc_status(void)
+{
+	@autoreleasepool {
+		loc_mg_log();
+		CFTypeRef v = CFPreferencesCopyValue(CFSTR("LocationServicesEnabledIn8.0"), CFSTR("com.apple.locationd"), CFSTR("mobile"),
+		    kCFPreferencesAnyHost);
+		sg_log("loc: setting LocationServicesEnabledIn8.0 (mobile) = %s", v == kCFBooleanTrue ? "true" : v == NULL ? "not set" : "false/other");
+		if (v != NULL) {
+			CFRelease(v);
+		}
+		sg_log("loc: Location Services %s", [CLLocationManager locationServicesEnabled] ? "on" : "off");
+		sg_log("loc: Maps permission %d (0 not asked, 2 denied, 3 always, 4 while using)", loc_app_status(@"com.apple.Maps"));
+	}
+}
+
 /* also "sweetgps loc": only this, no GPS */
 void
 loc_prepare(void)
