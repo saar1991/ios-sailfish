@@ -2,6 +2,7 @@
 #define SWEETGPS_H
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define SG_ROOT "/var/mobile/gps"
 
@@ -20,5 +21,6 @@ void sg_set_gps_fd(int fd);
 void sg_set_prop(const char *key, const char *value);
 const char *sg_map_path(const char *in, char *buf, size_t n);
 extern int sg_trace_io;
+extern FILE *sg_cap;
 extern volatile unsigned long sg_n_read, sg_n_write, sg_b_read, sg_b_write;
 #endif

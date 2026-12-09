@@ -180,6 +180,37 @@ oflags_d2l(int d)
 }
 
 static int gps_fd = -1;
+FILE *sg_cap;                                               /* every DSP transfer: u32 ms, u8 dir (0 to DSP, 1 from), u8 0, u16 len, data */
+static pthread_mutex_t cap_mu = PTHREAD_MUTEX_INITIALIZER;
+static void
+cap_record(int dir, const void *buf, ssize_t n)
+{
+	if (sg_cap == NULL || n <= 0) {
+		return;
+	}
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	uint32_t ms = (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+	uint8_t h[8];
+	memcpy(h, &ms, 4);
+	h[4] = (uint8_t)dir;
+	h[5] = 0;
+	uint16_t len = (uint16_t)(n > 0xffff ? 0xffff : n);
+	memcpy(h + 6, &len, 2);
+	pthread_mutex_lock(&cap_mu);
+	fwrite(h, 1, 8, sg_cap);
+	fwrite(buf, 1, len, sg_cap);
+	fflush(sg_cap);
+	pthread_mutex_unlock(&cap_mu);
+}
+static void
+bad_fd(const char *op, int fd, size_t n)
+{
+	static atomic_int count;
+	if (atomic_fetch_add(&count, 1) < 40) {
+		sg_log("io: %s on fd %d (%zu bytes): %s", op, fd, n, strerror(errno));
+	}
+}
 static void
 trace_bytes(const char *dir, const void *buf, ssize_t n)
 {
@@ -214,6 +245,10 @@ b_read(int fd, void *buf, size_t n)
 		sg_n_read++;
 		sg_b_read += (unsigned long)r;
 		trace_bytes("DSP->host", buf, r);
+		cap_record(1, buf, r);
+	}
+	if (r < 0 && errno != EAGAIN && errno != EINTR) {
+		bad_fd("read", fd, n);
 	}
 	return r;
 }
@@ -226,6 +261,10 @@ b_write(int fd, const void *buf, size_t n)
 		sg_n_write++;
 		sg_b_write += (unsigned long)r;
 		trace_bytes("host->DSP", buf, r);
+		cap_record(0, buf, r);
+	}
+	if (r < 0 && errno != EAGAIN && errno != EINTR) {
+		bad_fd("write", fd, n);
 	}
 	return r;
 }
@@ -742,7 +781,9 @@ install(int ls, void *h, int lflags)
 	if (lflags & 0x40000000) sa.sa_flags |= SA_NODEFER;
 	if (lflags & 0x80000000u) sa.sa_flags |= SA_RESETHAND;
 	sigaction(ds, &sa, NULL);
-	sg_log("signal: Linux %d (Darwin %d) handler %p flags %#x", ls, ds, h, lflags);
+	if (old != h) {                                         /* libmnl re-installs its SIGUSR1 handler every second */
+		sg_log("signal: Linux %d (Darwin %d) handler %p flags %#x", ls, ds, h, lflags);
+	}
 	return old;
 }
 struct lsigaction { int32_t sa_flags; int32_t pad; void *handler; uint64_t mask; void *restorer; };

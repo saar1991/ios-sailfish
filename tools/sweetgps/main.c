@@ -36,7 +36,7 @@ static int gsv_inview;
 static pthread_mutex_t nm_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---------------------------------------------------------------- options */
-static int opt_run = 300, opt_l5 = 0, opt_stop = 1, opt_agps_ret = -1;
+static int opt_run = 300, opt_l5 = 0, opt_stop = 1, opt_agps_ret = -1, opt_capture = 1;
 static uint32_t opt_delete = 0;
 static struct { int drv; uint32_t off, size; uint64_t val; char str[128]; int is_str; } ovr[64];
 static int novr;
@@ -65,6 +65,7 @@ load_conf(void)
 		else if (!strcmp(a, "delete")) opt_delete = (uint32_t)strtoul(b, NULL, 0);
 		else if (!strcmp(a, "agps_ret")) opt_agps_ret = atoi(b);
 		else if (!strcmp(a, "trace")) sg_trace_io = atoi(b);
+		else if (!strcmp(a, "capture")) opt_capture = atoi(b);
 		else if (!strcmp(a, "prop") && n == 3) sg_set_prop(b, c);
 		else if ((!strcmp(a, "init") || !strcmp(a, "drv") || !strcmp(a, "drvstr")) && n >= 3 && novr < 64) {
 			ovr[novr].drv = a[0] == 'd';
@@ -130,7 +131,18 @@ nmea_line(const char *tag, const char *buf, uint32_t len)
 }
 
 /* ---------------------------------------------------------------- the porting layer (mnld's table) */
-static uint64_t cb_event(uint64_t ev) { n_events++; sg_log("cb event %u", (unsigned)ev); return 0; }
+static const char *ev_names[] = {"fix ready", "debug ready", "config ready", "test status ready", "buffer enough",
+	"AGPS response", "PMTK response", "fix prohibited", "assist ready", "MNL start", "MNL restart", "MNL init fail",
+	"request network location"};
+static uint64_t
+cb_event(uint64_t ev)
+{
+	n_events++;
+	if ((unsigned)ev != 0) {                                /* fix ready comes every second */
+		sg_log("cb event %u (%s)", (unsigned)ev, (unsigned)ev < 13 ? ev_names[ev] : "?");
+	}
+	return 0;
+}
 static uint64_t cb_app(const char *buf, uint64_t len) { n_app++; nmea_line("APP", buf, (uint32_t)len); return 0; }
 static uint64_t cb_nmea(const char *buf, uint64_t len) { n_nmea++; nmea_line("NMEA", buf, (uint32_t)len); return 0; }
 static uint64_t cb_sleep(uint64_t en) { sg_log("cb frame-sync sleep %u", (unsigned)(en & 0xff)); return 0; }
@@ -226,7 +238,7 @@ build_configs(const uint8_t *cap, int fd)
 	put32(init_cfg, 0x60, 0);                               /* eLNA pin (ioctl 16 unsupported) */
 	init_cfg[0x66] = 1;                                     /* not meta/factory */
 	/* MTK_GPS_DRIVER_CFG (0x434) */
-	drv_cfg[0x04] = 0x10;                                   /* DebugType */
+	drv_cfg[0x04] = 0x11;                                   /* DebugType: bit 0 debug log on, bit 4 through mnld (callback 12) */
 	putstr(drv_cfg, 0x05, 30, "/data/vendor/gps/mtkgps.dat");
 	putstr(drv_cfg, 0x23, 30, "/data/vendor/gps/mtkgps_ofl.dat");
 	putstr(drv_cfg, 0x41, 128, "/data/vendor/log/gps/GPS_HOST");
@@ -342,6 +354,9 @@ main(int argc, char **argv)
 	sg_log("sweetgps: libmnl %s, run %d s, L5 %s, delete %#x", lib, opt_run, opt_l5 ? "on" : "off", opt_delete);
 	nmea_f = fopen(SG_ROOT "/nmea.txt", "a");
 	dbg_f = fopen(SG_ROOT "/log/mnl-dbg.bin", "w");
+	if (opt_capture) {
+		sg_cap = fopen(SG_ROOT "/log/dsp.cap", "w");
+	}
 
 	char err[512];
 	int miss = lm_load(lib, sg_resolve, err, sizeof err);
