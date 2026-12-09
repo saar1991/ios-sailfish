@@ -113,7 +113,7 @@ nmea_field(const char *s, int idx, char *out, size_t n)
 static void
 nmea_line(const char *tag, const char *buf, uint32_t len)
 {
-	char s[512];
+	char s[8192];                                           /* one second of NMEA for four systems is ~3 KB (512 cut the GSVs) */
 	if (len >= sizeof s) len = sizeof s - 1;
 	memcpy(s, buf, len);
 	s[len] = 0;
@@ -459,8 +459,9 @@ main(int argc, char **argv)
 		return 1;
 	}
 
-	/* the chipset table: patch L5 out for our L1-only data link */
+	/* the chipset table: L5 as asked (conf "l5 1" needs kernel 0316's /dev/gpsdl1) */
 	int found = 0;
+	uint8_t *capp_l5 = NULL;
 	for (int i = 0; i < 13; i++) {
 		uint64_t *e = (uint64_t *)(lm_base + 0x6c1500 + 16 * i);
 		uint8_t *chip = (uint8_t *)e[0], *capp = (uint8_t *)e[1];
@@ -471,6 +472,7 @@ main(int argc, char **argv)
 			found = 1;
 			sg_log("chipset table entry %d: 0x6895/0x6637, L5 %d -> %d", i, capp[0xe], opt_l5);
 			capp[0xe] = (uint8_t)opt_l5;
+			capp_l5 = &capp[0xe];
 		}
 	}
 	if (!found) {
@@ -493,7 +495,25 @@ main(int argc, char **argv)
 	}
 	sg_set_gps_fd(fd);
 	sg_log("/dev/gpsdl0 open: fd %d", fd);
+	int fd2 = -1;
+	if (opt_l5) {                                           /* kernel 0316+: the L5 data link */
+		fd2 = open("/dev/gpsdl1", O_RDWR);
+		if (fd2 < 0) {
+			sg_log("open /dev/gpsdl1: %s (L5 off for this run)", strerror(errno));
+			opt_l5 = 0;
+			if (capp_l5) {
+				*capp_l5 = 0;
+			}
+			cap[0xe] = 0;
+		} else {
+			sg_set_gps_fd2(fd2);
+			sg_log("/dev/gpsdl1 open: fd %d", fd2);
+		}
+	}
 	build_configs(cap, fd);
+	if (fd2 >= 0) {
+		put32(drv_cfg, 0x284, (uint32_t)fd2);               /* dsp2 (L5) fd */
+	}
 	hexlog("init_cfg", init_cfg, sizeof init_cfg);
 	hexlog("driver_cfg", drv_cfg, sizeof drv_cfg);
 	if (del) {
@@ -547,6 +567,9 @@ main(int argc, char **argv)
 		}
 	}
 	close(fd);
+	if (fd2 >= 0) {
+		close(fd2);
+	}
 	sg_log("done: last GGA %s | last RMC %s | last GSA %s", last_gga, last_rmc, last_gsa);
 	fflush(NULL);
 	_exit(0);

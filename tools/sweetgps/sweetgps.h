@@ -18,6 +18,7 @@ void sg_missing_import(void);
 void *sg_resolve(const char *name);
 void sg_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void sg_set_gps_fd(int fd);
+void sg_set_gps_fd2(int fd);
 void sg_set_prop(const char *key, const char *value);
 const char *sg_map_path(const char *in, char *buf, size_t n);
 extern int sg_trace_io;

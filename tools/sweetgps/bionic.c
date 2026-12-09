@@ -179,11 +179,12 @@ oflags_d2l(int d)
 	return f;
 }
 
-static int gps_fd = -1;
+static int gps_fd = -1, gps_fd2 = -1;                     /* /dev/gpsdl0 (L1), /dev/gpsdl1 (L5) */
+#define IS_GPS_FD(fd) ((fd) >= 0 && ((fd) == gps_fd || (fd) == gps_fd2))
 FILE *sg_cap;                                               /* every DSP transfer: u32 ms, u8 dir (0 to DSP, 1 from), u8 0, u16 len, data */
 static pthread_mutex_t cap_mu = PTHREAD_MUTEX_INITIALIZER;
 static void
-cap_record(int dir, const void *buf, ssize_t n)
+cap_record(int dir, int link, const void *buf, ssize_t n)
 {
 	if (sg_cap == NULL || n <= 0) {
 		return;
@@ -194,7 +195,7 @@ cap_record(int dir, const void *buf, ssize_t n)
 	uint8_t h[8];
 	memcpy(h, &ms, 4);
 	h[4] = (uint8_t)dir;
-	h[5] = 0;
+	h[5] = (uint8_t)link;                                   /* 0 L1, 1 L5 */
 	uint16_t len = (uint16_t)(n > 0xffff ? 0xffff : n);
 	memcpy(h + 6, &len, 2);
 	pthread_mutex_lock(&cap_mu);
@@ -226,6 +227,7 @@ trace_bytes(const char *dir, const void *buf, ssize_t n)
 	sg_log("%s %zd bytes: %s%s", dir, n, hex, n > 48 ? "..." : "");
 }
 void sg_set_gps_fd(int fd) { gps_fd = fd; }
+void sg_set_gps_fd2(int fd) { gps_fd2 = fd; }
 
 static int
 b___open_2(const char *path, int flags)
@@ -241,11 +243,11 @@ b_read(int fd, void *buf, size_t n)
 {
 	ssize_t r = read(fd, buf, n);
 	SETERR(r);
-	if (fd == gps_fd && r > 0) {
+	if (IS_GPS_FD(fd) && r > 0) {
 		sg_n_read++;
 		sg_b_read += (unsigned long)r;
-		trace_bytes("DSP->host", buf, r);
-		cap_record(1, buf, r);
+		trace_bytes(fd == gps_fd ? "DSP->host" : "L5 DSP->host", buf, r);
+		cap_record(1, fd == gps_fd ? 0 : 1, buf, r);
 	}
 	if (r < 0 && errno != EAGAIN && errno != EINTR) {
 		bad_fd("read", fd, n);
@@ -257,11 +259,11 @@ b_write(int fd, const void *buf, size_t n)
 {
 	ssize_t r = write(fd, buf, n);
 	SETERR(r);
-	if (fd == gps_fd && r > 0) {
+	if (IS_GPS_FD(fd) && r > 0) {
 		sg_n_write++;
 		sg_b_write += (unsigned long)r;
-		trace_bytes("host->DSP", buf, r);
-		cap_record(0, buf, r);
+		trace_bytes(fd == gps_fd ? "host->DSP" : "host->L5 DSP", buf, r);
+		cap_record(0, fd == gps_fd ? 0 : 1, buf, r);
 	}
 	if (r < 0 && errno != EAGAIN && errno != EINTR) {
 		bad_fd("write", fd, n);
@@ -273,7 +275,7 @@ static ssize_t b___write_chk(int fd, const void *buf, size_t n, size_t bl) { (vo
 static int
 b_close(int fd)
 {
-	if (fd == gps_fd) {
+	if (IS_GPS_FD(fd)) {
 		sg_log("libmnl closes the GPS fd %d (kept open)", fd);
 		return 0;
 	}
@@ -307,7 +309,7 @@ sg_gps_ioctl(int fd, unsigned long cmd, uint64_t arg)
 static int
 b_ioctl(int fd, unsigned long cmd, uint64_t arg)
 {
-	if (fd == gps_fd) {
+	if (IS_GPS_FD(fd)) {
 		return sg_gps_ioctl(fd, cmd, arg);
 	}
 	int r;
