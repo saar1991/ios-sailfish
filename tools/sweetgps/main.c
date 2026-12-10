@@ -506,6 +506,15 @@ main(int argc, char **argv)
 		loc_watch(argc > 2 ? atoi(argv[2]) : 30);
 		return 0;
 	}
+	if (argc > 1 && !strcmp(argv[1], "mg")) { /* mg.m */
+		return mg_cmd(argc - 2, argv + 2);
+	}
+	if (argc > 1 && !strcmp(argv[1], "mgset")) {
+		return mgset_cmd(argc - 2, argv + 2);
+	}
+	if (argc > 1 && !strcmp(argv[1], "ioroot")) {
+		return ioroot_cmd(argc - 2, argv + 2);
+	}
 	if (argc > 1 && !strcmp(argv[1], "objc")) { /* oslog.m: list a class's methods */
 		return objc_cmd(argc - 2, argv + 2);
 	}
