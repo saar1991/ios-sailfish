@@ -5,10 +5,13 @@
 #
 # Takes the kernel from wp210-shim\xnu-kernel.zip and writes wp210-shim\wp210-boot-NAME.img.
 # It refuses to build unless every input is the known-good one:
-#   - device tree: wp210-bigfirst-wlan.adt (in wp210-shim). It has the big cores first and the
-#     /arm-io/wlan node; without that node launchd never starts wifid (Settings shows Wi-Fi off and
+#   - device tree: wp210-bigfirst-wlan-product.adt (in wp210-shim). It has the big cores first, the
+#     /arm-io/wlan node and a /product node with the iPhone 8 product-id (tools/adt-add-product.py,
+#     2026-12-10). Without the wlan node launchd never starts wifid (Settings shows Wi-Fi off and
 #     the switch does nothing). wp210.adt is WRONG (no wlan node, cores in DT order): 0287 and the
-#     first 0313 image (2026-12-09) both broke Wi-Fi in iOS that way.
+#     first 0313 image (2026-12-09) both broke Wi-Fi in iOS that way. Without /product product-id
+#     MobileGestalt knows no model, so locationd has no location providers (Maps: no location).
+#     The previous tree, wp210-bigfirst-wlan.adt (sha256 09487b77...), is the same minus /product.
 #   - boot-args: ~/ios-sailfish/args-fbbuf2.txt (586 characters)
 #   - stock boot.img from the firmware package
 #   - the kernel must contain the "IP clocks" string (a WP210 kernel, not an old download)
@@ -20,8 +23,8 @@ NAME=${1:?usage: build-boot.sh NAME   (for example 0313w)}
 SHIM=/mnt/c/Users/artzi123/Downloads/wp210-shim
 REPO=${REPO:-$HOME/ios-sailfish}
 ZIP=$SHIM/xnu-kernel.zip
-ADT=$SHIM/wp210-bigfirst-wlan.adt
-ADT_SHA=09487b77216ea797f65ce4c185ae5a4e31d41d40277b90f968c0ebf87dffa088
+ADT=$SHIM/wp210-bigfirst-wlan-product.adt
+ADT_SHA=f54e75896a1740cd1372d3c4e1771fb252f635e71e73e20f7dbc303902c52305
 ARGS=$REPO/args-fbbuf2.txt
 ARGS_SHA=9f73a13fe91d5651488d03dad6041057456fb987b66c209782ea6bc5f1ea2eb0
 STOCK=/mnt/c/Users/artzi123/Downloads/OUKITEL_WP210_EEA_V11_20251201/boot.img
@@ -35,14 +38,14 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 for f in "$ZIP" "$ADT" "$ARGS" "$STOCK" "$REPO/tools/mkpayload.py" "$REPO/wp210/loader/build.sh"; do
 	[ -f "$f" ] || fail "missing $f"
 done
-[ "$(sha "$ADT")" = "$ADT_SHA" ] || fail "$ADT is not wp210-bigfirst-wlan.adt (sha256 $(sha "$ADT"), want ${ADT_SHA:0:16}...)"
+[ "$(sha "$ADT")" = "$ADT_SHA" ] || fail "$ADT is not wp210-bigfirst-wlan-product.adt (sha256 $(sha "$ADT"), want ${ADT_SHA:0:16}...)"
 [ "$(sha "$STOCK")" = "$STOCK_SHA" ] || fail "$STOCK is not the stock boot.img (sha256 $(sha "$STOCK"))"
 CMDLINE=$(cat "$ARGS")
 [ -n "$CMDLINE" ] || fail "$ARGS is empty"
 [ ${#CMDLINE} -le 608 ] || fail "boot-args are ${#CMDLINE} characters (limit 608)"
 [ "$(printf '%s' "$CMDLINE" | sha256sum | cut -d' ' -f1)" = "$ARGS_SHA" ] ||
 	fail "$ARGS is not args-fbbuf2.txt (${#CMDLINE} characters, want 586); if the boot-args changed on purpose, update ARGS_SHA in this script"
-echo "ok: device tree wp210-bigfirst-wlan.adt, boot-args ${#CMDLINE} characters, stock boot.img"
+echo "ok: device tree wp210-bigfirst-wlan-product.adt, boot-args ${#CMDLINE} characters, stock boot.img"
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
@@ -62,9 +65,10 @@ assert p[:8] == b'SWEETXNU', 'not a SWEETXNU payload'
 adt_off, adt_size = struct.unpack_from('<QQ', p, 0x20)
 adt = p[adt_off:adt_off + adt_size]
 assert b'wlan-pcie,sailfish' in adt, 'the device tree in the payload has no wlan node'
+assert bytes.fromhex('a9b014bc70d7a991a4db2d1a541562864426b318') in adt, 'the device tree in the payload has no iPhone 8 product-id'
 cmd = p[0x48:0x48 + 608].split(b'\0')[0].decode()
 assert cmd == sys.argv[2], 'the boot-args in the payload differ'
-print('ok: payload has the wlan node and the boot-args')
+print('ok: payload has the wlan node, the product-id and the boot-args')
 EOF
 
 cd "$REPO/wp210/loader"
