@@ -708,6 +708,17 @@ main(int argc, char **argv)
 	r = reg(cb_table);
 	sg_log("mtk_gps_sys_function_register -> %d", r);
 
+	/* started by serve right after boot (2026-12-10 21:19, uptime 7.8 s): the GPS links may not exist yet */
+	for (int i = 0; i < 90 && !stop_now && (access("/dev/gpsdl0", F_OK) != 0 || (opt_l5 && access("/dev/gpsdl1", F_OK) != 0));
+	    i++) {
+		if (i == 0) {
+			sg_log("waiting for /dev/gpsdl0%s (early in boot?)", opt_l5 ? " and /dev/gpsdl1" : "");
+		}
+		if (opt_service && serve_says_stop()) {
+			stop_now = 1;
+		}
+		sleep(1);
+	}
 	int fd = open("/dev/gpsdl0", O_RDWR);
 	if (fd < 0) {
 		sg_log("open /dev/gpsdl0: %s", strerror(errno));
