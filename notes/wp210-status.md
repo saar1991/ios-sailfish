@@ -2330,3 +2330,20 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - `gpu 0`: SHADER/L2 PWROFF went to READY 0 at once, then POWER_OFF (168 us), and all domains are off again.
   - **The CSF firmware** is /vendor/firmware/mali_csffw.bin (= mali_csffw_reload.bin, 258048 bytes, sha256 de22d2fc…; kept off GitHub; extracted with debugfs to /home/claude/gpu/fw). Header magic 0xc3f13a6e, v0.1, entries up to 0x300. It is Panthor's format: `config` at VA 0 (R), code at 0x1000000 (64 KiB RX), data at 0x2000000 (248 KiB + 2 x 4 KiB RWZ), a read-only copy at 0x2800000, protected sections at 0x3000000 (P), and **`shared` at 0x4000000 (592 KiB RW, shared, cache mode 3; 8 KiB initial data)**. It also has config options (iterator suspend, log verbosity), trace buffers (fwutf, firmware trace, fwlog, benchmark, timeline) and build info. The same arch as linux-firmware arm/mali/arch10.8 (Panthor on RK3588).
   - **GPU MPU:** gpueb_gpumpu (IPI_ID_GPUMPU, MEM_ID_MPU page table) has no MEM_ID_MPU in the WP210 DT, so it presumably is not used.
+- **GPU stage 2 = xnu 0319 (kwt b2e909d, xnu run 48644615481): boot the MCU with its CSF firmware, as kbase r32p1 kbase_csf_firmware_init / Panthor panthor_fw_init.**
+  - **Firmware delivery:** the kernel reads `/private/var/mobile/gpu/mali_csffw.bin` (vnode read, at most 1 MiB). The user copies it there; it is the phone's own vendor file (sha256 de22d2fc…) and stays off GitHub.
+  - **`gpu 6`:**
+    - POWER_ON if mfg1 is off; refuses if MCU_STATUS != 0.
+    - Soft reset (GPU_COMMAND 0x101, wait for RESET_COMPLETED), then COHERENCY_ENABLE = 31 (none: the DT has no coherency).
+    - Parses the entries. Each IFACE section that is not protected goes into physically contiguous, zeroed kernel memory (kmem_alloc_contig): data copied, the rest zero, then dc civac. Protected sections are skipped, as kbase does without a protected memory allocator; Panthor also ignores the CONFIG/TRACE entries.
+    - Maps each section at its MCU VA in our own 4-level AArch64 4K page tables (a 128 KiB pool of 4 KiB tables; 8 are used).
+      - ATE = PA | memattr index << 2 | RW 1 << 6 or RO 3 << 6 | AF 1 << 10 | 3, plus NX bit 54 when not executable. Tables = PA | AF | 3.
+      - The memattr index follows convert_mem_flags: cache mode 1 (cached) → index 0 (0x88). Every other mode becomes "none" without coherency → index 5 (0x4c). So `shared` (mode 3) is non-cacheable for the MCU.
+    - L2 on. AS0: TRANSCFG 0x42000006 (AArch64 4K, PTW write-back, read-allocate), TRANSTAB = L0 PA, MEMATTR 0x084c8d888d8f88 (kbase CSF indices 0-6), then AS_COMMAND UPDATE.
+    - MCU_CONTROL = AUTO (2). Waits up to 2 s for JOB_IRQ_RAWSTAT bit 31 (global interface); an MMU IRQ or GPU_FAULT ends the wait early.
+    - Logs MCU_STATUS, the IRQ raw states, GPU and AS0 fault status/address, and AS_STATUS. Then GLB_VERSION, FEATURES, INPUT_VA/OUTPUT_VA, GROUP_NUM/STRIDE, PRFCNT_SIZE and INSTR_FEATURES, and the first 0x80 bytes of `shared`. Our mapping is cached, so its lines are cleaned and invalidated before the read.
+  - **`gpu 7`:** MCU_CONTROL = DISABLE, wait for MCU_STATUS 0, log the faults. **`gpu 0`** now halts the MCU before the PWROFF/POWER_OFF.
+  - Memory is allocated once per boot. A second `gpu 6` copies the sections again into the same memory.
+  - Also: the MFG RPC value is now on its own log line (it was cut).
+  - **Expected:** "MCU BOOTED", with GLB_VERSION non-zero (Panthor expects major 1-3 on arch 10.8) and GROUP_NUM about 16.
+  - **If it fails, what the log tells:** AS0 FAULTSTATUS/ADDRESS = a missing mapping or wrong attributes. GPU_FAULTSTATUS 0x80-0x8a = a bus, shareability or cacheability fault (EMI/MPU or the coherency setting). Nothing at all = the MCU did not start.
