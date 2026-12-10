@@ -1,0 +1,501 @@
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+index 4c459c9..1741472 100644
+--- a/bsd/dev/wp210_gpu.c
++++ b/bsd/dev/wp210_gpu.c
+@@ -19,6 +19,26 @@
+  * plus, while mfg1 is on, MFG top config (0x13fbf000: QCHANNEL, TIMESTAMP, DEBUG_TOP, the PDC "active power"
+  * enables) and MFG RPC 0x13f90000 + 0x1048.
+  *
++ * 0319, stage 2: boot the GPU's MCU with its CSF firmware (mali_csffw.bin from the phone's vendor partition, copied
++ * to /private/var/mobile/gpu/mali_csffw.bin), the way kbase r32p1 does it (csf/mali_kbase_csf_firmware.c
++ * kbase_csf_firmware_init: soft reset, load the interface entries into the MCU's address space AS0, L2 on,
++ * load_mmu_tables, MCU_CONTROL = AUTO, wait for the global interface interrupt, read the global interface):
++ *   gpu 6  POWER_ON if needed, soft reset (GPU_COMMAND 0x101, RESET_COMPLETED), COHERENCY_ENABLE = none (31),
++ *          the firmware's IFACE entries (not the protected ones: there is no protected memory allocator, as kbase
++ *          skips them without one) into physically contiguous kernel memory, mapped at their MCU virtual addresses
++ *          in our own 4-level page tables (AArch64 4 KiB granule, as mali_kbase_mmu_mode_aarch64.c: ATE = PA |
++ *          memattr index << 2 | access RW 1 << 6 / RO 3 << 6 | access flag 1 << 10 | 3, NX bit 54; table = PA |
++ *          1 << 10 | 3), memattr indices as kbase_mmu_get_as_setup (cached sections index 0 = 0x88; the shared
++ *          section is "cached coherent", which without system coherency becomes non-cacheable, index 5 = 0x4c),
++ *          L2 on, AS0 = TRANSTAB / MEMATTR / TRANSCFG (AArch64 4K, page-table walks write-back, read-allocate) +
++ *          UPDATE, MCU_CONTROL = AUTO, then up to 2 s for JOB_IRQ_RAWSTAT bit 31 (global interface); faults
++ *          (MMU AS0, GPU) end the wait early. Logs the global interface (GLB_VERSION, features, input/output
++ *          blocks, groups) from the shared section at MCU VA 0x4000000 (our mapping of it is cached: its lines
++ *          are cleaned and invalidated before reading).
++ *   gpu 7  MCU_CONTROL = DISABLE and wait for MCU_STATUS 0
++ *   gpu 0  also stops the MCU first.
++ * The memory is allocated once per boot and kept (a second gpu 6 copies the sections again).
++ *
+  * The phone's Android (vendor_dlkm mtk_gpufreq_mt6895.ko / mtk_gpufreq_wrapper.ko / gpueb.ko, DT gpufreq_wrapper
+  * gpueb-support = 1) does not power the GPU itself: gpufreq_power_control() sends CMD_POWER_CONTROL to GPUEB, a
+  * MediaTek microcontroller beside the GPU, which runs the buck / MTCMOS / clock sequence. The bootloader loads and
+@@ -44,8 +64,17 @@
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <kern/kalloc.h>
++#include <sys/vnode.h>
++#include <sys/proc.h>
++#include <sys/fcntl.h>
++#include <sys/uio.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+ extern void sweet_log_kick(void);
+ 
+ #define GU_SPM_PA        0x1c001000u
+@@ -99,7 +128,7 @@ gu_map(void)
+ 		gu_reg = ml_io_map(GU_EB_REG_PA, 0x1000);
+ 	}
+ 	if (gu_mali == 0) {
+-		gu_mali = ml_io_map(GU_MALI_PA, 0x1000);
++		gu_mali = ml_io_map(GU_MALI_PA, 0x4000);         /* GPU control, job control (0x1000), MMU (0x2000) */
+ 	}
+ 	if (gu_mfgtop == 0) {
+ 		gu_mfgtop = ml_io_map(GU_MFGTOP_PA, 0x1000);
+@@ -258,6 +287,11 @@ gu_mali_power_down(void)
+ 		return;
+ 	}
+ 	int us = 0;
++	if (gu_rd(gu_mali, 0x704) != 0) {
++		gu_wr(gu_mali, 0x700, 0);
++		uint32_t v = gu_mali_wait(0x704, 0xffffffffu, 0, 100, &us);
++		printf("SWEET GPU: MCU_CONTROL = DISABLE: MCU_STATUS %#x after %d us\n", v, us);
++	}
+ 	uint32_t sc = gu_rd(gu_mali, 0x140), l2 = gu_rd(gu_mali, 0x160);
+ 	if (sc) {
+ 		gu_wr(gu_mali, 0x1c0, sc);
+@@ -297,12 +331,407 @@ gu_mali_log(uint32_t on)
+ 	for (size_t i = 0; i < sizeof(top) / sizeof(top[0]) && n < sizeof(line); i++) {
+ 		n += (size_t)snprintf(line + n, sizeof(line) - n, " %x:%x", top[i], gu_rd(gu_mfgtop, top[i]));
+ 	}
+-	printf("SWEET GPU: MFG top config (0x13fbf000 +)%s; MFG RPC +0x1048 %#x\n", line, gu_rd(gu_mfgrpc, 0x048));
++	printf("SWEET GPU: MFG top config (0x13fbf000 +)%s\n", line);
++	printf("SWEET GPU: MFG RPC +0x1048 %#x\n", gu_rd(gu_mfgrpc, 0x048));
+ 	uint32_t id = gu_rd(gu_mali, 0x000);
+ 	printf("SWEET GPU: GPU_ID %#x: arch %u.%u.%u, product major %u, version r%up%u (status %u)\n", id, id >> 28,
+ 	    (id >> 24) & 0xfu, (id >> 20) & 0xfu, (id >> 16) & 0xfu, (id >> 12) & 0xfu, (id >> 4) & 0xffu, id & 0xfu);
+ }
+ 
++/* ------------------------------------------------------------------ 0319: stage 2, the MCU and its firmware */
++
++#define GU_FW_PATH       "/private/var/mobile/gpu/mali_csffw.bin"
++#define GU_FW_MAX        (1024u * 1024u)
++#define GU_PT_POOL       (32u * 4096u)            /* 32 page tables of 4 KiB, contiguous */
++#define GU_SECTIONS_MAX  16u
++#define GU_SHARED_VA     0x04000000u
++
++/* Mali registers used here (mali_kbase_gpu_regmap.h, _csf.h) */
++#define M_GPU_IRQ_RAWSTAT  0x020u
++#define M_GPU_IRQ_CLEAR    0x024u
++#define M_GPU_COMMAND      0x030u
++#define M_GPU_FAULTSTATUS  0x03cu
++#define M_GPU_FAULTADDR_LO 0x040u
++#define M_GPU_FAULTADDR_HI 0x044u
++#define M_COHERENCY_ENABLE 0x304u
++#define M_MCU_CONTROL      0x700u
++#define M_MCU_STATUS       0x704u
++#define M_JOB_IRQ_RAWSTAT  0x1000u
++#define M_JOB_IRQ_CLEAR    0x1004u
++#define M_MMU_IRQ_RAWSTAT  0x2000u
++#define M_MMU_IRQ_CLEAR    0x2004u
++#define M_AS0              0x2400u
++#define AS_TRANSTAB_LO     0x00u
++#define AS_TRANSTAB_HI     0x04u
++#define AS_MEMATTR_LO      0x08u
++#define AS_MEMATTR_HI      0x0cu
++#define AS_COMMAND         0x18u
++#define AS_FAULTSTATUS     0x1cu
++#define AS_FAULTADDR_LO    0x20u
++#define AS_FAULTADDR_HI    0x24u
++#define AS_STATUS          0x28u
++#define AS_TRANSCFG_LO     0x30u
++#define AS_TRANSCFG_HI     0x34u
++
++/* page table entries, mali_kbase_mmu_mode_aarch64.c */
++#define PTE_TABLE          3ull
++#define PTE_PAGE           3ull
++#define PTE_AF             (1ull << 10)
++#define PTE_RW             (1ull << 6)
++#define PTE_RO             (3ull << 6)
++#define PTE_NX             (1ull << 54)
++#define MEMATTR_IDX_CACHED 0ull                     /* AS_MEMATTR_INDEX_IMPL_DEF_CACHE_POLICY: 0x88 */
++#define MEMATTR_IDX_NC     5ull                     /* AS_MEMATTR_INDEX_NON_CACHEABLE: 0x4c */
++
++/* kbase_mmu_get_as_setup (CSF): indices 0..6 */
++#define GU_MEMATTR         (0x88ull | 0x8full << 8 | 0x8dull << 16 | 0x88ull << 24 | 0x8dull << 32 | 0x4cull << 40 | \
++	                    0x08ull << 48)
++/* AARCH64_4K (6) | PTW_MEMATTR_WRITE_BACK (2 << 24) | R_ALLOCATE (1 << 30); no PTW_SH: no system coherency */
++#define GU_TRANSCFG        (6ull | 2ull << 24 | 1ull << 30)
++
++/* firmware entry flags (CSF_FIRMWARE_ENTRY_*) */
++#define FWE_READ           (1u << 0)
++#define FWE_WRITE          (1u << 1)
++#define FWE_EXECUTE        (1u << 2)
++#define FWE_PROTECTED      (1u << 5)
++#define FWE_ZERO           (1u << 31)
++
++struct gu_section {
++	uint32_t flags, va, size, data_start, data_end;
++	vm_offset_t kva;                                /* the kernel's (cached) mapping */
++	uint64_t pa;
++};
++
++static struct gu_section gu_sec[GU_SECTIONS_MAX];
++static uint32_t gu_nsec;
++static vm_offset_t gu_pt_va;
++static uint64_t gu_pt_pa;
++static uint32_t gu_pt_used;
++static uint64_t gu_l0_pa;
++static vm_offset_t gu_shared_kva;
++static uint32_t gu_shared_size;
++
++static int
++gu_file_read(const char *path, uint8_t **bufp, uint32_t *lenp, uint32_t max)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	int resid = 0;
++	int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	uint8_t *buf = kalloc_data(max, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		(void)vnode_close(vp, FREAD, ctx);
++		return ENOMEM;
++	}
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)max, 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx),
++	    &resid, vfs_context_proc(ctx));
++	(void)vnode_close(vp, FREAD, ctx);
++	if (error == 0 && resid == 0) {
++		error = EFBIG;
++	}
++	if (error) {
++		kfree_data(buf, max);
++		return error;
++	}
++	*bufp = buf;
++	*lenp = max - (uint32_t)resid;
++	return 0;
++}
++
++/* physically contiguous, zeroed, wired kernel memory; its PA (0 on failure) */
++static uint64_t
++gu_alloc(vm_offset_t *va, vm_size_t size)
++{
++	if (kmem_alloc_contig(kernel_map, va, round_page(size), PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return 0;
++	}
++	return ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)*va));
++}
++
++/* the next 4 KiB page table from the pool: its PA, kernel pointer in *t */
++static uint64_t
++gu_pt_new(uint64_t **t)
++{
++	if (gu_pt_used >= GU_PT_POOL / 4096u) {
++		return 0;
++	}
++	uint32_t off = 4096u * gu_pt_used++;
++	*t = (uint64_t *)(gu_pt_va + off);
++	return gu_pt_pa + off;
++}
++
++static uint64_t *
++gu_pt_kva(uint64_t pa)
++{
++	return (uint64_t *)(gu_pt_va + (vm_offset_t)(pa - gu_pt_pa));
++}
++
++/* map one 4 KiB GPU page at va to pa with the given attribute bits */
++static int
++gu_map_page(uint64_t va, uint64_t pa, uint64_t attr)
++{
++	uint64_t *t = gu_pt_kva(gu_l0_pa);
++	for (int level = 0; level < 3; level++) {
++		uint32_t idx = (uint32_t)(va >> (39 - 9 * level)) & 511u;
++		if ((t[idx] & 3ull) != PTE_TABLE) {
++			uint64_t *nt = NULL;
++			uint64_t npa = gu_pt_new(&nt);
++			if (npa == 0) {
++				return ENOMEM;
++			}
++			t[idx] = npa | PTE_AF | PTE_TABLE;
++		}
++		t = gu_pt_kva(t[idx] & 0x000ffffffffff000ull);
++	}
++	t[(va >> 12) & 511u] = (pa & 0x000ffffffffff000ull) | attr | PTE_AF | PTE_PAGE;
++	return 0;
++}
++
++/* parse the firmware, allocate and fill its sections, build the page tables (memory once per boot) */
++static int
++gu_fw_load(void)
++{
++	uint8_t *fw = NULL;
++	uint32_t len = 0;
++	int error = gu_file_read(GU_FW_PATH, &fw, &len, GU_FW_MAX);
++	if (error) {
++		printf("SWEET GPU: firmware %s: read error %d\n", GU_FW_PATH, error);
++		return error;
++	}
++	uint32_t magic = 0, end = 0, hash = 0;
++	memcpy(&magic, fw, 4);
++	memcpy(&hash, fw + 8, 4);
++	memcpy(&end, fw + 0x10, 4);
++	printf("SWEET GPU: firmware %s: %u bytes, magic %#x, header v%u.%u, version hash %#x, entries up to %#x\n",
++	    GU_FW_PATH, len, magic, fw[5], fw[4], hash, end);
++	if (len < 0x14 || magic != 0xc3f13a6eu || fw[5] != 0 || end > len) {
++		printf("SWEET GPU: not a CSF firmware image this code understands\n");
++		error = EINVAL;
++		goto out;
++	}
++	int first = (gu_pt_va == 0);
++	if (first) {
++		gu_pt_pa = gu_alloc(&gu_pt_va, GU_PT_POOL);
++		if (gu_pt_pa == 0) {
++			printf("SWEET GPU: page table pool: allocation failed\n");
++			error = ENOMEM;
++			goto out;
++		}
++		uint64_t *l0 = NULL;
++		gu_l0_pa = gu_pt_new(&l0);
++	}
++	uint32_t n = 0;
++	for (uint32_t off = 0x14; off + 4 <= end;) {
++		uint32_t h = 0;
++		memcpy(&h, fw + off, 4);
++		uint32_t type = h & 0xffu, size = (h >> 8) & 0xffu;
++		if (size < 4 || off + size > end) {
++			printf("SWEET GPU: entry at %#x: bad size %u\n", off, size);
++			error = EINVAL;
++			goto out;
++		}
++		if (type == 0 && size >= 24) {                /* IFACE: flags, va start/end, data start/end, name */
++			uint32_t e[5];
++			memcpy(e, fw + off + 4, sizeof(e));
++			char name[24] = "";
++			uint32_t nl = MIN(size - 24, (uint32_t)sizeof(name) - 1);
++			memcpy(name, fw + off + 24, nl);
++			if ((e[0] & FWE_PROTECTED) || e[2] <= e[1] || e[4] < e[3] || e[4] > len || ((e[1] | e[2]) & 0xfffu) ||
++			    e[4] - e[3] > e[2] - e[1]) {
++				printf("SWEET GPU: entry at %#x: IFACE flags %#x va %#x-%#x data %#x-%#x '%s': skipped%s\n", off, e[0],
++				    e[1], e[2], e[3], e[4], name, (e[0] & FWE_PROTECTED) ? " (protected)" : " (bad)");
++				off += size;
++				continue;
++			}
++			if (n >= GU_SECTIONS_MAX) {
++				error = E2BIG;
++				goto out;
++			}
++			struct gu_section *sec = &gu_sec[n];
++			if (!first && (sec->va != e[1] || sec->size != e[2] - e[1])) {
++				printf("SWEET GPU: the firmware changed since the first load: reboot first\n");
++				error = EINVAL;
++				goto out;
++			}
++			sec->flags = e[0];
++			sec->va = e[1];
++			sec->size = e[2] - e[1];
++			sec->data_start = e[3];
++			sec->data_end = e[4];
++			if (first) {
++				sec->pa = gu_alloc(&sec->kva, sec->size);
++				if (sec->pa == 0) {
++					printf("SWEET GPU: section %#x (%u bytes): allocation failed\n", sec->va, sec->size);
++					error = ENOMEM;
++					goto out;
++				}
++			} else {
++				bzero((void *)sec->kva, sec->size);
++			}
++			memcpy((void *)sec->kva, fw + sec->data_start, sec->data_end - sec->data_start);
++			flush_dcache64((addr64_t)sec->kva, sec->size, FALSE);
++			/* convert_mem_flags: only "cached" (1) stays cached; the coherent modes become "none" without coherency */
++			int nc = ((sec->flags >> 3) & 3u) != 1u;
++			uint64_t attr = ((nc ? MEMATTR_IDX_NC : MEMATTR_IDX_CACHED) << 2) |
++			    ((sec->flags & FWE_WRITE) ? PTE_RW : PTE_RO) | ((sec->flags & FWE_EXECUTE) ? 0 : PTE_NX);
++			if (first) {
++				for (uint32_t p = 0; p < sec->size; p += 4096u) {
++					error = gu_map_page(sec->va + p, sec->pa + p, attr);
++					if (error) {
++						printf("SWEET GPU: page tables: pool exhausted at %#x\n", sec->va + p);
++						goto out;
++					}
++				}
++				if (sec->va == GU_SHARED_VA) {
++					gu_shared_kva = sec->kva;
++					gu_shared_size = sec->size;
++				}
++			}
++			printf("SWEET GPU: section '%s' flags %#x: MCU %#x-%#x <- PA %#llx, %u bytes of data, %s %s%s\n", name,
++			    sec->flags, sec->va, sec->va + sec->size, (unsigned long long)sec->pa, sec->data_end - sec->data_start,
++			    nc ? "non-cacheable" : "cached", (sec->flags & FWE_WRITE) ? "RW" : "RO",
++			    (sec->flags & FWE_EXECUTE) ? " X" : "");
++			n++;
++		}
++		off += size;
++	}
++	gu_nsec = n;
++	flush_dcache64((addr64_t)gu_pt_va, GU_PT_POOL, FALSE);
++	printf("SWEET GPU: %u sections loaded, %u page tables, L0 at PA %#llx; shared interface %s\n", n, gu_pt_used,
++	    (unsigned long long)gu_l0_pa, gu_shared_kva ? "mapped" : "MISSING");
++	error = gu_shared_kva ? 0 : ENOENT;
++out:
++	kfree_data(fw, GU_FW_MAX);
++	return error;
++}
++
++/* the shared section is non-cacheable for the MCU and cached for us: drop our lines before reading what it wrote */
++static void
++gu_sh_sync(uint32_t len)
++{
++	flush_dcache64((addr64_t)gu_shared_kva, MIN(len, gu_shared_size), FALSE);
++}
++
++static uint32_t
++gu_sh_rd(uint32_t off)
++{
++	return off + 4 <= gu_shared_size ? *(volatile uint32_t *)(gu_shared_kva + off) : 0xdeadbeefu;
++}
++
++static void
++gu_faults_log(const char *when)
++{
++	printf("SWEET GPU: %s: MCU_STATUS %#x, JOB_IRQ_RAWSTAT %#x, GPU_IRQ_RAWSTAT %#x (GPU_FAULTSTATUS %#x at %#x%08x), "
++	    "MMU_IRQ_RAWSTAT %#x (AS0 FAULTSTATUS %#x at %#x%08x, STATUS %#x)\n", when, gu_rd(gu_mali, M_MCU_STATUS),
++	    gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT), gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT), gu_rd(gu_mali, M_GPU_FAULTSTATUS),
++	    gu_rd(gu_mali, M_GPU_FAULTADDR_HI), gu_rd(gu_mali, M_GPU_FAULTADDR_LO), gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT),
++	    gu_rd(gu_mali, M_AS0 + AS_FAULTSTATUS), gu_rd(gu_mali, M_AS0 + AS_FAULTADDR_HI),
++	    gu_rd(gu_mali, M_AS0 + AS_FAULTADDR_LO), gu_rd(gu_mali, M_AS0 + AS_STATUS));
++}
++
++/* gpu 6 */
++static void
++gu_mcu_boot(void)
++{
++	uint32_t reply[GU_MSG_WORDS] = {0};
++	int us = 0;
++	uint32_t on = gu_mfg_log("before");
++	if ((on & 1u) == 0) {
++		if (gu_ipi(GU_CMD_POWER_CONTROL, 0, 1, reply) != 0) {
++			return;
++		}
++		delay(1000);
++		on = gu_mfg_log("after POWER_ON");
++		if ((on & 1u) == 0) {
++			printf("SWEET GPU: mfg1 did not come on\n");
++			return;
++		}
++	}
++	if (gu_rd(gu_mali, M_MCU_STATUS) != 0) {
++		printf("SWEET GPU: the MCU runs already (MCU_STATUS %#x): gpu 7 or gpu 0 first\n", gu_rd(gu_mali, M_MCU_STATUS));
++		return;
++	}
++	/* soft reset (kbase_pm_do_reset) */
++	gu_wr(gu_mali, M_GPU_IRQ_CLEAR, 0xffffffffu);
++	gu_wr(gu_mali, M_GPU_COMMAND, 0x101u);
++	uint32_t v = gu_mali_wait(M_GPU_IRQ_RAWSTAT, 0x100u, 0x100u, 100, &us);
++	printf("SWEET GPU: soft reset: GPU_IRQ_RAWSTAT %#x after %d us\n", v, us);
++	if ((v & 0x100u) == 0) {
++		return;
++	}
++	gu_wr(gu_mali, M_GPU_IRQ_CLEAR, 0xffffffffu);
++	gu_wr(gu_mali, M_COHERENCY_ENABLE, 31u);
++	if (gu_fw_load() != 0) {
++		return;
++	}
++	/* L2 (kbase_pm_wait_for_l2_powered) */
++	uint32_t l2 = gu_rd(gu_mali, 0x120);
++	gu_wr(gu_mali, 0x1a0, l2);
++	v = gu_mali_wait(0x160, l2, l2, 50, &us);
++	printf("SWEET GPU: L2_READY %#x after %d us\n", v, us);
++	if ((v & l2) != l2) {
++		return;
++	}
++	/* AS0, the MCU's address space (load_mmu_tables -> kbase_mmu_hw_configure) */
++	gu_wr(gu_mali, M_AS0 + AS_TRANSCFG_LO, (uint32_t)GU_TRANSCFG);
++	gu_wr(gu_mali, M_AS0 + AS_TRANSCFG_HI, (uint32_t)(GU_TRANSCFG >> 32));
++	gu_wr(gu_mali, M_AS0 + AS_TRANSTAB_LO, (uint32_t)gu_l0_pa);
++	gu_wr(gu_mali, M_AS0 + AS_TRANSTAB_HI, (uint32_t)(gu_l0_pa >> 32));
++	gu_wr(gu_mali, M_AS0 + AS_MEMATTR_LO, (uint32_t)GU_MEMATTR);
++	gu_wr(gu_mali, M_AS0 + AS_MEMATTR_HI, (uint32_t)(GU_MEMATTR >> 32));
++	gu_wr(gu_mali, M_AS0 + AS_COMMAND, 1u);         /* UPDATE */
++	v = gu_mali_wait(M_AS0 + AS_STATUS, 1u, 0, 10, &us);
++	printf("SWEET GPU: AS0 TRANSTAB %#llx MEMATTR %#llx TRANSCFG %#llx: UPDATE, AS_STATUS %#x after %d us\n",
++	    (unsigned long long)gu_l0_pa, GU_MEMATTR, GU_TRANSCFG, v, us);
++	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
++	gu_wr(gu_mali, M_MMU_IRQ_CLEAR, 0xffffffffu);
++	gu_wr(gu_mali, M_GPU_IRQ_CLEAR, 0xffffffffu);
++	/* boot (kbase_csf_firmware_enable_mcu: AUTO) and wait for the global interface interrupt */
++	gu_wr(gu_mali, M_MCU_CONTROL, 2u);
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	int t;
++	for (t = 0; t < 200000; t++) {
++		if ((gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT) & 0x80000000u) || gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) ||
++		    (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
++			break;
++		}
++		delay(10);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	gu_faults_log((gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT) & 0x80000000u) ? "MCU BOOTED (global interface interrupt)" :
++	    "MCU boot: no global interface interrupt");
++	printf("SWEET GPU: after %llu us\n", (unsigned long long)(ns / 1000));
++	gu_sh_sync(0x1000);
++	uint32_t ver = gu_sh_rd(0x00);
++	printf("SWEET GPU: global interface: GLB_VERSION %#x (%u.%u.%u), FEATURES %#x, INPUT_VA %#x, OUTPUT_VA %#x, "
++	    "GROUP_NUM %u, GROUP_STRIDE %#x, PRFCNT_SIZE %#x, INSTR_FEATURES %#x\n", ver, ver >> 24, (ver >> 16) & 0xffu,
++	    ver & 0xffffu, gu_sh_rd(0x04), gu_sh_rd(0x08), gu_sh_rd(0x0c), gu_sh_rd(0x10), gu_sh_rd(0x14), gu_sh_rd(0x18),
++	    gu_sh_rd(0x1c));
++	for (uint32_t o = 0; o < 0x80; o += 0x20) {
++		printf("SWEET GPU:   shared +%#x: %08x %08x %08x %08x %08x %08x %08x %08x\n", o, gu_sh_rd(o), gu_sh_rd(o + 4),
++		    gu_sh_rd(o + 8), gu_sh_rd(o + 12), gu_sh_rd(o + 16), gu_sh_rd(o + 20), gu_sh_rd(o + 24), gu_sh_rd(o + 28));
++	}
++}
++
++/* gpu 7 */
++static void
++gu_mcu_halt(void)
++{
++	if ((gu_mfg_log("now") & 1u) == 0) {
++		printf("SWEET GPU: gpu 7: the GPU is powered off\n");
++		return;
++	}
++	int us = 0;
++	gu_wr(gu_mali, M_MCU_CONTROL, 0);
++	uint32_t v = gu_mali_wait(M_MCU_STATUS, 0xffffffffu, 0, 100, &us);
++	printf("SWEET GPU: MCU_CONTROL = DISABLE: MCU_STATUS %#x after %d us\n", v, us);
++	gu_faults_log("after halt");
++}
++
+ int wp210_gpu(uint32_t n);
+ int
+ wp210_gpu(uint32_t n)
+@@ -345,6 +774,12 @@ wp210_gpu(uint32_t n)
+ 	case 5:
+ 		gu_mali_power_up();
+ 		break;
++	case 6:
++		gu_mcu_boot();
++		break;
++	case 7:
++		gu_mcu_halt();
++		break;
+ 	case 0:
+ 		gu_mali_power_down();
+ 		if (gu_ipi(GU_CMD_POWER_CONTROL, 0, 0, reply) == 0) {
+@@ -354,7 +789,7 @@ wp210_gpu(uint32_t n)
+ 		(void)gu_mfg_log("after POWER_OFF");
+ 		break;
+ 	default:
+-		printf("SWEET GPU: gpu %u: unknown (1 look, 2 + GPUEB questions, 3 + power on, 4 GPU registers, 5 L2 + shader cores on, 0 power off)\n", n);
++		printf("SWEET GPU: gpu %u: unknown (1 look, 2 + GPUEB questions, 3 + power on, 4 GPU registers, 5 L2 + shader cores on, 6 boot the MCU, 7 halt it, 0 power off)\n", n);
+ 		error = EINVAL;
+ 		break;
+ 	}
