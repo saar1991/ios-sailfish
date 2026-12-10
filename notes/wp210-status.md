@@ -2242,3 +2242,8 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     - **Stopping a run:** service runs also stop on "stop"/EOF on stdin (a pipe from serve), and the main loop re-installs and unblocks the SIGTERM/INT/HUP handlers every second, logging when they had been replaced. The stop sequence records its step, and a watchdog exits the run 40 s after the stop starts and names the hung step (exit 4).
     - **Clearing the simulation:** serve clears the simulated location (CLSimulationManager stop/clear/flush) after any run that did not exit 0.
     - **Lost fix:** every run stops the simulation after 10 s without a new fix ("loc: no fix for 10 s"), so locationd stops repeating the last GPS position (repeat behaviour 1) and falls back to Wi-Fi. The next fix restarts it.
+- **serve test 2 (26th commit, `serve 1200` from 19:59):**
+  - Run 1 (wanted 19:59:29, not wanted 20:02:21, stop 20:03:51) **ended with status 4 after 40 s = the stop watchdog**, so a step of the stop sequence hung. serve cleared the simulated location.
+  - Run 2 (wanted 20:05:26): **first fix at about t+5 s** (hot start; the first fixes show a speed of 6-8 m/s). By t+61 the fix was lost (back at the PC, 15 in view, 0 used).
+  - User: GPS came back fine after 3 min on the Home screen.
+  - servestat.sh now also shows "loc: no fix", "stop:", "mtk_gps_mnl_stop" and "handler was replaced" lines. Asked for run 1's stop lines from serve-run.prev.txt.
