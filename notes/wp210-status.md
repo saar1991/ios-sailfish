@@ -2265,3 +2265,8 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - 5 s later GPS was wanted (some client right after boot). Run 195 exited 1 at uptime 7.8 s with **"open /dev/gpsdl0: No such file or directory"**: the GPS links do not exist that early. serve retried after 30 s, but the demand was gone by 21:19:28.
   - **28th commit (run 48627213614):** a GPS run waits up to 90 s for /dev/gpsdl0 (and /dev/gpsdl1 with L5), logging "waiting for /dev/gpsdl0…", and also reacts to serve's stop pipe while waiting.
   - To update the boot service: rm + scp + chmod as always, then reboot (the running serve keeps the old inode).
+- **Boot service with the 28th commit (reboot 21:23):**
+  - At shutdown the old serve logged "ending: signal 15 / stopped". The new serve (pid 57, 21:24:04) got the usual right-after-boot GPS request at 21:24:09. Run 198 ran normally and **stopped cleanly (status 0) 1 s after the 90 s hold**.
+  - Window test: run 319 (21:26:26) had its first fix about 17 s after start (7.3 m, then 5.7 m). The first altitudes were off (about -120 m, ±68 m vertical).
+  - **GPS on demand is done:** locationd asks, serve starts the GPS, fixes reach the apps, and serve stops the GPS 90 s after the last app; it starts at boot from launchd.plist.
+  - Open follow-ups: MobileGestalt gps=false / DeviceSupportsNavigation=false (no gps-capable in /product, possibly limits Maps navigation); the Settings Location Services row (CoreTelephony); Metal for the map; the boot-time GPS request costs one ~2 min GPS session per boot.
