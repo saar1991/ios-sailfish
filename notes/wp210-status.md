@@ -2291,3 +2291,14 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   4. Rasterizer and render passes on the CPU (tiles, all cores), then CAMetalLayer drawables backed by IOSurfaces that CA composites.
   5. Turn it on for Maps and fill in what VectorKit uses.
   - **Later: Mali-G610 hardware.** It needs a kernel GPU driver (Panthor/kbase class) in XNU plus a hardware back end; that is a separate, larger project.
+- **User (21:47): use the real GPU (Mali), not a CPU Metal.** What is available:
+  - **The GPU:** WP210 DT `mali@13000000` (compatible mediatek,mali / arm,mali-valhall, regs 0x13000000+0x480000), IRQs SPI 0x200-0x204 named GPU/MMU/JOB/EVENT/PWR, operating-points-v2, protected-memory-allocator. This is the Mali-G610 MC6 (Valhall, CSF).
+  - **Vendor modules (/home/claude/fw/vendor_dlkm):** mali_kbase_mt6895.ko (**kbase r32p1-01eac0**, firmware mali_csffw.bin), mali_mgm/prot_alloc, mtk_gpufreq_mt6895.ko, mtk_gpufreq_wrapper.ko, gpueb.ko, ged.ko, mtk_gpu_hal/qos/power_throttling. The vendor firmware files mali_csffw.bin and mali_csffw_reload.bin are in vendor_a. gpueb.img is a partition in the stock firmware.
+  - **GPU power is behind GPUEB** (a MediaTek microcontroller at 0x13c00000, DT gpueb, gpufreq_wrapper gpueb-support 1, reserved memory 0x7b700000+2 MB). gpufreq_v2 sends CMD_POWER_CONTROL etc. by IPI (mailbox at 0x13c62000) to the GPUEB firmware. gpueb_init.c loads no firmware, so the bootloader (LK) presumably loads and starts it, and it may already run when XNU boots.
+  - **Source:** OnePlusOSS android_kernel_5.10_oneplus_mt6895 (sparse clone at /home/claude/oneplusoss/…) now also has drivers/gpu/mediatek/gpufreq/v2 (gpufreq_mt6895.c also has the AP-side power sequence: buck, MTCMOS, clocks), gpueb/ and gpu_mali/mali_valhall/mali-r32p1 (kbase, the same version as the phone).
+  - **Proposed stages:**
+    1. Kernel: power the GPU (GPUEB IPI, or the AP sequence) and read GPU_ID.
+    2. GPU MMU and booting the CSF firmware.
+    3. A Panthor-like uAPI for user space.
+    4. Mesa Panfrost (GL ES) in sweetgl, so the whole UI runs on the GPU.
+    5. Metal on top (our Metal driver -> PanVK/gallium, AIR -> NIR).
