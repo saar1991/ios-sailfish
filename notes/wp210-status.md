@@ -2302,3 +2302,11 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     3. A Panthor-like uAPI for user space.
     4. Mesa Panfrost (GL ES) in sweetgl, so the whole UI runs on the GPU.
     5. Metal on top (our Metal driver -> PanVK/gallium, AIR -> NIR).
+- **GPU stage 1 = xnu 0317 (bsd/dev/wp210_gpu.c, `gpu N` in /dev/sweetctl, run in the writer's context; xnu run 48633960412):**
+  - **What each command does:**
+    - `gpu 1` is read-only: the 12 MFG power domains (SPM 0x1c001000 + PWR_CON 0xebc..0xee8, on = bits 31+30; SPM PWR_STATUS 0xf34/0xf38) and the GPUEB mailbox (send/receive status, slots 0-71).
+    - `gpu 2` adds two GET_FREQ_BY_IDX questions (stack and GPU, OPP 0) as a harmless liveness test.
+    - `gpu 3` adds CMD_POWER_CONTROL on, the domains again and, only if mfg1 and mfg2 are on, the Mali identity registers (GPU_ID, features, present/ready masks, MCU_CONTROL/STATUS).
+    - `gpu 4` reads the identity registers only; `gpu 0` sends POWER_OFF.
+  - **The IPI path, from source:** gpufreq_v2.c gpufreq_ipi_to_gpueb, gpueb_ipi.c pin tables, mtk-mbox.c, mtk_rpmsg_mbox.c mtk_mbox_send, with the WP210 DT gpueb tables. IPI_ID_GPUFREQ is pin 1, 8 slots, sent at slot 4 (0x13c5fd90) and answered at slot 47 (0x13c5fe3c). Registers: send status 0x13c62000, set 0x13c62004, clear 0x13c62074, receive status 0x13c62078. The message is struct gpufreq_ipi_data {cmd_id, target, union at offset 8} = 32 bytes. CMD_GET_FREQ_BY_IDX = 1, CMD_POWER_CONTROL = 6, CMD_INIT_SHARED_MEM = 0 (not sent: it would need the reserved memory at 0x7b700000).
+  - **Risk:** reading GPUEB's SRAM or a powered-off block could hang the bus (watchdog reset). Test order: gpu 1, collect the log, then gpu 2, then gpu 3.
