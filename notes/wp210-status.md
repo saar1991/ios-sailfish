@@ -2347,3 +2347,23 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Also: the MFG RPC value is now on its own log line (it was cut).
   - **Expected:** "MCU BOOTED", with GLB_VERSION non-zero (Panthor expects major 1-3 on arch 10.8) and GROUP_NUM about 16.
   - **If it fails, what the log tells:** AS0 FAULTSTATUS/ADDRESS = a missing mapping or wrong attributes. GPU_FAULTSTATUS 0x80-0x8a = a bus, shareability or cacheability fault (EMI/MPU or the coherency setting). Nothing at all = the MCU did not start.
+- **0319 test (2026-12-10 23:09, sweetlog-gpu6.bin): THE MCU BOOTS ITS FIRMWARE UNDER iOS (stage 2 done).**
+  - **Power and reset:** POWER_ON in 1.2 ms (mfg1). The soft reset completed at once (RESET_COMPLETED).
+  - **Firmware load:** the 258048-byte file parsed. Seven sections were loaded (config, code, data, two scratch pages, RO copy, shared); the three protected ones were skipped. PAs are around 0x1c66xxxxx-0x1c6axxxxx. 8 page tables, L0 at 0x1c66a4000.
+  - **MMU and boot:** L2 came up in 10 us. AS0 UPDATE finished at once. After MCU_CONTROL = AUTO, **JOB_IRQ_RAWSTAT bit 31 came after 55 us**, with MCU_STATUS 1, **no MMU fault and no GPU fault**.
+  - **The firmware wrote its global interface itself.** The file's initial data has GLB_VERSION 0 and PRFCNT_SIZE 0. After boot: GLB_VERSION **0x01010000 (1.1.0)**, FEATURES 0, INPUT_VA 0x4002000, OUTPUT_VA 0x4003000, **GROUP_NUM 8**, GROUP_STRIDE 0xa0, PRFCNT_SIZE 0x1b, INSTR_FEATURES 0x71.
+    - The initial group 0 control (file 0x3e000 = shared + 0x1000) is input 0x4004000, output 0x400c000, 8 streams, stride 0xc.
+  - **Power-down:** `gpu 0` disabled the MCU (MCU_STATUS 0 at once), switched L2 off, then POWER_OFF; all domains are off.
+  - The code is MOVE48 (1), MOVE32 (2), WAIT (3), STORE_MULTIPLE (21: offset 0-15, mask 16-31, address register 40-47, first data register 48-55), opcode in bits 56-63, from Mesa genxml v10.xml (fuchsia.googlesource mirror; GitHub mesa3d/mesa is not reachable from this session).
+- **GPU stage 2b = xnu 0320 (kwt d447037, xnu run 48651241736):**
+  - **`gpu 6`** also maps the queue user I/O pages (AS0 0x4100000 RO / 0x4101000 RW, non-cacheable) and a 1 MiB suspend buffer (0x4200000, cached). This happens before the MCU starts, so AS0 never changes under it.
+  - **`gpu 8` = kbase global_init:**
+    - GLB_PROTM_COHERENCY 31, GLB_ALLOC_EN = SHADER_PRESENT, GLB_PWROFF_TIMER = 800 us at CNTFRQ (system timestamp), GLB_PROGRESS_TIMER 2560000, GLB_ACK_IRQ_MASK 0x0480031e.
+    - Toggles CFG_ALLOC_EN/PWROFF/PROGRESS against GLB_ACK, rings doorbell 0 (0x13080000) and waits for GLB_ACK. Then a GLB_PING.
+    - Logs the core READY masks and the MFG domains: does the firmware power the shader cores itself?
+  - **`gpu 9` = one group and one queue in AS1, with its own tables:**
+    - Ring buffer at GPU VA 0x10000000 and result page at 0x10001000, both non-cacheable.
+    - program_cs, then program_csg_slot (all 6 cores for compute and fragment, tiler 1, priority 15, AS1, suspend buffer). Waits for CSG_ACK START.
+    - Then 5 instructions (MOVE48 d2, MOVE32 r4/r5 = 0xcafe1234/0x600df00d, STORE_MULTIPLE r4-r5 -> [d2], WAIT 0xff). CS_INSERT = 40, doorbell 1 (0x13090000).
+    - Waits up to 1 s for both words, logs the CSG/CS status, faults and EXTRACT, then TERMINATE.
+  - Test: `gpu 6`, `gpu 8`, `gpu 9`, `gpu 0`, then the sweetlog.
