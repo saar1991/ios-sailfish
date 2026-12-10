@@ -2355,7 +2355,7 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     - The initial group 0 control (file 0x3e000 = shared + 0x1000) is input 0x4004000, output 0x400c000, 8 streams, stride 0xc.
   - **Power-down:** `gpu 0` disabled the MCU (MCU_STATUS 0 at once), switched L2 off, then POWER_OFF; all domains are off.
   - The code is MOVE48 (1), MOVE32 (2), WAIT (3), STORE_MULTIPLE (21: offset 0-15, mask 16-31, address register 40-47, first data register 48-55), opcode in bits 56-63, from Mesa genxml v10.xml (fuchsia.googlesource mirror; GitHub mesa3d/mesa is not reachable from this session).
-- **GPU stage 2b = xnu 0320 (kwt d447037, xnu run 48651241736):**
+- **GPU stage 2b = xnu 0320 (kwt d447037, xnu run 48654435707; the first run 48651241736 hung in Deps building brew packages and was cancelled):**
   - **`gpu 6`** also maps the queue user I/O pages (AS0 0x4100000 RO / 0x4101000 RW, non-cacheable) and a 1 MiB suspend buffer (0x4200000, cached). This happens before the MCU starts, so AS0 never changes under it.
   - **`gpu 8` = kbase global_init:**
     - GLB_PROTM_COHERENCY 31, GLB_ALLOC_EN = SHADER_PRESENT, GLB_PWROFF_TIMER = 800 us at CNTFRQ (system timestamp), GLB_PROGRESS_TIMER 2560000, GLB_ACK_IRQ_MASK 0x0480031e.
