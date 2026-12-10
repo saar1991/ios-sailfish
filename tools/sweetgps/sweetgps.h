@@ -22,6 +22,7 @@ void sg_set_gps_fd2(int fd);
 void sg_set_prop(const char *key, const char *value);
 const char *sg_map_path(const char *in, char *buf, size_t n);
 extern int sg_trace_io;
+extern int sg_hostlog;
 extern FILE *sg_cap;
 extern volatile unsigned long sg_n_read, sg_n_write, sg_b_read, sg_b_write;
 /* loc.m */
@@ -43,6 +44,8 @@ void loc_watch_stop(void);
 void loc_cs_log(const char *when);
 int pref_cmd(int argc, char **argv);
 int techwatch_cmd(int argc, char **argv);
+int serve_cmd(int argc, char **argv);
+#define SG_SERVICE_ENV "SWEETGPS_SERVICE"
 /* agps.c */
 void agps_download(int wait_s);
 void agps_inject(void);

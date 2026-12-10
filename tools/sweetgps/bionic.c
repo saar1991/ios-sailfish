@@ -34,6 +34,7 @@
 
 char missing_names[2048];
 int sg_trace_io;
+int sg_hostlog = 1;                                     /* 0: stdout only (sweetgps serve keeps its own per-session file) */
 volatile unsigned long sg_n_read, sg_n_write, sg_b_read, sg_b_write;
 static FILE *sg_logf;
 static pthread_mutex_t sg_log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -49,7 +50,7 @@ sg_log(const char *fmt, ...)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	pthread_mutex_lock(&sg_log_mu);
-	if (sg_logf == NULL) {
+	if (sg_logf == NULL && sg_hostlog) {
 		sg_logf = fopen(SG_ROOT "/host.log", "a");
 	}
 	printf("[%5ld.%03ld] %s\n", (long)ts.tv_sec % 100000, ts.tv_nsec / 1000000, buf);

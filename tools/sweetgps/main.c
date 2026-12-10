@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
 #include <time.h>
@@ -45,6 +46,9 @@ static int opt_capid = 146;
 static int opt_agps = 1, opt_agps_wait = 25;
 /* fixes to iOS's locationd (loc.m, CLSimulationManager): "loc 0" in the conf turns it off */
 static int opt_loc = 1;
+/* started by "sweetgps serve" (environment SWEETGPS_SERVICE): no host.log, nmea.txt, mnl-dbg.bin or dsp.cap, no
+ * CoreLocation listener, a status line once a minute, and no positions in sweetgps's own lines */
+static int opt_service;
 static uint32_t opt_delete = 0;
 static struct { int drv; uint32_t off, size; uint64_t val; char str[128]; int is_str; } ovr[64];
 static int novr;
@@ -506,6 +510,9 @@ main(int argc, char **argv)
 		loc_watch(argc > 2 ? atoi(argv[2]) : 30);
 		return 0;
 	}
+	if (argc > 1 && !strcmp(argv[1], "serve")) { /* serve.m: GPS on demand, the background service */
+		return serve_cmd(argc - 2, argv + 2);
+	}
 	if (argc > 1 && !strcmp(argv[1], "techwatch")) { /* tech.m: which location technologies locationd uses */
 		return techwatch_cmd(argc - 2, argv + 2);
 	}
@@ -530,6 +537,22 @@ main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "pref")) { /* pref.c: read or change one iOS setting */
 		return pref_cmd(argc - 2, argv + 2);
 	}
+	opt_service = getenv(SG_SERVICE_ENV) != NULL;
+	if (opt_service) {
+		sg_hostlog = 0;
+	}
+	/* a stop request during start-up only ends the main loop early, so the engine still stops cleanly */
+	signal(SIGTERM, on_term);
+	signal(SIGINT, on_term);
+	signal(SIGHUP, on_term);
+	/* only one GPS run at a time: a second one on the same links breaks both (2026-12-09). The lock goes
+	 * with the process, also when it crashes. */
+	static int lock_fd = -1;
+	lock_fd = open(SG_ROOT "/gps.lock", O_RDWR | O_CREAT, 0644);
+	if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+		sg_log("another GPS run holds %s/gps.lock (%s): not starting", SG_ROOT, lock_fd < 0 ? strerror(errno) : "busy");
+		return 3;
+	}
 	mkdir(SG_ROOT "/etc", 0755);
 	mkdir(SG_ROOT "/sock", 0755);
 	const char *lib = argc > 2 ? argv[2] : SG_ROOT "/libmnl.so";
@@ -540,6 +563,9 @@ main(int argc, char **argv)
 	sg_trace_io = 24;
 	load_conf();
 	if (argc > 1) opt_run = atoi(argv[1]);
+	if (opt_service) {
+		opt_capture = 0;
+	}
 	sg_log("sweetgps: libmnl %s, run %d s, L5 %s, delete %#x", lib, opt_run, opt_l5 ? "on" : "off", opt_delete);
 	if (opt_capid > 0 && opt_capid < 256) {
 		int cfd = open("/dev/sweetctl", O_WRONLY);
@@ -551,13 +577,17 @@ main(int argc, char **argv)
 	}
 	if (opt_loc) {
 		loc_prepare();
-		loc_watch_start(); /* loc.m: does locationd hand the fixes on to apps? */
+		if (!opt_service) {
+			loc_watch_start(); /* loc.m: does locationd hand the fixes on to apps? */
+		}
 	}
 	if (opt_agps) {
 		agps_download(opt_agps_wait);
 	}
-	nmea_f = fopen(SG_ROOT "/nmea.txt", "a");
-	dbg_f = fopen(SG_ROOT "/log/mnl-dbg.bin", "w");
+	if (!opt_service) {
+		nmea_f = fopen(SG_ROOT "/nmea.txt", "a");
+		dbg_f = fopen(SG_ROOT "/log/mnl-dbg.bin", "w");
+	}
 	if (opt_capture) {
 		sg_cap = fopen(SG_ROOT "/log/dsp.cap", "w");
 	}
@@ -650,9 +680,6 @@ main(int argc, char **argv)
 	sigaction(SIGBUS, &ca, NULL);
 	sigaction(SIGILL, &ca, NULL);
 	sigaction(SIGFPE, &ca, NULL);
-	signal(SIGTERM, on_term);
-	signal(SIGINT, on_term);
-	signal(SIGHUP, on_term);
 	r = run(init_cfg, drv_cfg);
 	sg_log("mtk_gps_mnl_run -> %d%s", r, r == 18 ? " (ok)" : "");
 	agps_inject();                                          /* as mnld's linux_gps_init after mtk_gps_mnl_run */
@@ -664,7 +691,7 @@ main(int argc, char **argv)
 			loc_from_nmea();
 		}
 		time_t now = time(NULL);
-		if (now - last >= 5) {
+		if (now - last >= (opt_service ? 60 : 5)) {
 			last = now;
 			pthread_mutex_lock(&nm_mu);
 			char fix[16] = "", lat[24] = "", ns[4] = "", lon[24] = "", ew[4] = "", used[8] = "", hdop[12] = "";
@@ -676,6 +703,9 @@ main(int argc, char **argv)
 			nmea_field(last_gga, 7, used, sizeof used);
 			nmea_field(last_gga, 8, hdop, sizeof hdop);
 			pthread_mutex_unlock(&nm_mu);
+			if (opt_service) {                              /* no position in the service's log */
+				lat[0] = ns[0] = lon[0] = ew[0] = 0;
+			}
 			sg_log("t+%lds: DSP read %lu/%lu B, write %lu/%lu B; nmea %lu app %lu dbg %lu (%lu B) events %lu; "
 			    "fix %s, %s sats used, %d in view, hdop %s, %s%s %s%s",
 			    (long)(now - t0), sg_n_read, sg_b_read, sg_n_write, sg_b_write, n_nmea, n_app, n_dbg, b_dbg, n_events,
@@ -699,7 +729,13 @@ main(int argc, char **argv)
 	if (fd2 >= 0) {
 		close(fd2);
 	}
-	sg_log("done: last GGA %s | last RMC %s | last GSA %s", last_gga, last_rmc, last_gsa);
+	if (opt_service) {
+		char fix[16] = "";
+		nmea_field(last_gga, 6, fix, sizeof fix);
+		sg_log("done: last fix quality %s", fix[0] ? fix : "-");
+	} else {
+		sg_log("done: last GGA %s | last RMC %s | last GSA %s", last_gga, last_rmc, last_gsa);
+	}
 	fflush(NULL);
 	_exit(0);
 }
