@@ -1,0 +1,697 @@
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+index 1741472..82ae3a8 100644
+--- a/bsd/dev/wp210_gpu.c
++++ b/bsd/dev/wp210_gpu.c
+@@ -39,6 +39,23 @@
+  *   gpu 0  also stops the MCU first.
+  * The memory is allocated once per boot and kept (a second gpu 6 copies the sections again).
+  *
++ * 0320, stage 2b: talk to the firmware through the global interface, then run a command stream.
++ *   gpu 6  also maps, in AS0 before the MCU starts, a queue's user input/output pages (MCU 0x4100000/0x4101000,
++ *          non-cacheable) and a 1 MiB group suspend buffer (0x4200000).
++ *   gpu 8  kbase global_init: GLB_PROTM_COHERENCY none, GLB_ALLOC_EN = SHADER_PRESENT, GLB_PWROFF_TIMER 800 us of
++ *          the system counter, GLB_PROGRESS_TIMER 2560000, GLB_ACK_IRQ_MASK; toggle CFG_ALLOC_EN/PWROFF/PROGRESS in
++ *          GLB_REQ against GLB_ACK, ring doorbell 0 (GPU + 0x80000), wait for GLB_ACK; then a GLB_PING.
++ *   gpu 9  group 0 / stream 0 in AS1 (own page tables: ring buffer at GPU VA 0x10000000, a result page at
++ *          0x10001000, both non-cacheable): program_cs (base, size, user pages, doorbell 1, IDLE_EMPTY/SYNC_WAIT,
++ *          START, CSG_DB_REQ toggle), program_csg_slot (endpoints, EP_REQ, CONFIG = AS1, suspend buffer, EP_CFG
++ *          toggle, START, GLB_DB_REQ toggle, doorbell 0), wait for CSG_ACK START. Then, as user space would: five
++ *          instructions (MOVE48 d2 = result page, MOVE32 r4/r5 = 0xcafe1234/0x600df00d, STORE_MULTIPLE r4-r5 ->
++ *          [d2], WAIT all scoreboards; encodings from Mesa's genxml v10.xml), CS_INSERT = 40, doorbell 1, and up to
++ *          1 s for the two words to appear. Logs CSG/CS acknowledge and status words, faults, EXTRACT/ACTIVE, then
++ *          terminates the group.
++ * Our mapping of the shared section is cached: input lines are cleaned after writing, output lines dropped before
++ * reading; input and output blocks must be in different pages (checked).
++ *
+  * The phone's Android (vendor_dlkm mtk_gpufreq_mt6895.ko / mtk_gpufreq_wrapper.ko / gpueb.ko, DT gpufreq_wrapper
+  * gpueb-support = 1) does not power the GPU itself: gpufreq_power_control() sends CMD_POWER_CONTROL to GPUEB, a
+  * MediaTek microcontroller beside the GPU, which runs the buck / MTCMOS / clock sequence. The bootloader loads and
+@@ -99,6 +116,8 @@ enum { GU_CMD_GET_FREQ_BY_IDX = 1, GU_CMD_POWER_CONTROL = 6 };
+ enum { GU_TARGET_GPU = 1, GU_TARGET_STACK = 2 };
+ 
+ static vm_offset_t gu_spm, gu_slot, gu_reg, gu_mali, gu_mfgtop, gu_mfgrpc;
++static int gu_mcu_up;                           /* gpu 6 saw the global interface interrupt */
++static int gu_glb_ok;                           /* gpu 8 got the global configuration acknowledged */
+ 
+ static uint32_t
+ gu_rd(vm_offset_t base, uint32_t off)
+@@ -287,6 +306,8 @@ gu_mali_power_down(void)
+ 		return;
+ 	}
+ 	int us = 0;
++	gu_mcu_up = 0;
++	gu_glb_ok = 0;
+ 	if (gu_rd(gu_mali, 0x704) != 0) {
+ 		gu_wr(gu_mali, 0x700, 0);
+ 		uint32_t v = gu_mali_wait(0x704, 0xffffffffu, 0, 100, &us);
+@@ -470,11 +491,11 @@ gu_pt_kva(uint64_t pa)
+ 	return (uint64_t *)(gu_pt_va + (vm_offset_t)(pa - gu_pt_pa));
+ }
+ 
+-/* map one 4 KiB GPU page at va to pa with the given attribute bits */
++/* map one 4 KiB GPU page at va to pa with the given attribute bits, in the tables rooted at the L0 table root */
+ static int
+-gu_map_page(uint64_t va, uint64_t pa, uint64_t attr)
++gu_map_page_in(uint64_t root, uint64_t va, uint64_t pa, uint64_t attr)
+ {
+-	uint64_t *t = gu_pt_kva(gu_l0_pa);
++	uint64_t *t = gu_pt_kva(root);
+ 	for (int level = 0; level < 3; level++) {
+ 		uint32_t idx = (uint32_t)(va >> (39 - 9 * level)) & 511u;
+ 		if ((t[idx] & 3ull) != PTE_TABLE) {
+@@ -491,6 +512,37 @@ gu_map_page(uint64_t va, uint64_t pa, uint64_t attr)
+ 	return 0;
+ }
+ 
++static int
++gu_map_page(uint64_t va, uint64_t pa, uint64_t attr)
++{
++	return gu_map_page_in(gu_l0_pa, va, pa, attr);
++}
++
++static int
++gu_map_range(uint64_t root, uint64_t va, uint64_t pa, uint32_t size, uint64_t attr)
++{
++	for (uint32_t p = 0; p < size; p += 4096u) {
++		int error = gu_map_page_in(root, va + p, pa + p, attr);
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++/*
++ * 0320: memory the MCU needs for a queue, mapped in AS0 together with the firmware (before the MCU runs, so the
++ * MCU's page tables never change under it): a queue's user input page (CS_INSERT, CS_EXTRACT_INIT; read-only for
++ * the MCU) and output page (CS_EXTRACT, CS_ACTIVE), non-cacheable as gpu_mmap_user_io_pages does without coherency,
++ * and a group suspend buffer (create_normal_suspend_buffer: default attributes = index 0), sized when the firmware
++ * says how big it must be (GROUP_SUSPEND_SIZE; gpu 9 checks it fits).
++ */
++#define GU_UIO_VA        0x04100000u           /* input page; output page at + 0x1000 */
++#define GU_SUSP_VA       0x04200000u
++#define GU_SUSP_MAX      (1024u * 1024u)
++static vm_offset_t gu_uio_kva, gu_susp_kva;
++static uint64_t gu_uio_pa, gu_susp_pa;
++
+ /* parse the firmware, allocate and fill its sections, build the page tables (memory once per boot) */
+ static int
+ gu_fw_load(void)
+@@ -600,6 +652,29 @@ gu_fw_load(void)
+ 		off += size;
+ 	}
+ 	gu_nsec = n;
++	if (first) {
++		gu_uio_pa = gu_alloc(&gu_uio_kva, 0x4000);
++		gu_susp_pa = gu_alloc(&gu_susp_kva, GU_SUSP_MAX);
++		if (gu_uio_pa == 0 || gu_susp_pa == 0) {
++			printf("SWEET GPU: queue pages / suspend buffer: allocation failed\n");
++			error = ENOMEM;
++			goto out;
++		}
++		error = gu_map_page(GU_UIO_VA, gu_uio_pa, (MEMATTR_IDX_NC << 2) | PTE_RO | PTE_NX);
++		if (error == 0) {
++			error = gu_map_page(GU_UIO_VA + 0x1000u, gu_uio_pa + 0x1000u, (MEMATTR_IDX_NC << 2) | PTE_RW | PTE_NX);
++		}
++		if (error == 0) {
++			error = gu_map_range(gu_l0_pa, GU_SUSP_VA, gu_susp_pa, GU_SUSP_MAX, (MEMATTR_IDX_CACHED << 2) | PTE_RW | PTE_NX);
++		}
++		if (error) {
++			printf("SWEET GPU: page tables: pool exhausted (queue pages)\n");
++			goto out;
++		}
++		printf("SWEET GPU: queue input/output pages: MCU %#x/%#x <- PA %#llx; suspend buffer MCU %#x-%#x <- PA %#llx\n",
++		    GU_UIO_VA, GU_UIO_VA + 0x1000u, (unsigned long long)gu_uio_pa, GU_SUSP_VA, GU_SUSP_VA + GU_SUSP_MAX,
++		    (unsigned long long)gu_susp_pa);
++	}
+ 	flush_dcache64((addr64_t)gu_pt_va, GU_PT_POOL, FALSE);
+ 	printf("SWEET GPU: %u sections loaded, %u page tables, L0 at PA %#llx; shared interface %s\n", n, gu_pt_used,
+ 	    (unsigned long long)gu_l0_pa, gu_shared_kva ? "mapped" : "MISSING");
+@@ -655,6 +730,8 @@ gu_mcu_boot(void)
+ 		printf("SWEET GPU: the MCU runs already (MCU_STATUS %#x): gpu 7 or gpu 0 first\n", gu_rd(gu_mali, M_MCU_STATUS));
+ 		return;
+ 	}
++	gu_mcu_up = 0;
++	gu_glb_ok = 0;
+ 	/* soft reset (kbase_pm_do_reset) */
+ 	gu_wr(gu_mali, M_GPU_IRQ_CLEAR, 0xffffffffu);
+ 	gu_wr(gu_mali, M_GPU_COMMAND, 0x101u);
+@@ -702,8 +779,8 @@ gu_mcu_boot(void)
+ 		delay(10);
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	gu_faults_log((gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT) & 0x80000000u) ? "MCU BOOTED (global interface interrupt)" :
+-	    "MCU boot: no global interface interrupt");
++	gu_mcu_up = (gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT) & 0x80000000u) != 0 && gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) == 0;
++	gu_faults_log(gu_mcu_up ? "MCU BOOTED (global interface interrupt)" : "MCU boot: no global interface interrupt");
+ 	printf("SWEET GPU: after %llu us\n", (unsigned long long)(ns / 1000));
+ 	gu_sh_sync(0x1000);
+ 	uint32_t ver = gu_sh_rd(0x00);
+@@ -726,11 +803,525 @@ gu_mcu_halt(void)
+ 		return;
+ 	}
+ 	int us = 0;
++	gu_mcu_up = 0;
++	gu_glb_ok = 0;
+ 	gu_wr(gu_mali, M_MCU_CONTROL, 0);
+ 	uint32_t v = gu_mali_wait(M_MCU_STATUS, 0xffffffffu, 0, 100, &us);
+ 	printf("SWEET GPU: MCU_CONTROL = DISABLE: MCU_STATUS %#x after %d us\n", v, us);
+ 	gu_faults_log("after halt");
+ }
++/* ------------------------------------------------------------------ 0320: stage 2b, talking to the firmware */
++
++/* Doorbells (CSF_HW_DOORBELL_PAGE_OFFSET 0x80000, 0x10000 apart): 0 = kernel (global/CSG requests), 1 = our queue */
++#define GU_DB_PA(n)        (GU_MALI_PA + 0x80000u + 0x10000u * (n))
++#define GU_QUEUE_DB        1u
++static vm_offset_t gu_db[2];
++
++/* GLB input block (mali_gpu_csf_registers.h) */
++#define GLB_REQ              0x00u
++#define GLB_ACK_IRQ_MASK     0x04u
++#define GLB_DB_REQ           0x08u
++#define GLB_PROGRESS_TIMER   0x10u
++#define GLB_PWROFF_TIMER     0x14u
++#define GLB_ALLOC_EN_LO      0x18u
++#define GLB_ALLOC_EN_HI      0x1cu
++#define GLB_PROTM_COHERENCY  0x20u
++/* GLB output block */
++#define GLB_ACK              0x00u
++#define GLB_DB_ACK           0x08u
++#define GLB_HALT_STATUS      0x10u
++/* GLB_REQ / GLB_ACK bits */
++#define GLB_CFG_PROGRESS     (1u << 1)
++#define GLB_CFG_ALLOC_EN     (1u << 2)
++#define GLB_CFG_PWROFF       (1u << 3)
++#define GLB_PING             (1u << 8)
++/* global_init's ack_irq_mask: CFG_ALLOC_EN, PING, CFG_PROGRESS_TIMER, PROTM_ENTER, PROTM_EXIT, FIRMWARE_CONFIG_UPDATE,
++ * CFG_PWROFF_TIMER, IDLE_EVENT */
++#define GLB_ACK_IRQS         ((1u << 2) | (1u << 8) | (1u << 1) | (1u << 4) | (1u << 23) | (1u << 9) | (1u << 3) | (1u << 26))
++/* kbase DEFAULT_PROGRESS_TIMEOUT (5 * 500 * 1024 * 1024 cycles) in units of GLB_PROGRESS_TIMER_TIMEOUT_SCALE (1024) */
++#define GU_PROGRESS_TIMER    2560000u
++/* DEFAULT_GLB_PWROFF_TIMEOUT_US */
++#define GU_PWROFF_US         800u
++
++/* group control n at GROUP_CONTROL_0 (0x1000) + n * GLB_GROUP_STRIDE; stream control i at + 0x40 + i * stride */
++#define GROUP_FEATURES       0x00u
++#define GROUP_INPUT_VA       0x04u
++#define GROUP_OUTPUT_VA      0x08u
++#define GROUP_SUSPEND_SIZE   0x0cu
++#define GROUP_PROTM_SUSPEND_SIZE 0x10u
++#define GROUP_STREAM_NUM     0x14u
++#define GROUP_STREAM_STRIDE  0x18u
++#define STREAM_FEATURES      0x00u
++#define STREAM_INPUT_VA      0x04u
++#define STREAM_OUTPUT_VA     0x08u
++/* CSG input / output */
++#define CSG_REQ              0x00u
++#define CSG_ACK_IRQ_MASK     0x04u
++#define CSG_DB_REQ           0x08u
++#define CSG_ALLOW_COMPUTE_LO 0x20u
++#define CSG_ALLOW_COMPUTE_HI 0x24u
++#define CSG_ALLOW_FRAGMENT_LO 0x28u
++#define CSG_ALLOW_FRAGMENT_HI 0x2cu
++#define CSG_ALLOW_OTHER      0x30u
++#define CSG_EP_REQ           0x34u
++#define CSG_SUSPEND_BUF_LO   0x40u
++#define CSG_SUSPEND_BUF_HI   0x44u
++#define CSG_CONFIG           0x50u
++#define CSG_ACK              0x00u
++#define CSG_DB_ACK           0x08u
++#define CSG_IRQ_REQ          0x0cu
++#define CSG_STATUS_EP_CURRENT 0x10u
++#define CSG_STATUS_EP_REQ    0x14u
++#define CSG_STATUS_STATE     0x18u
++#define CSG_STATE_MASK       7u
++#define CSG_STATE_TERMINATE  0u
++#define CSG_STATE_START      1u
++#define CSG_EP_CFG           (1u << 4)
++/* CS input / output */
++#define CS_REQ               0x00u
++#define CS_CONFIG            0x04u
++#define CS_ACK_IRQ_MASK      0x0cu
++#define CS_BASE_LO           0x10u
++#define CS_BASE_HI           0x14u
++#define CS_SIZE              0x18u
++#define CS_USER_INPUT_LO     0x30u
++#define CS_USER_INPUT_HI     0x34u
++#define CS_USER_OUTPUT_LO    0x38u
++#define CS_USER_OUTPUT_HI    0x3cu
++#define CS_ACK               0x00u
++#define CS_STATUS_CMD_PTR_LO 0x40u
++#define CS_STATUS_CMD_PTR_HI 0x44u
++#define CS_STATUS_WAIT       0x48u
++#define CS_STATUS_REQ_RESOURCE 0x4cu
++#define CS_STATUS_SCOREBOARDS 0x5cu
++#define CS_STATUS_BLOCKED_REASON 0x60u
++#define CS_FAULT             0x80u
++#define CS_FATAL             0x84u
++#define CS_FAULT_INFO_LO     0x88u
++#define CS_FAULT_INFO_HI     0x8cu
++#define CS_FATAL_INFO_LO     0x90u
++#define CS_FATAL_INFO_HI     0x94u
++#define CS_STATE_MASK        7u
++#define CS_STATE_START       1u
++#define CS_IDLE_SYNC_WAIT    (1u << 8)
++#define CS_IDLE_EMPTY        (1u << 10)
++/* user input / output pages */
++#define CS_INSERT_LO         0x00u
++#define CS_INSERT_HI         0x04u
++#define CS_EXTRACT_INIT_LO   0x08u
++#define CS_EXTRACT_INIT_HI   0x0cu
++#define CS_EXTRACT_LO        0x00u
++#define CS_EXTRACT_HI        0x04u
++#define CS_ACTIVE            0x08u
++
++/* our queue's own address space: AS1 (AS0 is the MCU's), ring buffer and a result page */
++#define GU_QUEUE_AS          1u
++#define GU_AS(n)             (M_AS0 + 0x40u * (n))
++#define GU_RING_VA           0x10000000u
++#define GU_RING_SIZE         0x1000u
++#define GU_TGT_VA            0x10001000u
++#define GU_MAGIC0            0xcafe1234u
++#define GU_MAGIC1            0x600df00du
++
++/* CS instructions (Mesa genxml v10.xml): 64 bits, opcode in bits 56-63 */
++#define CS_OP(op)            ((uint64_t)(op) << 56)
++
++static inline uint64_t
++cs_move48(uint32_t dst, uint64_t imm)
++{
++	return CS_OP(1) | (uint64_t)dst << 48 | (imm & 0xffffffffffffull);
++}
++
++static inline uint64_t
++cs_move32(uint32_t dst, uint32_t imm)
++{
++	return CS_OP(2) | (uint64_t)dst << 48 | imm;
++}
++
++static inline uint64_t
++cs_wait(uint32_t mask)
++{
++	return CS_OP(3) | (uint64_t)(mask & 0xffu) << 16;
++}
++
++/* STORE_MULTIPLE: registers base, base + 1, ... (mask) to [address register pair + offset] */
++static inline uint64_t
++cs_store(uint32_t base, uint32_t addr, uint32_t mask, int16_t offset)
++{
++	return CS_OP(21) | (uint64_t)base << 48 | (uint64_t)addr << 40 | (uint64_t)(mask & 0xffffu) << 16 | (uint16_t)offset;
++}
++
++static vm_offset_t gu_q_kva;                    /* ring buffer (+0) and result page (+0x1000), 16 KiB */
++static uint64_t gu_q_pa, gu_as1_l0;
++
++/* the shared section by MCU address */
++static int
++gu_mva_ok(uint32_t va, uint32_t len)
++{
++	return gu_shared_kva != 0 && va >= GU_SHARED_VA && va - GU_SHARED_VA <= gu_shared_size &&
++	       len <= gu_shared_size - (va - GU_SHARED_VA);
++}
++
++static volatile uint32_t *
++gu_m(uint32_t va)
++{
++	return (volatile uint32_t *)(gu_shared_kva + (va - GU_SHARED_VA));
++}
++
++/* clean our input writes / drop stale lines before reading the MCU's output: one line-aligned range */
++static void
++gu_msync(uint32_t va, uint32_t len)
++{
++	flush_dcache64((addr64_t)(gu_shared_kva + (va - GU_SHARED_VA)), len, FALSE);
++}
++
++static int
++gu_db_map(void)
++{
++	for (uint32_t i = 0; i < 2; i++) {
++		if (gu_db[i] == 0) {
++			gu_db[i] = ml_io_map(GU_DB_PA(i), 0x4000);
++		}
++		if (gu_db[i] == 0) {
++			printf("SWEET GPU: doorbell %u: ml_io_map failed\n", i);
++			return ENXIO;
++		}
++	}
++	return 0;
++}
++
++static void
++gu_ring(uint32_t n)
++{
++	gu_wr(gu_db[n], 0, 1u);
++}
++
++static uint64_t
++gu_now_us(uint64_t t0)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns / 1000;
++}
++
++/* both blocks inside the shared section and in different 4 KiB pages (our clean of an input line must never
++ * write over output the MCU wrote) */
++static int
++gu_blocks_ok(const char *what, uint32_t in, uint32_t out)
++{
++	if (!gu_mva_ok(in, 0x100) || !gu_mva_ok(out, 0x100) || (in >> 12) == (out >> 12)) {
++		printf("SWEET GPU: %s: input %#x / output %#x not usable\n", what, in, out);
++		return 0;
++	}
++	return 1;
++}
++
++/* wait until (GLB_ACK & mask) == (GLB_REQ & mask), up to ms */
++static int
++gu_glb_wait(uint32_t gi, uint32_t go, uint32_t mask, int ms, uint64_t *us)
++{
++	uint64_t t0 = mach_absolute_time();
++	uint32_t req = *gu_m(gi + GLB_REQ);
++	for (int t = 0; t < ms * 100; t++) {
++		gu_msync(go, 0x40);
++		if (((*gu_m(go + GLB_ACK) ^ req) & mask) == 0) {
++			*us = gu_now_us(t0);
++			return 0;
++		}
++		if (gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
++			break;
++		}
++		delay(10);
++	}
++	*us = gu_now_us(t0);
++	return ETIMEDOUT;
++}
++
++static int
++gu_live(const char *cmd)
++{
++	if ((gu_mfg_log("now") & 1u) == 0 || !gu_mcu_up || gu_rd(gu_mali, M_MCU_STATUS) != 1u) {
++		printf("SWEET GPU: %s: the MCU is not running (gpu 6 first)\n", cmd);
++		return 0;
++	}
++	return gu_db_map() == 0;
++}
++
++/* gpu 8: global_init + global_init_on_boot's wait, then a ping */
++static void
++gu_glb_init(void)
++{
++	if (!gu_live("gpu 8")) {
++		return;
++	}
++	gu_sh_sync(0x100);
++	uint32_t gi = gu_sh_rd(0x08), go = gu_sh_rd(0x0c);
++	if (!gu_blocks_ok("global interface", gi, go)) {
++		return;
++	}
++	uint64_t f = 0;
++	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(f));
++	/* convert_dur_to_core_pwroff_count: (us * freq >> 10) / 1e6, source SYSTEM_TIMESTAMP (bit 31 clear) */
++	uint32_t pwroff = (uint32_t)MIN(((uint64_t)GU_PWROFF_US * f >> 10) / 1000000ull, 0x7fffffffull);
++	uint32_t sc_lo = gu_rd(gu_mali, 0x100), sc_hi = gu_rd(gu_mali, 0x104);
++	gu_msync(go, 0x40);
++	uint32_t ack = *gu_m(go + GLB_ACK);
++	*gu_m(gi + GLB_PROTM_COHERENCY) = 31u;
++	*gu_m(gi + GLB_ALLOC_EN_LO) = sc_lo;
++	*gu_m(gi + GLB_ALLOC_EN_HI) = sc_hi;
++	*gu_m(gi + GLB_PWROFF_TIMER) = pwroff;
++	*gu_m(gi + GLB_PROGRESS_TIMER) = GU_PROGRESS_TIMER;
++	*gu_m(gi + GLB_ACK_IRQ_MASK) = GLB_ACK_IRQS;
++	uint32_t cfg = GLB_CFG_ALLOC_EN | GLB_CFG_PWROFF | GLB_CFG_PROGRESS;
++	uint32_t req = *gu_m(gi + GLB_REQ);
++	*gu_m(gi + GLB_REQ) = (req & ~cfg) | ((ack ^ cfg) & cfg);
++	gu_msync(gi, 0x40);
++	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
++	printf("SWEET GPU: GLB input %#x output %#x: ALLOC_EN %#x%08x, PWROFF_TIMER %#x (%u us at CNTFRQ %llu Hz), "
++	    "PROGRESS_TIMER %u, ACK_IRQ_MASK %#x, REQ %#x -> %#x (ACK %#x)\n", gi, go, sc_hi, sc_lo, pwroff, GU_PWROFF_US,
++	    (unsigned long long)f, GU_PROGRESS_TIMER, GLB_ACK_IRQS, req, *gu_m(gi + GLB_REQ), ack);
++	gu_ring(0);
++	uint64_t us = 0;
++	int error = gu_glb_wait(gi, go, cfg, 1000, &us);
++	printf("SWEET GPU: global configuration %s after %llu us: GLB_ACK %#x, GLB_REQ %#x, HALT_STATUS %#x, "
++	    "JOB_IRQ_RAWSTAT %#x\n", error ? "NOT ACKNOWLEDGED" : "acknowledged", (unsigned long long)us,
++	    *gu_m(go + GLB_ACK), *gu_m(gi + GLB_REQ), *gu_m(go + GLB_HALT_STATUS), gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT));
++	if (error) {
++		gu_faults_log("after the global configuration");
++		return;
++	}
++	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
++	/* ping */
++	gu_msync(go, 0x40);
++	ack = *gu_m(go + GLB_ACK);
++	req = *gu_m(gi + GLB_REQ);
++	*gu_m(gi + GLB_REQ) = (req & ~GLB_PING) | ((ack ^ GLB_PING) & GLB_PING);
++	gu_msync(gi, 0x40);
++	gu_ring(0);
++	error = gu_glb_wait(gi, go, GLB_PING, 1000, &us);
++	printf("SWEET GPU: PING %s after %llu us (GLB_ACK %#x, JOB_IRQ_RAWSTAT %#x)\n", error ? "NOT ANSWERED" : "answered",
++	    (unsigned long long)us, *gu_m(go + GLB_ACK), gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT));
++	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
++	printf("SWEET GPU: cores: SHADER_READY %#x, PWRTRANS %#x; TILER_READY %#x; L2_READY %#x; GPU_IRQ_RAWSTAT %#x\n",
++	    gu_rd(gu_mali, 0x140), gu_rd(gu_mali, 0x200), gu_rd(gu_mali, 0x150), gu_rd(gu_mali, 0x160),
++	    gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT));
++	(void)gu_mfg_log("after global init");
++	gu_glb_ok = (error == 0);
++}
++
++static void
++gu_cs_log(const char *when, uint32_t ci, uint32_t co, uint32_t gi, uint32_t gout)
++{
++	gu_msync(co, 0x100);
++	gu_msync(gout, 0x40);
++	flush_dcache64((addr64_t)gu_uio_kva, 0x2000, FALSE);
++	volatile uint32_t *uo = (volatile uint32_t *)(gu_uio_kva + 0x1000);
++	printf("SWEET GPU: %s: CSG_ACK %#x (REQ %#x), STATUS_STATE %#x, EP_CURRENT %#x, EP_REQ %#x, IRQ_REQ %#x; "
++	    "CS_ACK %#x (REQ %#x), CMD_PTR %#x%08x, STATUS_WAIT %#x, REQ_RESOURCE %#x, SCOREBOARDS %#x, BLOCKED %#x; "
++	    "EXTRACT %u, ACTIVE %u\n", when, *gu_m(gout + CSG_ACK), *gu_m(gi + CSG_REQ), *gu_m(gout + CSG_STATUS_STATE),
++	    *gu_m(gout + CSG_STATUS_EP_CURRENT), *gu_m(gout + CSG_STATUS_EP_REQ), *gu_m(gout + CSG_IRQ_REQ),
++	    *gu_m(co + CS_ACK), *gu_m(ci + CS_REQ), *gu_m(co + CS_STATUS_CMD_PTR_HI), *gu_m(co + CS_STATUS_CMD_PTR_LO),
++	    *gu_m(co + CS_STATUS_WAIT), *gu_m(co + CS_STATUS_REQ_RESOURCE), *gu_m(co + CS_STATUS_SCOREBOARDS),
++	    *gu_m(co + CS_STATUS_BLOCKED_REASON), uo[CS_EXTRACT_LO / 4], uo[CS_ACTIVE / 4]);
++	uint32_t fault = *gu_m(co + CS_FAULT), fatal = *gu_m(co + CS_FATAL);
++	if (fault || fatal) {
++		printf("SWEET GPU: %s: CS_FAULT %#x (info %#x%08x), CS_FATAL %#x (info %#x%08x)\n", when, fault,
++		    *gu_m(co + CS_FAULT_INFO_HI), *gu_m(co + CS_FAULT_INFO_LO), fatal, *gu_m(co + CS_FATAL_INFO_HI),
++		    *gu_m(co + CS_FATAL_INFO_LO));
++	}
++	printf("SWEET GPU: %s: AS1 FAULTSTATUS %#x at %#x%08x, STATUS %#x; MMU_IRQ_RAWSTAT %#x, GPU_IRQ_RAWSTAT %#x, "
++	    "GPU_FAULTSTATUS %#x, JOB_IRQ_RAWSTAT %#x\n", when, gu_rd(gu_mali, GU_AS(1) + AS_FAULTSTATUS),
++	    gu_rd(gu_mali, GU_AS(1) + AS_FAULTADDR_HI), gu_rd(gu_mali, GU_AS(1) + AS_FAULTADDR_LO),
++	    gu_rd(gu_mali, GU_AS(1) + AS_STATUS), gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT), gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT),
++	    gu_rd(gu_mali, M_GPU_FAULTSTATUS), gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT));
++}
++
++/* ask for a group state (program_csg_slot / term_csg_slot) and wait for CSG_ACK to show it */
++static int
++gu_csg_state(uint32_t gi, uint32_t gout, uint32_t gn, uint32_t state, uint32_t toggles, uint64_t *us)
++{
++	uint32_t gli = gu_sh_rd(0x08), glo = gu_sh_rd(0x0c);
++	gu_msync(gout, 0x40);
++	uint32_t ack = *gu_m(gout + CSG_ACK);
++	uint32_t req = *gu_m(gi + CSG_REQ);
++	req = (req & ~toggles) | ((ack ^ toggles) & toggles);
++	req = (req & ~CSG_STATE_MASK) | state;
++	*gu_m(gi + CSG_REQ) = req;
++	gu_msync(gi, 0x100);
++	/* kbase_csf_ring_csg_slots_doorbell: toggle this group's bit of GLB_DB_REQ, ring the kernel doorbell */
++	gu_msync(glo, 0x40);
++	uint32_t dbr = *gu_m(gli + GLB_DB_REQ), dba = *gu_m(glo + GLB_DB_ACK);
++	*gu_m(gli + GLB_DB_REQ) = (dbr & ~(1u << gn)) | ((dba ^ (1u << gn)) & (1u << gn));
++	gu_msync(gli, 0x40);
++	gu_ring(0);
++	uint64_t t0 = mach_absolute_time();
++	for (int t = 0; t < 100000; t++) {
++		gu_msync(gout, 0x40);
++		ack = *gu_m(gout + CSG_ACK);
++		if ((ack & CSG_STATE_MASK) == state && ((ack ^ req) & toggles) == 0) {
++			*us = gu_now_us(t0);
++			return 0;
++		}
++		if (gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
++			break;
++		}
++		delay(10);
++	}
++	*us = gu_now_us(t0);
++	return ETIMEDOUT;
++}
++
++/* gpu 9: one group, one queue, in AS1: the CS writes two words to memory */
++static void
++gu_queue_test(void)
++{
++	if (!gu_live("gpu 9")) {
++		return;
++	}
++	if (!gu_glb_ok) {
++		printf("SWEET GPU: gpu 9: run gpu 8 first\n");
++		return;
++	}
++	const uint32_t gn = 0, csi = 0;
++	gu_sh_sync(0x2000);
++	uint32_t gstride = gu_sh_rd(0x14), gc = GU_SHARED_VA + 0x1000u + gn * gstride;
++	if (gu_sh_rd(0x10) == 0 || !gu_mva_ok(gc, 0x40 + 0x10)) {
++		printf("SWEET GPU: no group control\n");
++		return;
++	}
++	uint32_t gi = *gu_m(gc + GROUP_INPUT_VA), gout = *gu_m(gc + GROUP_OUTPUT_VA);
++	uint32_t ssize = *gu_m(gc + GROUP_SUSPEND_SIZE), snum = *gu_m(gc + GROUP_STREAM_NUM);
++	uint32_t sstride = *gu_m(gc + GROUP_STREAM_STRIDE), sc = gc + 0x40u + csi * sstride;
++	uint32_t sfeat = *gu_m(sc + STREAM_FEATURES), ci = *gu_m(sc + STREAM_INPUT_VA), co = *gu_m(sc + STREAM_OUTPUT_VA);
++	printf("SWEET GPU: group %u: FEATURES %#x, input %#x, output %#x, SUSPEND_SIZE %#x, PROTM_SUSPEND_SIZE %#x, "
++	    "%u streams (stride %#x); stream %u: FEATURES %#x (%u registers, %u scoreboards), input %#x, output %#x\n", gn,
++	    *gu_m(gc + GROUP_FEATURES), gi, gout, ssize, *gu_m(gc + GROUP_PROTM_SUSPEND_SIZE), snum, sstride, csi, sfeat,
++	    (sfeat & 0xffu) + 1u, (sfeat >> 8) & 0xffu, ci, co);
++	if (!gu_blocks_ok("group", gi, gout) || !gu_blocks_ok("stream", ci, co) || !gu_blocks_ok("group/stream", gi, co) ||
++	    !gu_blocks_ok("stream/group", ci, gout) || !gu_blocks_ok("group/global", gi, gu_sh_rd(0x0c)) ||
++	    !gu_blocks_ok("stream/global", ci, gu_sh_rd(0x0c)) || snum == 0 || ssize > GU_SUSP_MAX) {
++		return;
++	}
++	/* AS1: ring buffer and result page, non-cacheable (we clean/invalidate our side) */
++	if (gu_q_kva == 0) {
++		uint64_t *l0 = NULL;
++		gu_q_pa = gu_alloc(&gu_q_kva, 0x4000);
++		gu_as1_l0 = gu_q_pa ? gu_pt_new(&l0) : 0;
++		if (gu_as1_l0 == 0 ||
++		    gu_map_page_in(gu_as1_l0, GU_RING_VA, gu_q_pa, (MEMATTR_IDX_NC << 2) | PTE_RW | PTE_NX) ||
++		    gu_map_page_in(gu_as1_l0, GU_TGT_VA, gu_q_pa + 0x1000u, (MEMATTR_IDX_NC << 2) | PTE_RW | PTE_NX)) {
++			printf("SWEET GPU: queue memory / AS1 page tables: allocation failed\n");
++			gu_q_kva = 0;
++			return;
++		}
++		flush_dcache64((addr64_t)gu_pt_va, GU_PT_POOL, FALSE);
++	}
++	uint64_t *ring = (uint64_t *)gu_q_kva;
++	volatile uint32_t *tgt = (volatile uint32_t *)(gu_q_kva + 0x1000);
++	bzero((void *)gu_q_kva, 0x2000);
++	tgt[0] = 0xdeaddeadu;
++	tgt[1] = 0xdeaddeadu;
++	uint32_t n = 0;
++	ring[n++] = cs_move48(2, GU_TGT_VA);            /* d2 = result page */
++	ring[n++] = cs_move32(4, GU_MAGIC0);
++	ring[n++] = cs_move32(5, GU_MAGIC1);
++	ring[n++] = cs_store(4, 2, 0x3, 0);             /* r4, r5 -> [d2 + 0], [d2 + 4] */
++	ring[n++] = cs_wait(0xff);                      /* all scoreboard slots (the store's included) */
++	flush_dcache64((addr64_t)gu_q_kva, 0x2000, FALSE);
++	/* user input / output pages: insert = extract = 0 */
++	bzero((void *)gu_uio_kva, 0x2000);
++	flush_dcache64((addr64_t)gu_uio_kva, 0x2000, FALSE);
++	/* AS1 (kbase_mmu_update for the context's address space) */
++	gu_wr(gu_mali, M_MMU_IRQ_CLEAR, 0xffffffffu);
++	gu_wr(gu_mali, GU_AS(1) + AS_TRANSCFG_LO, (uint32_t)GU_TRANSCFG);
++	gu_wr(gu_mali, GU_AS(1) + AS_TRANSCFG_HI, (uint32_t)(GU_TRANSCFG >> 32));
++	gu_wr(gu_mali, GU_AS(1) + AS_TRANSTAB_LO, (uint32_t)gu_as1_l0);
++	gu_wr(gu_mali, GU_AS(1) + AS_TRANSTAB_HI, (uint32_t)(gu_as1_l0 >> 32));
++	gu_wr(gu_mali, GU_AS(1) + AS_MEMATTR_LO, (uint32_t)GU_MEMATTR);
++	gu_wr(gu_mali, GU_AS(1) + AS_MEMATTR_HI, (uint32_t)(GU_MEMATTR >> 32));
++	gu_wr(gu_mali, GU_AS(1) + AS_COMMAND, 1u);
++	int us = 0;
++	uint32_t v = gu_mali_wait(GU_AS(1) + AS_STATUS, 1u, 0, 10, &us);
++	printf("SWEET GPU: AS1 TRANSTAB %#llx: UPDATE, AS_STATUS %#x after %d us; ring %#x (PA %#llx), result %#x\n",
++	    (unsigned long long)gu_as1_l0, v, us, GU_RING_VA, (unsigned long long)gu_q_pa, GU_TGT_VA);
++	/* program_cs */
++	*gu_m(ci + CS_BASE_LO) = GU_RING_VA;
++	*gu_m(ci + CS_BASE_HI) = 0;
++	*gu_m(ci + CS_SIZE) = GU_RING_SIZE;
++	*gu_m(ci + CS_USER_INPUT_LO) = GU_UIO_VA;
++	*gu_m(ci + CS_USER_INPUT_HI) = 0;
++	*gu_m(ci + CS_USER_OUTPUT_LO) = GU_UIO_VA + 0x1000u;
++	*gu_m(ci + CS_USER_OUTPUT_HI) = 0;
++	*gu_m(ci + CS_CONFIG) = (GU_QUEUE_DB << 8) | 1u;
++	*gu_m(ci + CS_ACK_IRQ_MASK) = 0xffffffffu;
++	uint32_t creq = *gu_m(ci + CS_REQ);
++	creq = (creq & ~(CS_IDLE_EMPTY | CS_IDLE_SYNC_WAIT | CS_STATE_MASK)) | CS_IDLE_EMPTY | CS_IDLE_SYNC_WAIT |
++	    CS_STATE_START;
++	*gu_m(ci + CS_REQ) = creq;
++	gu_msync(ci, 0x100);
++	/* kbase_csf_ring_cs_kernel_doorbell without the CSG doorbell: toggle this stream's bit of CSG_DB_REQ */
++	gu_msync(gout, 0x40);
++	uint32_t dbr = *gu_m(gi + CSG_DB_REQ), dba = *gu_m(gout + CSG_DB_ACK);
++	*gu_m(gi + CSG_DB_REQ) = (dbr & ~(1u << csi)) | ((dba ^ (1u << csi)) & (1u << csi));
++	/* program_csg_slot */
++	uint32_t sc_lo = gu_rd(gu_mali, 0x100), sc_hi = gu_rd(gu_mali, 0x104), tiler = gu_rd(gu_mali, 0x110);
++	uint32_t cores = 0;
++	for (uint64_t m = ((uint64_t)sc_hi << 32) | sc_lo; m; m &= m - 1) {
++		cores++;
++	}
++	*gu_m(gi + CSG_ALLOW_COMPUTE_LO) = sc_lo;
++	*gu_m(gi + CSG_ALLOW_COMPUTE_HI) = sc_hi;
++	*gu_m(gi + CSG_ALLOW_FRAGMENT_LO) = sc_lo;
++	*gu_m(gi + CSG_ALLOW_FRAGMENT_HI) = sc_hi;
++	*gu_m(gi + CSG_ALLOW_OTHER) = tiler;
++	*gu_m(gi + CSG_EP_REQ) = cores | cores << 8 | 1u << 16 | 15u << 28;
++	*gu_m(gi + CSG_CONFIG) = GU_QUEUE_AS;
++	*gu_m(gi + CSG_SUSPEND_BUF_LO) = GU_SUSP_VA;
++	*gu_m(gi + CSG_SUSPEND_BUF_HI) = 0;
++	*gu_m(gi + CSG_ACK_IRQ_MASK) = 0xffffffffu;
++	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
++	uint64_t t = 0;
++	int error = gu_csg_state(gi, gout, gn, CSG_STATE_START, CSG_EP_CFG, &t);
++	printf("SWEET GPU: group %u START %s after %llu us (EP_REQ %#x, AS %u)\n", gn, error ? "NOT ACKNOWLEDGED" :
++	    "acknowledged", (unsigned long long)t, *gu_m(gi + CSG_EP_REQ), GU_QUEUE_AS);
++	gu_cs_log("group started", ci, co, gi, gout);
++	if (error) {
++		gu_faults_log("group start");
++		return;
++	}
++	/* the "user" side: insert = 5 instructions, ring the queue's doorbell */
++	volatile uint32_t *ui = (volatile uint32_t *)gu_uio_kva;
++	ui[CS_INSERT_LO / 4] = n * 8u;
++	ui[CS_INSERT_HI / 4] = 0;
++	flush_dcache64((addr64_t)gu_uio_kva, 0x40, FALSE);
++	uint64_t t0 = mach_absolute_time();
++	gu_ring(GU_QUEUE_DB);
++	int done = 0;
++	for (int k = 0; k < 100000; k++) {
++		flush_dcache64((addr64_t)gu_q_kva + 0x1000, 0x40, FALSE);
++		if (tgt[0] == GU_MAGIC0 && tgt[1] == GU_MAGIC1) {
++			done = 1;
++			break;
++		}
++		if (gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
++			break;
++		}
++		delay(10);
++	}
++	t = gu_now_us(t0);
++	delay(1000);
++	flush_dcache64((addr64_t)gu_q_kva + 0x1000, 0x40, FALSE);
++	printf("SWEET GPU: %s: result page %#x %#x (want %#x %#x) %llu us after the doorbell\n", done ?
++	    "THE GPU RAN OUR COMMAND STREAM" : "command stream: no result", tgt[0], tgt[1], GU_MAGIC0, GU_MAGIC1,
++	    (unsigned long long)t);
++	gu_cs_log("after the run", ci, co, gi, gout);
++	/* term_csg_slot */
++	error = gu_csg_state(gi, gout, gn, CSG_STATE_TERMINATE, 0, &t);
++	printf("SWEET GPU: group %u TERMINATE %s after %llu us\n", gn, error ? "NOT ACKNOWLEDGED" : "acknowledged",
++	    (unsigned long long)t);
++	gu_cs_log("terminated", ci, co, gi, gout);
++	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
++}
+ 
+ int wp210_gpu(uint32_t n);
+ int
+@@ -780,6 +1371,12 @@ wp210_gpu(uint32_t n)
+ 	case 7:
+ 		gu_mcu_halt();
+ 		break;
++	case 8:
++		gu_glb_init();
++		break;
++	case 9:
++		gu_queue_test();
++		break;
+ 	case 0:
+ 		gu_mali_power_down();
+ 		if (gu_ipi(GU_CMD_POWER_CONTROL, 0, 0, reply) == 0) {
+@@ -789,7 +1386,7 @@ wp210_gpu(uint32_t n)
+ 		(void)gu_mfg_log("after POWER_OFF");
+ 		break;
+ 	default:
+-		printf("SWEET GPU: gpu %u: unknown (1 look, 2 + GPUEB questions, 3 + power on, 4 GPU registers, 5 L2 + shader cores on, 6 boot the MCU, 7 halt it, 0 power off)\n", n);
++		printf("SWEET GPU: gpu %u: unknown (1 look, 2 + GPUEB questions, 3 + power on, 4 GPU registers, 5 L2 + shader cores on, 6 boot the MCU, 7 halt it, 8 global init + ping, 9 queue test, 0 power off)\n", n);
+ 		error = EINVAL;
+ 		break;
+ 	}
