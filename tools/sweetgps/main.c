@@ -598,6 +598,21 @@ main(int argc, char **argv)
 	signal(SIGTERM, on_term);
 	signal(SIGINT, on_term);
 	signal(SIGHUP, on_term);
+	/*
+	 * The signal mask, set rather than added to: everything open except these three, which only the main thread
+	 * takes (every thread created from now on, libmnl's and agps's, inherits them blocked; the main loop
+	 * unblocks them for itself, keep_term_handler). serve tests 2026-12-10: serve started the run from a
+	 * dispatch worker thread, whose mask (all signals blocked) the run inherited. Then SIGTERM was never taken
+	 * (test 1: killed after 60 s), and mtk_gps_mnl_stop, which stops libmnl's threads with Linux signal 34
+	 * (Darwin SIGUSR2), hung (> 10 s, normally 2 ms) with close(/dev/gpsdl1) blocked behind a reader's read
+	 * (test 2). Runs started from a shell never had a blocked mask, and their stops were always clean.
+	 */
+	sigset_t term_set;
+	sigemptyset(&term_set);
+	sigaddset(&term_set, SIGTERM);
+	sigaddset(&term_set, SIGINT);
+	sigaddset(&term_set, SIGHUP);
+	pthread_sigmask(SIG_SETMASK, &term_set, NULL);
 	/* only one GPS run at a time: a second one on the same links breaks both (2026-12-09). The lock goes
 	 * with the process, also when it crashes. */
 	static int lock_fd = -1;

@@ -11,9 +11,9 @@
  * While GPS is wanted, serve runs one GPS run: this same binary as "sweetgps 604800" with SWEETGPS_SERVICE set
  * (quiet: no host.log/nmea.txt/mnl-dbg.bin/dsp.cap, no positions in its own lines; its output goes to
  * serve-run.txt, the previous session's to serve-run.prev.txt). When GPS has not been wanted for `servehold`
- * seconds (gpshost.conf, default 90) it tells the run to stop through the run's stdin (a pipe; EOF also stops it)
- * and with SIGTERM; the run stops the engine and the simulation cleanly (SIGKILL after 60 s; a run that ends
- * unclean gets its simulated location cleared by serve). A run that ends by itself while GPS is still wanted is started again after 15 s, doubling
+ * seconds (gpshost.conf, default 90) it tells the run to stop through the run's stdin (a pipe; EOF also stops it),
+ * and the run stops the engine and the simulation as at the end of its time (SIGTERM only after 30 s without
+ * effect, SIGKILL after 90 s; a run that ends unclean gets its simulated location cleared by serve). A run that ends by itself while GPS is still wanted is started again after 15 s, doubling
  * up to 10 min while runs keep failing within 2 min. The GPS run takes gps.lock, so a manual run and the service
  * never share the links (a run started while the other holds the lock exits with status 3).
  * serve's own log: serve.log (to serve.log.1 at 512 KB). Only one serve runs (serve.lock).
@@ -46,7 +46,8 @@ extern char **environ;
 #define SV_RUN_PREV SG_ROOT "/serve-run.prev.txt"
 #define SV_GPS_TECH 1
 #define SV_RUN_SECS "604800"            /* a week: the service stops the run long before */
-#define SV_KILL_AFTER 60
+#define SV_TERM_AFTER 30                /* no reaction to the pipe: SIGTERM, then SIGKILL */
+#define SV_KILL_AFTER 90
 #define SV_LOG_MAX (512 * 1024)
 #define SV_RUN_MAX (4 * 1024 * 1024)
 
@@ -215,8 +216,8 @@ sv_start(void)
 		close(sv_run_fd);
 	}
 	sv_run_fd = open(SV_RUN, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-	/* the run gets stdin /dev/null, stdout+stderr serve-run.txt and no other descriptor (not serve.lock), and the
-	 * default action for the signals serve itself ignores */
+	/* the run gets stdin (the stop pipe), stdout+stderr serve-run.txt and no other descriptor (not serve.lock),
+	 * the default action for the signals serve itself ignores, and an empty signal mask */
 	posix_spawnattr_t at;
 	posix_spawnattr_init(&at);
 	sigset_t def;
@@ -225,7 +226,10 @@ sv_start(void)
 	sigaddset(&def, SIGINT);
 	sigaddset(&def, SIGHUP);
 	posix_spawnattr_setsigdefault(&at, &def);
-	posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF);
+	sigset_t none;                                          /* not this dispatch thread's mask (all blocked) */
+	sigemptyset(&none);
+	posix_spawnattr_setsigmask(&at, &none);
+	posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
 	int pp[2] = {-1, -1};
 	if (pipe(pp) != 0) {
 		sv_log("pipe: %s", strerror(errno));
@@ -300,19 +304,29 @@ sv_stop(const char *why)
 	}
 	sv_log("stopping GPS run %d: %s", sv_child, why);
 	sv_stopping = 1;
+	pid_t pid = sv_child;
 	if (sv_pipe_w >= 0) {
+		/* the pipe, not a signal: the run stops exactly as at the end of its time (always clean) */
 		write(sv_pipe_w, "stop\n", 5);
 		close(sv_pipe_w);
 		sv_pipe_w = -1;
+	} else {
+		kill(pid, SIGTERM);
 	}
-	kill(sv_child, SIGTERM);
-	pid_t pid = sv_child;
-	sv_kill_timer = sv_after(SV_KILL_AFTER, ^{
+	sv_kill_timer = sv_after(SV_TERM_AFTER, ^{
 		sv_cancel(&sv_kill_timer);
-		if (sv_child == pid) {
-			sv_log("GPS run %d did not stop within %d s: SIGKILL", pid, SV_KILL_AFTER);
-			kill(pid, SIGKILL);
+		if (sv_child != pid) {
+			return;
 		}
+		sv_log("GPS run %d did not stop within %d s: SIGTERM", pid, SV_TERM_AFTER);
+		kill(pid, SIGTERM);
+		sv_kill_timer = sv_after(SV_KILL_AFTER - SV_TERM_AFTER, ^{
+			sv_cancel(&sv_kill_timer);
+			if (sv_child == pid) {
+				sv_log("GPS run %d did not stop within %d s: SIGKILL", pid, SV_KILL_AFTER);
+				kill(pid, SIGKILL);
+			}
+		});
 	});
 }
 
