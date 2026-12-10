@@ -11,9 +11,16 @@ The properties come from the real iPhone 8 tree (D20AP, an Apple artifact:
 keep it and the output out of git). By default only the identity is copied
 (product-id, product-name, product-description); --all copies every /product
 property and child node except the syscfg placeholders, with the display
-gamut set to sRGB as in mkadt.py. The node gets the next free phandle.
+gamut set to sRGB as in mkadt.py; --with=a,b/c adds single properties to the
+identity (a = /product a, b/c = /product/b c, the child node made as needed).
+New nodes get the next free phandles.
 
-Usage: adt-add-product.py IN.adt D20AP.adt OUT.adt [--all]
+MobileGestalt reads /product through obfuscated property names
+(base64(md5("MGCopyAnswer" + name)), like its question names), e.g.
+gps = /product gps-capable, DeviceSupportsNavigation = /product/maps navigation
+(libMobileGestalt question table, 2026-12-10).
+
+Usage: adt-add-product.py IN.adt D20AP.adt OUT.adt [--all | --with=PROP,NODE/PROP,...]
 """
 import os
 import struct
@@ -79,15 +86,40 @@ def main():
     else:
         node = adt.Node()
         node.props = [('name', 0, b'product\0'), ('AAPL,phandle', 0, struct.pack('<I', next_ph[0]))]
+        next_ph[0] += 1
         node.props += [(k, 0, prod.prop(k)) for k in IDENTITY if prod.prop(k) is not None]
+        extra = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--with=')]
+        for item in (x for e in extra for x in e.split(',') if x):
+            if '/' in item:
+                child_name, k = item.split('/', 1)
+                src = [c for c in prod.children if c.name == child_name]
+                assert len(src) == 1, f'{ref}: no single /product/{child_name}'
+                v = src[0].prop(k)
+                assert v is not None and not any(f for kk, f, _ in src[0].props if kk == k), f'/product/{item}: missing or placeholder'
+                tgt = [c for c in node.children if c.name == child_name]
+                if not tgt:
+                    c = adt.Node()
+                    c.props = [('name', 0, child_name.encode() + b'\0'), ('AAPL,phandle', 0, struct.pack('<I', next_ph[0]))]
+                    next_ph[0] += 1
+                    node.children.append(c)
+                    tgt = [c]
+                tgt[0].props.append((k, 0, v))
+            else:
+                v = prod.prop(item)
+                assert v is not None and not any(f for kk, f, _ in prod.props if kk == item), f'/product {item}: missing or placeholder'
+                node.props.append((item, 0, v))
     root.children.append(node)
     out = adt.serialize(root)
     # Everything before the new node is unchanged except the root child count.
     assert out[8:len(buf)] == buf[8:], 'existing nodes changed'
     open(dst, 'wb').write(out)
     names = [k for k, _, _ in node.props if k not in ('name', 'AAPL,phandle')]
+    for c in node.children:
+        names += [f'{c.name}/{k}' for k, _, _ in c.props if k not in ('name', 'AAPL,phandle')]
     print(f'{dst}: {len(out)} bytes (was {len(buf)}), /product phandle {struct.unpack("<I", node.prop("AAPL,phandle"))[0]},'
           f' {len(names)} properties, {len(node.children)} child nodes, product-id {pid.hex()}')
+    if len(names) < 20:
+        print('  ' + ', '.join(names))
 
 
 if __name__ == '__main__':
