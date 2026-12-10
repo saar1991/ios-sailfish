@@ -506,6 +506,9 @@ main(int argc, char **argv)
 		loc_watch(argc > 2 ? atoi(argv[2]) : 30);
 		return 0;
 	}
+	if (argc > 1 && !strcmp(argv[1], "techwatch")) { /* tech.m: which location technologies locationd uses */
+		return techwatch_cmd(argc - 2, argv + 2);
+	}
 	if (argc > 1 && !strcmp(argv[1], "mg")) { /* mg.m */
 		return mg_cmd(argc - 2, argv + 2);
 	}

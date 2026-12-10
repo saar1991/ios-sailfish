@@ -16,7 +16,10 @@ mkdir -p out
 	-c -fobjc-arc -o out/mg.o mg.m
 "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -g -Wall -Wextra -Wno-unused-parameter \
 	-Wno-deprecated-declarations \
-	-o out/sweetgps main.c bionic.c elfload.c agps.c pref.c lvarargs.S out/loc.o out/oslog.o out/mg.o -framework CoreFoundation -framework CFNetwork \
+	-c -fobjc-arc -o out/tech.o tech.m
+"$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -g -Wall -Wextra -Wno-unused-parameter \
+	-Wno-deprecated-declarations \
+	-o out/sweetgps main.c bionic.c elfload.c agps.c pref.c lvarargs.S out/loc.o out/oslog.o out/mg.o out/tech.o -framework CoreFoundation -framework CFNetwork \
 	-framework Foundation -framework CoreLocation -framework Security -framework IOKit
 cp out/sweetgps out/sweetgps.unsigned
 codesign -f -s - --generate-entitlement-der --entitlements ent.plist out/sweetgps

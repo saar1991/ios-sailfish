@@ -42,6 +42,7 @@ void loc_watch_start(void);
 void loc_watch_stop(void);
 void loc_cs_log(const char *when);
 int pref_cmd(int argc, char **argv);
+int techwatch_cmd(int argc, char **argv);
 /* agps.c */
 void agps_download(int wait_s);
 void agps_inject(void);
