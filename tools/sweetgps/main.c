@@ -512,6 +512,9 @@ main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "mgset")) {
 		return mgset_cmd(argc - 2, argv + 2);
 	}
+	if (argc > 1 && !strcmp(argv[1], "mgsym")) {
+		return mgsym_cmd(argc - 2, argv + 2);
+	}
 	if (argc > 1 && !strcmp(argv[1], "ioroot")) {
 		return ioroot_cmd(argc - 2, argv + 2);
 	}

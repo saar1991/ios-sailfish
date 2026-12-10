@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <mach-o/dyld.h>
 
 #include "sweetgps.h"
 
@@ -163,6 +164,32 @@ ioroot_cmd(int argc, char **argv)
 			}
 		}
 		IOObjectRelease(r);
+	}
+	return 0;
+}
+
+/*
+ * "sweetgps mgsym": where MobileGestalt's device-type functions are, unslid (shared-cache addresses), so they can be
+ * read in the cache dump. locationd's CLPlatformInfo::queryEmbeddedSystemHardware() asks MGIsDeviceOfType(...) for
+ * each known model and on this port gets "unknown HW model" although HWModelStr is "D20AP" (2026-12-10 08:42).
+ */
+int
+mgsym_cmd(int argc, char **argv)
+{
+	static const char *syms[] = { "MGIsDeviceOfType", "MGIsDeviceOneOfType", "MGCopyAnswer", "MGGetBoolAnswer", "MGGetSInt32Answer",
+		"MGCopyAnswerWithError", NULL };
+	void *h = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+	intptr_t slide = 0;
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *n = _dyld_get_image_name(i);
+		if (n && strstr(n, "libMobileGestalt.dylib")) {
+			slide = _dyld_get_image_vmaddr_slide(i);
+			printf("libMobileGestalt: header %p, slide %#lx\n", (void *)_dyld_get_image_header(i), (long)slide);
+		}
+	}
+	for (int i = 0; syms[i]; i++) {
+		void *p = h ? dlsym(h, syms[i]) : NULL;
+		printf("%-24s %p  unslid %#lx\n", syms[i], p, p ? (unsigned long)((uintptr_t)p - slide) : 0UL);
 	}
 	return 0;
 }

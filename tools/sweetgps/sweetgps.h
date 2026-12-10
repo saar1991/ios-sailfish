@@ -34,6 +34,7 @@ int objc_cmd(int argc, char **argv);
 int mg_cmd(int argc, char **argv);
 int mgset_cmd(int argc, char **argv);
 int ioroot_cmd(int argc, char **argv);
+int mgsym_cmd(int argc, char **argv);
 void loc_prepare(void);
 void loc_status(void);
 void loc_watch(int secs);
