@@ -1,20 +1,41 @@
 /*
  * oslog.m: "sweetgps oslog MINUTES [PROCESS|all] [TEXT]" prints iOS's own log (logd's store in /var/db/diagnostics)
  * for the last MINUTES, one process (default locationd) or all, optionally only messages containing TEXT.
- * Uses OSLogStore's local store (+localStoreAndReturnError:, macOS-only in the SDK headers but present in iOS's
- * OSLog framework; entitlement com.apple.logging.local-store). Private arguments stay "<private>"; locationd also
+ * Reads logd's local store through the private LoggingSupport framework (see oslog_cmd; entitlements
+ * com.apple.private.logging.*). Private arguments stay "<private>"; locationd also
  * logs some coordinates as public numbers ("Reached location", "snl"), so every number with 5 or more decimals
  * (a latitude/longitude printed with %f) is replaced by "#". Written 2026-12-10 to see what locationd does with
  * the simulated GPS fixes.
  */
 #import <Foundation/Foundation.h>
-#import <OSLog/OSLog.h>
+#include <dlfcn.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "sweetgps.h"
 
+static const char *
+oslog_level(unsigned long t)
+{
+	switch (t) {
+	case 0x00: return "N"; /* default */
+	case 0x01: return "I";
+	case 0x02: return "D";
+	case 0x10: return "E";
+	case 0x11: return "F";
+	default: return "?";
+	}
+}
+
+/*
+ * iOS's OSLogStore offers no system store (no +localStoreAndReturnError:, +storeWithScope:system fails; runs
+ * 2026-12-10 08:24/08:28), so read it the way the log tool does, through the private LoggingSupport framework
+ * (method list from this phone, "sweetgps objc"): +[OSLogEventStore localStore] -prepareWithCompletionHandler: ->
+ * OSLogEventSource -> -[OSLogEventStream initWithSource:], event/invalidation handlers, -activateStreamFromDate:toDate:.
+ * Events are OSLogEventProxy (process, processIdentifier, subsystem, category, logType, date, composedMessage).
+ */
 int
 oslog_cmd(int argc, char **argv)
 {
@@ -22,59 +43,71 @@ oslog_cmd(int argc, char **argv)
 		double mins = argc > 0 ? atof(argv[0]) : 10;
 		NSString *proc = argc > 1 ? @(argv[1]) : @"locationd";
 		NSString *text = argc > 2 ? @(argv[2]) : nil;
-		NSError *err = nil;
-		/* iOS's OSLog has no +localStoreAndReturnError: (run 2026-12-10 08:24); try the system scope next */
-		OSLogStore *store = nil;
-		SEL ls = NSSelectorFromString(@"localStoreAndReturnError:");
-		if ([OSLogStore respondsToSelector:ls]) {
-			store = ((id (*)(id, SEL, NSError **))objc_msgSend)([OSLogStore class], ls, &err);
-			printf("oslog: localStoreAndReturnError: %s %s\n", store ? "ok" : "failed", err ? err.description.UTF8String : "");
-		}
-		SEL ss = NSSelectorFromString(@"storeWithScope:error:");
-		if (store == nil && [OSLogStore respondsToSelector:ss]) {
-			err = nil;
-			store = ((id (*)(id, SEL, long, NSError **))objc_msgSend)([OSLogStore class], ss, 0 /* OSLogStoreSystem */, &err);
-			printf("oslog: storeWithScope:system %s %s\n", store ? "ok" : "failed", err ? err.description.UTF8String : "");
-		}
-		if (store == nil) {
-			printf("oslog: no system log store; run 'sweetgps objc' and send me the list\n");
+		BOOL all = [proc isEqualToString:@"all"];
+		dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_LAZY);
+		Class S = NSClassFromString(@"OSLogEventStore"), St = NSClassFromString(@"OSLogEventStream");
+		if (S == Nil || St == Nil) {
+			printf("oslog: LoggingSupport classes missing\n");
 			return 1;
 		}
-		NSDate *since = [NSDate dateWithTimeIntervalSinceNow:-mins * 60];
-		OSLogPosition *pos = [store positionWithDate:since];
-		NSPredicate *pred = nil;
-		if (![proc isEqualToString:@"all"] && text != nil) {
-			pred = [NSPredicate predicateWithFormat:@"process == %@ AND composedMessage CONTAINS[c] %@", proc, text];
-		} else if (![proc isEqualToString:@"all"]) {
-			pred = [NSPredicate predicateWithFormat:@"process == %@", proc];
-		} else if (text != nil) {
-			pred = [NSPredicate predicateWithFormat:@"composedMessage CONTAINS[c] %@", text];
-		}
-		OSLogEnumerator *en = [store entriesEnumeratorWithOptions:0 position:pos predicate:pred error:&err];
-		if (en == nil) {
-			printf("oslog: cannot read the log: %s\n", err.description.UTF8String);
+		id store = ((id (*)(id, SEL))objc_msgSend)(S, NSSelectorFromString(@"localStore"));
+		if (store == nil) {
+			printf("oslog: +[OSLogEventStore localStore] returned nil\n");
 			return 1;
 		}
 		NSRegularExpression *coord = [NSRegularExpression regularExpressionWithPattern:@"-?[0-9]{1,3}\\.[0-9]{5,}" options:0 error:nil];
 		NSDateFormatter *df = [NSDateFormatter new];
 		df.dateFormat = @"HH:mm:ss.SSS";
 		df.timeZone = [NSTimeZone timeZoneWithName:@"Asia/Jerusalem"];
-		unsigned long n = 0;
-		for (OSLogEntry *e in en) {
-			if (![e isKindOfClass:[OSLogEntryLog class]]) {
-				continue;
+		NSDate *since = [NSDate dateWithTimeIntervalSinceNow:-mins * 60], *until = [NSDate date];
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		dispatch_queue_t q = dispatch_queue_create("sweetgps.oslog", DISPATCH_QUEUE_SERIAL);
+		__block unsigned long n = 0, seen = 0;
+		__block id stream = nil;
+		void (^prepared)(id, NSError *) = ^(id source, NSError *error) {
+			if (source == nil) {
+				printf("oslog: prepare failed: %s\n", error.description.UTF8String);
+				dispatch_semaphore_signal(done);
+				return;
 			}
-			OSLogEntryLog *l = (OSLogEntryLog *)e;
-			const char *lv = l.level == OSLogEntryLogLevelFault ? "F" : l.level == OSLogEntryLogLevelError ? "E" :
-			    l.level == OSLogEntryLogLevelNotice ? "N" : l.level == OSLogEntryLogLevelInfo ? "I" :
-			    l.level == OSLogEntryLogLevelDebug ? "D" : "?";
-			NSString *msg = l.composedMessage ?: @"";
-			msg = [coord stringByReplacingMatchesInString:msg options:0 range:NSMakeRange(0, msg.length) withTemplate:@"#"];
-			printf("%s %s %s[%d] %s:%s %s\n", [df stringFromDate:l.date].UTF8String, lv, l.process.UTF8String, l.processIdentifier,
-			    l.subsystem.UTF8String ?: "", l.category.UTF8String ?: "", msg.UTF8String);
-			n++;
+			stream = ((id (*)(id, SEL, id))objc_msgSend)([St alloc], NSSelectorFromString(@"initWithSource:"), source);
+			((void (*)(id, SEL, id))objc_msgSend)(stream, NSSelectorFromString(@"setQueue:"), q);
+			void (^ev)(id) = ^(id e) {
+				seen++;
+				NSString *p = ((id (*)(id, SEL))objc_msgSend)(e, NSSelectorFromString(@"process"));
+				if (!all && ![p isEqualToString:proc]) {
+					return;
+				}
+				NSString *msg = ((id (*)(id, SEL))objc_msgSend)(e, NSSelectorFromString(@"composedMessage")) ?: @"";
+				if (text != nil && [msg rangeOfString:text options:NSCaseInsensitiveSearch].location == NSNotFound) {
+					return;
+				}
+				msg = [coord stringByReplacingMatchesInString:msg options:0 range:NSMakeRange(0, msg.length) withTemplate:@"#"];
+				NSDate *d = ((id (*)(id, SEL))objc_msgSend)(e, NSSelectorFromString(@"date"));
+				unsigned long lt = ((unsigned long (*)(id, SEL))objc_msgSend)(e, NSSelectorFromString(@"logType"));
+				int pid = ((int (*)(id, SEL))objc_msgSend)(e, NSSelectorFromString(@"processIdentifier"));
+				NSString *sub = ((id (*)(id, SEL))objc_msgSend)(e, NSSelectorFromString(@"subsystem")), *cat = ((id (*)(id, SEL))objc_msgSend)(e, NSSelectorFromString(@"category"));
+				printf("%s %s %s[%d] %s:%s %s\n", d ? [df stringFromDate:d].UTF8String : "?", oslog_level(lt), p.UTF8String ?: "?", pid,
+				    sub.UTF8String ?: "", cat.UTF8String ?: "", msg.UTF8String);
+				n++;
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(stream, NSSelectorFromString(@"setEventHandler:"), ev);
+			void (^inv)(unsigned long, id) = ^(unsigned long reason, id pos) {
+				printf("oslog: stream ended (reason %lu)\n", reason);
+				dispatch_semaphore_signal(done);
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(stream, NSSelectorFromString(@"setInvalidationHandler:"), inv);
+			((void (*)(id, SEL, id, id))objc_msgSend)(stream, NSSelectorFromString(@"activateStreamFromDate:toDate:"), since, until);
+		};
+		((void (*)(id, SEL, id))objc_msgSend)(store, NSSelectorFromString(@"prepareWithCompletionHandler:"), prepared);
+		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC)) != 0) {
+			printf("oslog: timed out after 300 s\n");
 		}
-		printf("oslog: %lu entries since %s (%s)\n", n, [df stringFromDate:since].UTF8String, proc.UTF8String);
+		dispatch_sync(q, ^{
+		});
+		printf("oslog: %lu of %lu entries since %s (%s%s%s)\n", n, seen, [df stringFromDate:since].UTF8String, proc.UTF8String,
+		    text ? ", containing " : "", text ? text.UTF8String : "");
+		(void)stream;
 	}
 	return 0;
 }
@@ -83,8 +116,6 @@ oslog_cmd(int argc, char **argv)
  * "sweetgps objc [CLASS...]": lists the methods (with type encodings) of Objective-C classes on the phone, after
  * loading the private logging framework. Default: the OSLog / LoggingSupport classes needed to read the system log.
  */
-#include <dlfcn.h>
-#include <objc/runtime.h>
 
 static void
 objc_dump_methods(Class c, char kind)
