@@ -2247,3 +2247,10 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Run 2 (wanted 20:05:26): **first fix at about t+5 s** (hot start; the first fixes show a speed of 6-8 m/s). By t+61 the fix was lost (back at the PC, 15 in view, 0 used).
   - User: GPS came back fine after 3 min on the Home screen.
   - servestat.sh now also shows "loc: no fix", "stop:", "mtk_gps_mnl_stop" and "handler was replaced" lines. Asked for run 1's stop lines from serve-run.prev.txt.
+- **Why serve's runs did not stop (run 1 of test 2, serve-run.prev.txt):**
+  - The stop log: "stopping (signal SIGTERM)", then loc_stop in 2 ms, then "mtk_gps_mnl_stop not done after 10 s" and the watchdog "at: close /dev/gpsdl1".
+  - Time-based stops (run11/12/14) take 2 ms for mnl_stop. libmnl installs a handler for Linux signal 34 (Darwin SIGUSR2) at the stop and uses it to end its threads.
+  - **Cause: serve spawned the run from a dispatch worker thread, and a posix_spawn child inherits that thread's mask (all signals blocked).** So SIGUSR2 never reached libmnl's threads, mnl_stop hung, and close(gpsdl1) blocked behind a reader's read. In test 1, SIGTERM itself never arrived either; in test 2 only keep_term_handler's unblock in the main thread let it in.
+  - **27th commit (run 48612740773):**
+    - **serve:** POSIX_SPAWN_SETSIGMASK with an empty mask, and stops a run through the pipe only (SIGTERM after 30 s, SIGKILL after 90 s).
+    - **GPS run:** SIG_SETMASK at start with only TERM/INT/HUP blocked; the main loop unblocks them for itself.
