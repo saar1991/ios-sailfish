@@ -78,7 +78,10 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          # keep the runner's own versions: an upgrade of bash/cmake has no bottle on this image and builds from
+          # source (cmake bootstrap > 15 min; runs 48651241736 and 48658193760 hung here)
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          for p in jq gum bash cmake ninja; do brew list --versions "$p" >/dev/null 2>&1 || brew install "$p"; done
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
