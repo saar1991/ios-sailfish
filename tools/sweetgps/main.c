@@ -9,6 +9,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -382,7 +383,47 @@ hexlog(const char *what, const uint8_t *b, size_t n)
 	}
 }
 
-static void on_term(int s) { (void)s; stop_now = 1; }
+static volatile int stop_sig;
+static void on_term(int s) { stop_sig = s; stop_now = 1; }
+
+/*
+ * Service mode: the GPS run's stdin is a pipe from sweetgps serve, which writes "stop" or closes it to end the run
+ * (serve test 2026-12-10 19:43: a SIGTERM to the run was not acted on within 60 s and the run was killed). EOF also
+ * means serve is gone, and a GPS run without its service should not go on.
+ */
+static int
+serve_says_stop(void)
+{
+	struct pollfd p = {.fd = 0, .events = POLLIN};
+	if (poll(&p, 1, 0) <= 0) {
+		return 0;
+	}
+	char b[16];
+	ssize_t n = read(0, b, sizeof b);
+	return n <= 0 || p.revents & (POLLHUP | POLLERR) || memchr(b, 's', (size_t)n) != NULL;
+}
+
+/* libmnl installs and masks signals of its own (bionic.c install/b_sigprocmask): keep ours working */
+static void
+keep_term_handler(void)
+{
+	static int told;
+	int sigs[] = {SIGTERM, SIGINT, SIGHUP};
+	sigset_t m;
+	sigemptyset(&m);
+	for (int i = 0; i < 3; i++) {
+		struct sigaction cur;
+		sigaction(sigs[i], NULL, &cur);
+		if (cur.sa_handler != on_term) {
+			if (!told++) {
+				sg_log("signal %d handler was replaced (%p): ours again", sigs[i], (void *)cur.sa_handler);
+			}
+			signal(sigs[i], on_term);
+		}
+		sigaddset(&m, sigs[i]);
+	}
+	pthread_sigmask(SIG_UNBLOCK, &m, NULL);
+}
 
 static unsigned long
 loff(uint64_t a)
@@ -407,6 +448,18 @@ on_crash(int sig, siginfo_t *si, void *ucv)
 	abort();
 }
 static volatile int stop_done;
+static volatile const char *stop_step = "start";
+
+/* a stop that hangs somewhere: say where, then end anyway (the kernel closes the GPS links) */
+static void *
+stop_watchdog(void *p)
+{
+	sleep(40);
+	sg_log("stop: still not done after 40 s (at: %s): exiting", (const char *)stop_step);
+	fflush(NULL);
+	_exit(4);
+	return p;
+}
 
 /* the stop call can hang inside libmnl: run it with a time limit */
 static void *
@@ -685,10 +738,18 @@ main(int argc, char **argv)
 	agps_inject();                                          /* as mnld's linux_gps_init after mtk_gps_mnl_run */
 
 	time_t t0 = time(NULL), last = 0;
+	const char *stop_why = "time";
 	while (!stop_now && time(NULL) - t0 < opt_run) {
 		sleep(1);
+		keep_term_handler();
+		if (opt_service && serve_says_stop()) {
+			stop_now = 1;
+			stop_why = "sweetgps serve";
+			break;
+		}
 		if (opt_loc) {
 			loc_from_nmea();
+			loc_pause_if_stale(10);
 		}
 		time_t now = time(NULL);
 		if (now - last >= (opt_service ? 60 : 5)) {
@@ -712,11 +773,18 @@ main(int argc, char **argv)
 			    fix[0] ? fix : "-", used[0] ? used : "0", gsv_inview, hdop[0] ? hdop : "-", lat, ns, lon, ew);
 		}
 	}
-	sg_log("stopping (%s)", stop_now ? "signal" : "time");
+	if (stop_sig) {
+		stop_why = "signal";
+	}
+	sg_log("stopping (%s%s)", stop_why, stop_sig == SIGTERM ? " SIGTERM" : "");
+	pthread_t wd;
+	pthread_create(&wd, NULL, stop_watchdog, NULL);
 	if (opt_loc) {
+		stop_step = "loc_stop";
 		loc_watch_stop();
 		loc_stop();
 	}
+	stop_step = "mtk_gps_mnl_stop";
 	if (stop && opt_stop) {
 		pthread_t th;
 		pthread_create(&th, NULL, stop_thread, (void *)stop);
@@ -725,10 +793,16 @@ main(int argc, char **argv)
 			if (stop_done) break;
 		}
 	}
+	if (!stop_done) {
+		sg_log("stop: mtk_gps_mnl_stop not done after 10 s");
+	}
+	stop_step = "close /dev/gpsdl0";
 	close(fd);
 	if (fd2 >= 0) {
+		stop_step = "close /dev/gpsdl1";
 		close(fd2);
 	}
+	stop_step = "end";
 	if (opt_service) {
 		char fix[16] = "";
 		nmea_field(last_gga, 6, fix, sizeof fix);

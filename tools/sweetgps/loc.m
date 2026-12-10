@@ -359,6 +359,8 @@ loc_prepare(void)
 	}
 }
 static unsigned long loc_n;
+static int loc_paused;          /* the simulation was stopped because the fixes stopped coming */
+static time_t loc_fed_at;
 
 int
 loc_feed(double lat, double lon, double alt, double hacc, double vacc, double speed, double sacc, double course,
@@ -394,7 +396,7 @@ loc_feed(double lat, double lon, double alt, double hacc, double vacc, double sp
 		@synchronized([CLLocation class]) {
 			loc_last_fed = l;
 		}
-		if (loc_opt_mode == 1 && loc_n > 0) {
+		if (loc_opt_mode == 1 && loc_n > 0 && !loc_paused) {
 			/* mode 1: simulation keeps running; later fixes are only queued (locationd: "Preparing next location") */
 			[loc_sim appendSimulatedLocation:l];
 			[loc_sim flush];
@@ -406,12 +408,52 @@ loc_feed(double lat, double lon, double alt, double hacc, double vacc, double sp
 			[loc_sim flush];
 			[loc_sim startLocationSimulation];
 		}
+		if (loc_paused) {
+			sg_log("loc: fixes again after a pause: simulation restarted");
+			loc_paused = 0;
+		}
+		loc_fed_at = time(NULL);
 		if (loc_n++ < 3 || loc_n % 60 == 0) {
 			sg_log("loc: fix %lu to locationd: accuracy %.1f m, altitude %.1f m (+-%.1f), speed %.1f m/s, course %.0f", loc_n,
 			    hacc, alt, vacc, speed, course);
 		}
 	}
 	return 0;
+}
+
+/*
+ * No new fix for `secs` seconds (indoors, lost the sky): stop the simulation, so locationd stops repeating the
+ * last GPS position (repeat behaviour 1) and falls back to Wi-Fi. The next fix starts it again (loc_feed).
+ */
+void
+loc_pause_if_stale(int secs)
+{
+	if (loc_sim == nil || loc_paused || loc_n == 0 || time(NULL) - loc_fed_at < secs) {
+		return;
+	}
+	@autoreleasepool {
+		[loc_sim stopLocationSimulation];
+		[loc_sim clearSimulatedLocations];
+		[loc_sim flush];
+	}
+	loc_paused = 1;
+	sg_log("loc: no fix for %d s: simulation stopped (iOS falls back to Wi-Fi) after %lu fixes", secs, loc_n);
+}
+
+/* sweetgps serve, after a GPS run ended (also a killed one, which could not stop its simulation itself) */
+void
+loc_sim_clear(void)
+{
+	@autoreleasepool {
+		Class c = NSClassFromString(@"CLSimulationManager");
+		if (c == Nil) {
+			return;
+		}
+		CLSimulationManager *m = [[c alloc] init];
+		[m stopLocationSimulation];
+		[m clearSimulatedLocations];
+		[m flush];
+	}
 }
 
 void

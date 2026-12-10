@@ -11,8 +11,9 @@
  * While GPS is wanted, serve runs one GPS run: this same binary as "sweetgps 604800" with SWEETGPS_SERVICE set
  * (quiet: no host.log/nmea.txt/mnl-dbg.bin/dsp.cap, no positions in its own lines; its output goes to
  * serve-run.txt, the previous session's to serve-run.prev.txt). When GPS has not been wanted for `servehold`
- * seconds (gpshost.conf, default 90) it sends SIGTERM (the run stops the engine and the simulation cleanly;
- * SIGKILL after 60 s). A run that ends by itself while GPS is still wanted is started again after 15 s, doubling
+ * seconds (gpshost.conf, default 90) it tells the run to stop through the run's stdin (a pipe; EOF also stops it)
+ * and with SIGTERM; the run stops the engine and the simulation cleanly (SIGKILL after 60 s; a run that ends
+ * unclean gets its simulated location cleared by serve). A run that ends by itself while GPS is still wanted is started again after 15 s, doubling
  * up to 10 min while runs keep failing within 2 min. The GPS run takes gps.lock, so a manual run and the service
  * never share the links (a run started while the other holds the lock exits with status 3).
  * serve's own log: serve.log (to serve.log.1 at 512 KB). Only one serve runs (serve.lock).
@@ -61,6 +62,7 @@ static int sv_wanted = -1;              /* locationd has a GPS provider (type 1)
 static pid_t sv_child;                  /* the GPS run, 0: none */
 static time_t sv_child_start;
 static int sv_stopping, sv_exiting, sv_run_fd = -1, sv_backoff = 15;
+static int sv_pipe_w = -1;              /* the run's stdin: "stop" or EOF ends it (main.c serve_says_stop) */
 static unsigned long sv_sessions;
 static dispatch_source_t sv_child_src, sv_hold_timer, sv_kill_timer, sv_restart_timer;
 static dispatch_source_t sv_sig_src[3], sv_tick;        /* ARC: a source without a strong reference goes away */
@@ -169,6 +171,14 @@ sv_reap(void)
 	sv_cancel(&sv_child_src);
 	sv_cancel(&sv_kill_timer);
 	sv_child = 0;
+	if (sv_pipe_w >= 0) {
+		close(sv_pipe_w);
+		sv_pipe_w = -1;
+	}
+	if (code != 0) {
+		loc_sim_clear();                                /* a run that did not end cleanly may have left it running */
+		sv_log("simulated location cleared");
+	}
 	int was_stopping = sv_stopping;
 	sv_stopping = 0;
 	if (sv_exiting) {
@@ -216,9 +226,17 @@ sv_start(void)
 	sigaddset(&def, SIGHUP);
 	posix_spawnattr_setsigdefault(&at, &def);
 	posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF);
+	int pp[2] = {-1, -1};
+	if (pipe(pp) != 0) {
+		sv_log("pipe: %s", strerror(errno));
+	}
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
-	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	if (pp[0] >= 0) {
+		posix_spawn_file_actions_adddup2(&fa, pp[0], 0);
+	} else {
+		posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	}
 	if (sv_run_fd >= 0) {
 		posix_spawn_file_actions_adddup2(&fa, sv_run_fd, 1);
 		posix_spawn_file_actions_adddup2(&fa, sv_run_fd, 2);
@@ -242,6 +260,17 @@ sv_start(void)
 	posix_spawn_file_actions_destroy(&fa);
 	posix_spawnattr_destroy(&at);
 	free(env);
+	if (pp[0] >= 0) {
+		close(pp[0]);
+	}
+	if (r != 0 && pp[1] >= 0) {
+		close(pp[1]);
+		pp[1] = -1;
+	}
+	sv_pipe_w = pp[1];
+	if (sv_pipe_w >= 0) {
+		fcntl(sv_pipe_w, F_SETFD, FD_CLOEXEC);
+	}
 	if (r != 0) {
 		sv_log("posix_spawn %s: %s", sv_self, strerror(r));
 		sv_backoff = sv_backoff * 2 > 600 ? 600 : sv_backoff * 2;
@@ -271,6 +300,11 @@ sv_stop(const char *why)
 	}
 	sv_log("stopping GPS run %d: %s", sv_child, why);
 	sv_stopping = 1;
+	if (sv_pipe_w >= 0) {
+		write(sv_pipe_w, "stop\n", 5);
+		close(sv_pipe_w);
+		sv_pipe_w = -1;
+	}
 	kill(sv_child, SIGTERM);
 	pid_t pid = sv_child;
 	sv_kill_timer = sv_after(SV_KILL_AFTER, ^{
@@ -372,6 +406,7 @@ serve_cmd(int argc, char **argv)
 		sv_log("CoreLocation has no CLCopyTechnologiesInUse: stopped");
 		return 1;
 	}
+	signal(SIGPIPE, SIG_IGN);                               /* a write to the pipe of a run that has ended */
 	int sigs[] = {SIGTERM, SIGINT, SIGHUP};
 	for (int i = 0; i < 3; i++) {
 		signal(sigs[i], SIG_IGN);
