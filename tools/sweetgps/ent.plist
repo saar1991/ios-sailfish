@@ -22,5 +22,7 @@
 	<true/>
 	<key>com.apple.locationd.preauthorized</key>
 	<true/>
+	<key>com.apple.logging.local-store</key>
+	<true/>
 </dict>
 </plist>

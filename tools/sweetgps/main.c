@@ -81,6 +81,7 @@ load_conf(void)
 		else if (!strcmp(a, "locdelivery")) loc_opt_delivery = atoi(b);
 		else if (!strcmp(a, "locrepeat")) loc_opt_repeat = atoi(b);
 		else if (!strcmp(a, "locnow")) loc_opt_now = atoi(b);
+		else if (!strcmp(a, "locmode")) loc_opt_mode = atoi(b);
 		else if (!strcmp(a, "agps_wait")) opt_agps_wait = atoi(b);
 		else if (!strcmp(a, "prop") && n == 3) sg_set_prop(b, c);
 		else if ((!strcmp(a, "init") || !strcmp(a, "drv") || !strcmp(a, "drvstr")) && n >= 3 && novr < 64) {
@@ -504,6 +505,9 @@ main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "locwatch")) { /* loc.m: an ordinary CoreLocation client */
 		loc_watch(argc > 2 ? atoi(argv[2]) : 30);
 		return 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "oslog")) { /* oslog.m: read iOS's system log */
+		return oslog_cmd(argc - 2, argv + 2);
 	}
 	if (argc > 1 && !strcmp(argv[1], "pref")) { /* pref.c: read or change one iOS setting */
 		return pref_cmd(argc - 2, argv + 2);

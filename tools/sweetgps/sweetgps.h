@@ -28,7 +28,8 @@ extern volatile unsigned long sg_n_read, sg_n_write, sg_b_read, sg_b_write;
 int loc_feed(double lat, double lon, double alt, double hacc, double vacc, double speed, double sacc, double course,
     double cacc, double when);
 void loc_stop(void);
-extern int loc_opt_delivery, loc_opt_repeat, loc_opt_now;
+extern int loc_opt_delivery, loc_opt_repeat, loc_opt_now, loc_opt_mode;
+int oslog_cmd(int argc, char **argv);
 void loc_prepare(void);
 void loc_status(void);
 void loc_watch(int secs);

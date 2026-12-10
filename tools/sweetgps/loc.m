@@ -19,7 +19,7 @@
 
 #include "sweetgps.h"
 
-int loc_opt_delivery = 0, loc_opt_repeat = 1, loc_opt_now = 1; /* conf: locdelivery, locrepeat, locnow */
+int loc_opt_delivery = 0, loc_opt_repeat = 1, loc_opt_now = 1, loc_opt_mode = 0; /* conf: locdelivery, locrepeat, locnow, locmode */
 static CLLocation *loc_last_fed; /* the last fix handed to locationd (only compared, never logged) */
 
 int proc_listallpids(void *buffer, int buffersize);
@@ -377,8 +377,8 @@ loc_feed(double lat, double lon, double alt, double hacc, double vacc, double sp
 			 * fixes given, Safari's geolocation page got nothing. */
 			loc_sim.locationDeliveryBehavior = (uint8_t)loc_opt_delivery;
 			loc_sim.locationRepeatBehavior = (uint8_t)loc_opt_repeat;
-			sg_log("loc: CLSimulationManager %p, delivery %d, repeat %d, timestamps %s", (__bridge void *)loc_sim,
-			    loc_sim.locationDeliveryBehavior, loc_sim.locationRepeatBehavior, loc_opt_now ? "now" : "GPS time");
+			sg_log("loc: CLSimulationManager %p, delivery %d, repeat %d, timestamps %s, mode %d", (__bridge void *)loc_sim,
+			    loc_sim.locationDeliveryBehavior, loc_sim.locationRepeatBehavior, loc_opt_now ? "now" : "GPS time", loc_opt_mode);
 			loc_cs_log("first fix");
 		}
 		CLLocationCoordinate2D co = CLLocationCoordinate2DMake(lat, lon);
@@ -394,11 +394,18 @@ loc_feed(double lat, double lon, double alt, double hacc, double vacc, double sp
 		@synchronized([CLLocation class]) {
 			loc_last_fed = l;
 		}
-		[loc_sim stopLocationSimulation];
-		[loc_sim clearSimulatedLocations];
-		[loc_sim appendSimulatedLocation:l];
-		[loc_sim flush];
-		[loc_sim startLocationSimulation];
+		if (loc_opt_mode == 1 && loc_n > 0) {
+			/* mode 1: simulation keeps running; later fixes are only queued (locationd: "Preparing next location") */
+			[loc_sim appendSimulatedLocation:l];
+			[loc_sim flush];
+		} else {
+			/* mode 0 (as locsim does it): restart the simulation with only this fix */
+			[loc_sim stopLocationSimulation];
+			[loc_sim clearSimulatedLocations];
+			[loc_sim appendSimulatedLocation:l];
+			[loc_sim flush];
+			[loc_sim startLocationSimulation];
+		}
 		if (loc_n++ < 3 || loc_n % 60 == 0) {
 			sg_log("loc: fix %lu to locationd: accuracy %.1f m, altitude %.1f m (+-%.1f), speed %.1f m/s, course %.0f", loc_n,
 			    hacc, alt, vacc, speed, course);
