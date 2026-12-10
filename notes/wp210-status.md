@@ -2193,3 +2193,7 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - **New locationd pid 35440 at start-up:** "unknown HW model <private>; file radar to CoreMotion Factory", "Unsupported HW type", "unknown hardware type" (F). So the hardware type is 0 and the provider mask is 0.
   - **Why:** queryEmbeddedSystemHardware (0x1003abe5c) decides with **MGIsDeviceOfType** (GOT 0x101B3D3E0; called with a pointer to 20 bytes = 16-byte constant from 0x10140bad0.. plus a u32 hash, or with 0) for each model. It reads HWModelStr only to log the unknown model. CLPlatformInfo hardware type: IsSimulator -> 24.
   - **23rd commit (run 48489813618):** `sweetgps mgsym` prints the slid and unslid addresses of MGIsDeviceOfType / MGIsDeviceOneOfType / MGCopyAnswer etc. libMobileGestalt is in cache .09 at 4 KiB block 3581, 113 blocks (0x19c551000, 0x71000).
+- **Plan for a local iOS mirror (user asked 08:45 to dump all the hardware-level code):**
+  - Copy the whole dyld shared cache (/System/Library/Caches/com.apple.dyld: .01-.42 + .symbols, roughly 4 GB) and /usr/libexec and /usr/sbin from the phone to wp210-shim\iosfs\ on the PC, once.
+  - Use blacktop's `ipsw` (Linux release, run in WSL) to extract single dylibs with local symbols (`ipsw dyld extract ... --objc --stubs`). The user uploads only the extracted files.
+  - Apple binaries stay off GitHub, like the vendor blobs. The workspace has only ~5 GB free, so the full mirror lives on the PC.
