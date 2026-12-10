@@ -1,0 +1,304 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 416d75d..4cc3cf8 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -107,6 +107,7 @@ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
++bsd/dev/wp210_gpu.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index f7c9621..c4807bd 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1881,6 +1881,7 @@ extern int wp210_torch(int on);
+ extern int wp210_tone(uint32_t mode, uint32_t ms);
+ extern int wp210_wifi(uint32_t stage);
+ extern int wp210_gps_capid(uint32_t v);             /* sweet_keys.c, 0315 */
++extern int wp210_gpu(uint32_t n);                   /* wp210_gpu.c, 0317 */
+ extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
+ extern volatile int wp210_rtc_write_req;       /* sweet_keys.c, 0304 */
+ extern volatile int wp210_fg_report_req;       /* sweet_keys.c, 0306 */
+@@ -2010,6 +2011,11 @@ sweet_ctl_write(struct uio *uio)
+ 		    (arg & 1) ? "forced on" : "as is", (arg & 2) ? "forced on" : "DSP control");
+ 		return 0;
+ 	}
++	if (wl == 3 && strncmp(p, "gpu", 3) == 0) {
++		/* "gpu N" (0317): GPU stage 1 (wp210_gpu.c), in this context: 1 look, 2 + GPUEB questions,
++		 * 3 + power on and the GPU's identity, 4 identity only, 0 power off */
++		return wp210_gpu(arg);
++	}
+ 	if (wl == 5 && strncmp(p, "capid", 5) == 0) {
+ 		/* "capid N" (0315): MT6685 DCXO crystal trim 0x7c0, N 1-255 (decimal) writes it, 0 logs it */
+ 		return wp210_gps_capid(arg);
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+new file mode 100644
+index 0000000..db65f1f
+--- /dev/null
++++ b/bsd/dev/wp210_gpu.c
+@@ -0,0 +1,262 @@
++/*
++ * wp210_gpu.c: the WP210's GPU (Mali-G610 MC6, Valhall with a CSF firmware front end, MediaTek MT6895).
++ *
++ * 0317, stage 1: power and identify, by hand: "gpu N" in /dev/sweetctl (run in the writer's context).
++ *   gpu 1  read only: the MFG power domains in SPM, the GPUEB mailbox (status registers and slots)
++ *   gpu 2  gpu 1 + two harmless questions to GPUEB (frequency of OPP 0 for the stack and the GPU): does it answer?
++ *   gpu 3  gpu 2 + POWER_ON through GPUEB, then the power domains again and, if the GPU's domains are on,
++ *          its identity registers (GPU_ID, features, present cores, MCU status)
++ *   gpu 4  only the identity registers, if the domains are on (read only)
++ *   gpu 0  POWER_OFF through GPUEB, then the power domains
++ *
++ * The phone's Android (vendor_dlkm mtk_gpufreq_mt6895.ko / mtk_gpufreq_wrapper.ko / gpueb.ko, DT gpufreq_wrapper
++ * gpueb-support = 1) does not power the GPU itself: gpufreq_power_control() sends CMD_POWER_CONTROL to GPUEB, a
++ * MediaTek microcontroller beside the GPU, which runs the buck / MTCMOS / clock sequence. The bootloader loads and
++ * starts GPUEB (the gpueb partition; the kernel driver loads no firmware). Sources: OnePlusOSS
++ * android_kernel_5.10_oneplus_mt6895, drivers/gpu/mediatek/gpufreq/v2 (gpufreq_v2.c, include/gpufreq_ipi.h),
++ * drivers/gpu/mediatek/gpueb/gpueb_ipi.c, drivers/soc/mediatek/mtk-mbox.c, drivers/rpmsg/mtk_rpmsg_mbox.c.
++ *
++ * The mailbox (DT gpueb@13c00000): one mbox, 0xa0 slots of 4 bytes at 0x13c5fd80; registers send status 0x13c62000,
++ * set (raise) 0x13c62004, clear 0x13c62074, receive status 0x13c62078. Pins from the DT tables, laid out in order
++ * (gpueb_mbox_setup_pin_table: all send pins, then all receive pins): IPI_ID_GPUFREQ is pin 1, sent in 8 slots at
++ * slot 4, answered in 8 slots at slot 47. To send (mtk_mbox_send): send status bit 1 must be clear, write the
++ * message, dsb, write 1 << 1 to set. The answer (mtk_mbox_polling): receive status bit 1, clear it with 1 << 1,
++ * read the slots. The message is struct gpufreq_ipi_data: cmd_id, target, then an 8-byte aligned union
++ * (return_value / freq / power_state ...) = 32 bytes.
++ *
++ * MFG power domains (mtk-scpsys-mt6895.c): PWR_CON at SPM 0x1c001000 + 0xebc (mfg1) ... 0xee8 (mfg12), on when
++ * bits 31 and 30 (the two power acks) are set. mfg1 -> mfg2 -> mfg3..6 -> mfg7..12. The GPU's registers
++ * (DT mali@13000000) are only read when mfg1 and mfg2 are on: a read of a powered-off block can hang the bus.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_log_kick(void);
++
++#define GU_SPM_PA        0x1c001000u
++#define GU_MFG_PWR_CON   0xebcu                 /* mfg1; mfg N at + 4 * (N - 1) */
++#define GU_EB_SLOT_PA    0x13c5f000u            /* page holding the mailbox slots (0x13c5fd80) */
++#define GU_EB_SLOT_OFF   0xd80u
++#define GU_EB_SLOTS      0xa0u
++#define GU_EB_REG_PA     0x13c62000u
++#define GU_EB_SEND_STA   0x00u
++#define GU_EB_SET        0x04u
++#define GU_EB_CLR        0x74u
++#define GU_EB_RECV_STA   0x78u
++#define GU_PIN_GPUFREQ   1u
++#define GU_SEND_SLOT     4u
++#define GU_RECV_SLOT     47u
++#define GU_MSG_WORDS     8u
++#define GU_MALI_PA       0x13000000u
++
++enum { GU_CMD_GET_FREQ_BY_IDX = 1, GU_CMD_POWER_CONTROL = 6 };
++enum { GU_TARGET_GPU = 1, GU_TARGET_STACK = 2 };
++
++static vm_offset_t gu_spm, gu_slot, gu_reg, gu_mali;
++
++static uint32_t
++gu_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++gu_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static int
++gu_map(void)
++{
++	if (gu_spm == 0) {
++		gu_spm = ml_io_map(GU_SPM_PA, 0x1000);
++	}
++	if (gu_slot == 0) {
++		gu_slot = ml_io_map(GU_EB_SLOT_PA, 0x1000);
++	}
++	if (gu_reg == 0) {
++		gu_reg = ml_io_map(GU_EB_REG_PA, 0x1000);
++	}
++	if (gu_mali == 0) {
++		gu_mali = ml_io_map(GU_MALI_PA, 0x1000);
++	}
++	if (!gu_spm || !gu_slot || !gu_reg || !gu_mali) {
++		printf("SWEET GPU: ml_io_map failed (spm %#lx, slots %#lx, regs %#lx, mali %#lx)\n", (unsigned long)gu_spm,
++		    (unsigned long)gu_slot, (unsigned long)gu_reg, (unsigned long)gu_mali);
++		return ENXIO;
++	}
++	return 0;
++}
++
++/* the 12 MFG domains; returns a bit per domain that is on (bit 0 = mfg1) */
++static uint32_t
++gu_mfg_log(const char *when)
++{
++	char line[200];
++	size_t n = 0;
++	uint32_t on = 0;
++	for (uint32_t i = 0; i < 12; i++) {
++		uint32_t v = gu_rd(gu_spm, GU_MFG_PWR_CON + 4u * i);
++		if ((v & 0xc0000000u) == 0xc0000000u) {
++			on |= 1u << i;
++		}
++		n += (size_t)snprintf(line + n, sizeof(line) - n, " %u:%x", i + 1, v);
++		if (n >= sizeof(line)) {
++			break;
++		}
++	}
++	printf("SWEET GPU: %s: MFG domains on %#x (bit 0 = mfg1); PWR_CON%s; SPM PWR_STATUS %#x / %#x\n", when, on, line,
++	    gu_rd(gu_spm, 0xf34), gu_rd(gu_spm, 0xf38));
++	return on;
++}
++
++static void
++gu_mbox_log(const char *when)
++{
++	printf("SWEET GPU: %s: GPUEB mailbox send status %#x, receive status %#x\n", when, gu_rd(gu_reg, GU_EB_SEND_STA),
++	    gu_rd(gu_reg, GU_EB_RECV_STA));
++	for (uint32_t s = 0; s < 72; s += 8) {
++		uint32_t w[8];
++		for (uint32_t k = 0; k < 8; k++) {
++			w[k] = gu_rd(gu_slot, GU_EB_SLOT_OFF + 4u * (s + k));
++		}
++		printf("SWEET GPU:   slot %u: %08x %08x %08x %08x %08x %08x %08x %08x\n", s, w[0], w[1], w[2], w[3], w[4], w[5],
++		    w[6], w[7]);
++	}
++}
++
++/*
++ * One gpufreq IPI: cmd, target, the union's first word; polls up to 1 s for the answer (8 words into reply).
++ * Returns 0 when GPUEB answered.
++ */
++static int
++gu_ipi(uint32_t cmd, uint32_t target, uint32_t arg, uint32_t *reply)
++{
++	const uint32_t bit = 1u << GU_PIN_GPUFREQ;
++	uint32_t st = gu_rd(gu_reg, GU_EB_RECV_STA);
++	if (st & bit) {
++		printf("SWEET GPU: IPI: an old answer was pending (receive status %#x): cleared\n", st);
++		gu_wr(gu_reg, GU_EB_CLR, bit);
++	}
++	int t;
++	for (t = 0; (gu_rd(gu_reg, GU_EB_SEND_STA) & bit) && t < 100; t++) {
++		delay(1000);
++	}
++	if (t >= 100) {
++		printf("SWEET GPU: IPI cmd %u: the send pin is still busy after 100 ms (send status %#x): not sent\n", cmd,
++		    gu_rd(gu_reg, GU_EB_SEND_STA));
++		return ETIMEDOUT;
++	}
++	uint32_t msg[GU_MSG_WORDS] = {cmd, target, arg, 0, 0, 0, 0, 0};
++	for (uint32_t k = 0; k < GU_MSG_WORDS; k++) {
++		gu_wr(gu_slot, GU_EB_SLOT_OFF + 4u * (GU_SEND_SLOT + k), msg[k]);
++	}
++	gu_wr(gu_reg, GU_EB_SET, bit);
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	for (t = 0; t < 100000; t++) {
++		if (gu_rd(gu_reg, GU_EB_RECV_STA) & bit) {
++			break;
++		}
++		delay(10);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (!(gu_rd(gu_reg, GU_EB_RECV_STA) & bit)) {
++		printf("SWEET GPU: IPI cmd %u target %u arg %u: no answer in %llu us (send status %#x, receive status %#x)\n",
++		    cmd, target, arg, (unsigned long long)(ns / 1000), gu_rd(gu_reg, GU_EB_SEND_STA), gu_rd(gu_reg, GU_EB_RECV_STA));
++		return ETIMEDOUT;
++	}
++	gu_wr(gu_reg, GU_EB_CLR, bit);
++	for (uint32_t k = 0; k < GU_MSG_WORDS; k++) {
++		reply[k] = gu_rd(gu_slot, GU_EB_SLOT_OFF + 4u * (GU_RECV_SLOT + k));
++	}
++	printf("SWEET GPU: IPI cmd %u target %u arg %u: answer after %llu us: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++	    cmd, target, arg, (unsigned long long)(ns / 1000), reply[0], reply[1], reply[2], reply[3], reply[4], reply[5], reply[6], reply[7]);
++	return 0;
++}
++
++static void
++gu_mali_log(uint32_t on)
++{
++	if ((on & 3u) != 3u) {
++		printf("SWEET GPU: GPU registers not read: mfg1 and mfg2 are not both on (%#x)\n", on);
++		return;
++	}
++	static const struct { uint32_t off; const char *name; } r[] = {
++		{0x000, "GPU_ID"}, {0x004, "L2_FEATURES"}, {0x008, "CORE_FEATURES"}, {0x00c, "TILER_FEATURES"},
++		{0x010, "MEM_FEATURES"}, {0x014, "MMU_FEATURES"}, {0x018, "AS_PRESENT"}, {0x01c, "CSF_ID"},
++		{0x020, "GPU_IRQ_RAWSTAT"}, {0x034, "GPU_STATUS"}, {0x100, "SHADER_PRESENT_LO"}, {0x104, "SHADER_PRESENT_HI"},
++		{0x110, "TILER_PRESENT_LO"}, {0x120, "L2_PRESENT_LO"}, {0x140, "SHADER_READY_LO"}, {0x150, "TILER_READY_LO"},
++		{0x160, "L2_READY_LO"}, {0x700, "MCU_CONTROL"}, {0x704, "MCU_STATUS"},
++	};
++	for (size_t i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
++		printf("SWEET GPU:   %s (+%#x) = %#x\n", r[i].name, r[i].off, gu_rd(gu_mali, r[i].off));
++	}
++	uint32_t id = gu_rd(gu_mali, 0x000);
++	printf("SWEET GPU: GPU_ID %#x: arch %u.%u.%u, product major %u, version r%up%u (status %u)\n", id, id >> 28,
++	    (id >> 24) & 0xfu, (id >> 20) & 0xfu, (id >> 16) & 0xfu, (id >> 12) & 0xfu, (id >> 4) & 0xffu, id & 0xfu);
++}
++
++int wp210_gpu(uint32_t n);
++int
++wp210_gpu(uint32_t n)
++{
++	int error = gu_map();
++	if (error) {
++		return error;
++	}
++	uint32_t reply[GU_MSG_WORDS] = {0};
++	printf("SWEET GPU: 'gpu %u'\n", n);
++	switch (n) {
++	case 1:
++	case 2:
++	case 3: {
++		uint32_t on = gu_mfg_log("before");
++		gu_mbox_log("before");
++		if (n == 1) {
++			break;
++		}
++		if (gu_ipi(GU_CMD_GET_FREQ_BY_IDX, GU_TARGET_STACK, 0, reply) == 0) {
++			printf("SWEET GPU: GPUEB answers: stack OPP 0 = %u kHz\n", reply[2]);
++		}
++		if (gu_ipi(GU_CMD_GET_FREQ_BY_IDX, GU_TARGET_GPU, 0, reply) == 0) {
++			printf("SWEET GPU: GPUEB answers: GPU OPP 0 = %u kHz\n", reply[2]);
++		}
++		if (n == 2) {
++			break;
++		}
++		if (gu_ipi(GU_CMD_POWER_CONTROL, 0, 1, reply) == 0) {
++			printf("SWEET GPU: POWER_ON -> %d (power count when >= 0)\n", (int)reply[2]);
++		}
++		delay(1000);
++		on = gu_mfg_log("after POWER_ON");
++		gu_mali_log(on);
++		break;
++	}
++	case 4:
++		gu_mali_log(gu_mfg_log("now"));
++		break;
++	case 0:
++		if (gu_ipi(GU_CMD_POWER_CONTROL, 0, 0, reply) == 0) {
++			printf("SWEET GPU: POWER_OFF -> %d (power count when >= 0)\n", (int)reply[2]);
++		}
++		delay(1000);
++		(void)gu_mfg_log("after POWER_OFF");
++		break;
++	default:
++		printf("SWEET GPU: gpu %u: unknown (1 look, 2 + GPUEB questions, 3 + power on, 4 GPU registers, 0 power off)\n", n);
++		error = EINVAL;
++		break;
++	}
++	sweet_log_kick();
++	return error;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
