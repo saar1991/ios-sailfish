@@ -2379,7 +2379,7 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - **`gpu 9`, what went wrong:**
     - AS1 UPDATE is fine. The CSG START request (REQ 0x11, CS_REQ 0x501, EP_REQ 0xf0010606) was sent, but the wait ended after 0 us. **MMU_IRQ_RAWSTAT was 0x20000 = AS1 COMMAND_COMPLETED from our own UPDATE**: on CSF GPUs bits 16-31 are command completion, not bus errors (Panthor masks them out; dri-devel 2025-04 "Let IRQ handlers clear the interrupts themselves").
     - No CSG_ACK was seen in that 0 us. The group was not terminated before `gpu 0` (that stopped the MCU cleanly anyway).
-- **0321 (kwt 4e87ee3, xnu run 48658193760):**
+- **0321 (kwt 4e87ee3, xnu run 48658954387; run 48658193760 hung in Deps and was cancelled. The workflow now installs only missing brew packages (no source upgrades of bash/cmake), kwt "xnu workflow: do not upgrade preinstalled brew packages"):**
   - Only MMU_IRQ bits 0-15 count as faults (GU_MMU_FAULTS), and the command-completed bit is cleared after the AS1 UPDATE.
   - A failed group start now terminates the group.
   - After a good first kick, gpu 9 sends a second one: MOVE48 d8 = result + 0x40, MOVE32 r10 = 1, then SYNC_ADD32 (opcode 37: data register bits 32-39, address pair 40-47, scope 1-2 = 0 system, wait mask 16-31, signal slot 48-51), then WAIT 0xff. The 32-bit sync object at result + 0x40 must become 1.
