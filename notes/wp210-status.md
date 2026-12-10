@@ -2233,3 +2233,12 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - **Service mode:** no host.log, nmea.txt, mnl-dbg.bin or dsp.cap; no locwatch listener; a status line every 60 s; no lat/lon in the t+ and done lines.
   - **notes/scripts/servestat.sh** shows the processes, serve.log, and the current run's loc: lines without the position.
   - **Next:** a 15-minute manual test (`serve 900`) indoors and at the window, then a launchd job in /System/Library/xpc/launchd.plist (backup first; needs the user's OK).
+- **serve test 1 (`serve 1200`, 19:38-19:58):**
+  - Idle (13) at start. GPS wanted 19:39:42 started run 1. Not wanted at 19:42:04, stop at 19:43:34 (hold 90 s). **The run did not end within 60 s of SIGTERM and was killed (signal 9 after 292 s).**
+  - Wanted again 19:45:14: run 2 got its **first fix at t+15 s (hot start)**, 6.2 m by fix 120. An app switch at 19:47:15/16 (not wanted, then wanted 1 s later) was correctly ignored by the hold.
+  - User: the GPS came back after about a minute, but browserleaks needed a hard refresh.
+  - The cause of the ignored SIGTERM is unknown (libmnl installs/masks signals through bionic.c; or a hanging stop step).
+  - **sweetgps 26th commit (run 48608962799):**
+    - **Stopping a run:** service runs also stop on "stop"/EOF on stdin (a pipe from serve), and the main loop re-installs and unblocks the SIGTERM/INT/HUP handlers every second, logging when they had been replaced. The stop sequence records its step, and a watchdog exits the run 40 s after the stop starts and names the hung step (exit 4).
+    - **Clearing the simulation:** serve clears the simulated location (CLSimulationManager stop/clear/flush) after any run that did not exit 0.
+    - **Lost fix:** every run stops the simulation after 10 s without a new fix ("loc: no fix for 10 s"), so locationd stops repeating the last GPS position (repeat behaviour 1) and falls back to Wi-Fi. The next fix restarts it.
