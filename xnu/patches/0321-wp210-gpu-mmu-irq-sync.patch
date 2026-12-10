@@ -1,0 +1,142 @@
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+index 82ae3a8..8fe7c97 100644
+--- a/bsd/dev/wp210_gpu.c
++++ b/bsd/dev/wp210_gpu.c
+@@ -53,6 +53,10 @@
+  *          [d2], WAIT all scoreboards; encodings from Mesa's genxml v10.xml), CS_INSERT = 40, doorbell 1, and up to
+  *          1 s for the two words to appear. Logs CSG/CS acknowledge and status words, faults, EXTRACT/ACTIVE, then
+  *          terminates the group.
++ * 0321: MMU_IRQ bits 16-31 are COMMAND_COMPLETED on CSF GPUs (Panthor masks them out), not bus errors: 0320 took
++ *          AS1's UPDATE completion for a fault and stopped waiting for the group at once. Only bits 0-15 count now.
++ *          gpu 9 also sends a second kick after a good first one: MOVE48 d8 = result + 0x40, MOVE32 r10 = 1,
++ *          SYNC_ADD32 [d8] += r10 (system scope), WAIT; the 32-bit sync object must become 1.
+  * Our mapping of the shared section is cached: input lines are cleaned after writing, output lines dropped before
+  * reading; input and output blocks must be in different pages (checked).
+  *
+@@ -380,6 +384,8 @@ gu_mali_log(uint32_t on)
+ #define M_JOB_IRQ_RAWSTAT  0x1000u
+ #define M_JOB_IRQ_CLEAR    0x1004u
+ #define M_MMU_IRQ_RAWSTAT  0x2000u
++/* MMU_IRQ: bits 0-15 page faults per AS; on CSF GPUs bits 16-31 are COMMAND_COMPLETED per AS, not errors */
++#define GU_MMU_FAULTS()    (gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) & 0xffffu)
+ #define M_MMU_IRQ_CLEAR    0x2004u
+ #define M_AS0              0x2400u
+ #define AS_TRANSTAB_LO     0x00u
+@@ -772,14 +778,14 @@ gu_mcu_boot(void)
+ 	uint64_t t0 = mach_absolute_time(), ns = 0;
+ 	int t;
+ 	for (t = 0; t < 200000; t++) {
+-		if ((gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT) & 0x80000000u) || gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) ||
++		if ((gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT) & 0x80000000u) || GU_MMU_FAULTS() ||
+ 		    (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
+ 			break;
+ 		}
+ 		delay(10);
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	gu_mcu_up = (gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT) & 0x80000000u) != 0 && gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) == 0;
++	gu_mcu_up = (gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT) & 0x80000000u) != 0 && GU_MMU_FAULTS() == 0;
+ 	gu_faults_log(gu_mcu_up ? "MCU BOOTED (global interface interrupt)" : "MCU boot: no global interface interrupt");
+ 	printf("SWEET GPU: after %llu us\n", (unsigned long long)(ns / 1000));
+ 	gu_sh_sync(0x1000);
+@@ -1028,7 +1034,7 @@ gu_glb_wait(uint32_t gi, uint32_t go, uint32_t mask, int ms, uint64_t *us)
+ 			*us = gu_now_us(t0);
+ 			return 0;
+ 		}
+-		if (gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
++		if (GU_MMU_FAULTS() || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
+ 			break;
+ 		}
+ 		delay(10);
+@@ -1162,7 +1168,7 @@ gu_csg_state(uint32_t gi, uint32_t gout, uint32_t gn, uint32_t state, uint32_t t
+ 			*us = gu_now_us(t0);
+ 			return 0;
+ 		}
+-		if (gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
++		if (GU_MMU_FAULTS() || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
+ 			break;
+ 		}
+ 		delay(10);
+@@ -1227,6 +1233,13 @@ gu_queue_test(void)
+ 	ring[n++] = cs_move32(5, GU_MAGIC1);
+ 	ring[n++] = cs_store(4, 2, 0x3, 0);             /* r4, r5 -> [d2 + 0], [d2 + 4] */
+ 	ring[n++] = cs_wait(0xff);                      /* all scoreboard slots (the store's included) */
++	uint32_t n1 = n;
++	/* second kick: a 32-bit sync object at result + 0x40 gets + 1 (SYNC_ADD32: data register 32-39, address
++	 * register pair 40-47, scope 1-2 (0 = system), wait mask 16-31, signal slot 48-51) */
++	ring[n++] = cs_move48(8, GU_TGT_VA + 0x40u);
++	ring[n++] = cs_move32(10, 1u);
++	ring[n++] = CS_OP(37) | (uint64_t)8 << 40 | (uint64_t)10 << 32;
++	ring[n++] = cs_wait(0xff);
+ 	flush_dcache64((addr64_t)gu_q_kva, 0x2000, FALSE);
+ 	/* user input / output pages: insert = extract = 0 */
+ 	bzero((void *)gu_uio_kva, 0x2000);
+@@ -1242,8 +1255,10 @@ gu_queue_test(void)
+ 	gu_wr(gu_mali, GU_AS(1) + AS_COMMAND, 1u);
+ 	int us = 0;
+ 	uint32_t v = gu_mali_wait(GU_AS(1) + AS_STATUS, 1u, 0, 10, &us);
+-	printf("SWEET GPU: AS1 TRANSTAB %#llx: UPDATE, AS_STATUS %#x after %d us; ring %#x (PA %#llx), result %#x\n",
+-	    (unsigned long long)gu_as1_l0, v, us, GU_RING_VA, (unsigned long long)gu_q_pa, GU_TGT_VA);
++	printf("SWEET GPU: AS1 TRANSTAB %#llx: UPDATE, AS_STATUS %#x after %d us, MMU_IRQ_RAWSTAT %#x; ring %#x (PA %#llx), "
++	    "result %#x\n", (unsigned long long)gu_as1_l0, v, us, gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT), GU_RING_VA,
++	    (unsigned long long)gu_q_pa, GU_TGT_VA);
++	gu_wr(gu_mali, M_MMU_IRQ_CLEAR, 0xffffffffu);
+ 	/* program_cs */
+ 	*gu_m(ci + CS_BASE_LO) = GU_RING_VA;
+ 	*gu_m(ci + CS_BASE_HI) = 0;
+@@ -1287,11 +1302,14 @@ gu_queue_test(void)
+ 	gu_cs_log("group started", ci, co, gi, gout);
+ 	if (error) {
+ 		gu_faults_log("group start");
++		error = gu_csg_state(gi, gout, gn, CSG_STATE_TERMINATE, 0, &t);
++		printf("SWEET GPU: group %u TERMINATE %s after %llu us\n", gn, error ? "NOT ACKNOWLEDGED" : "acknowledged",
++		    (unsigned long long)t);
+ 		return;
+ 	}
+ 	/* the "user" side: insert = 5 instructions, ring the queue's doorbell */
+ 	volatile uint32_t *ui = (volatile uint32_t *)gu_uio_kva;
+-	ui[CS_INSERT_LO / 4] = n * 8u;
++	ui[CS_INSERT_LO / 4] = n1 * 8u;
+ 	ui[CS_INSERT_HI / 4] = 0;
+ 	flush_dcache64((addr64_t)gu_uio_kva, 0x40, FALSE);
+ 	uint64_t t0 = mach_absolute_time();
+@@ -1303,7 +1321,7 @@ gu_queue_test(void)
+ 			done = 1;
+ 			break;
+ 		}
+-		if (gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT) || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
++		if (GU_MMU_FAULTS() || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
+ 			break;
+ 		}
+ 		delay(10);
+@@ -1315,6 +1333,30 @@ gu_queue_test(void)
+ 	    "THE GPU RAN OUR COMMAND STREAM" : "command stream: no result", tgt[0], tgt[1], GU_MAGIC0, GU_MAGIC1,
+ 	    (unsigned long long)t);
+ 	gu_cs_log("after the run", ci, co, gi, gout);
++	if (done) {
++		ui[CS_INSERT_LO / 4] = n * 8u;
++		flush_dcache64((addr64_t)gu_uio_kva, 0x40, FALSE);
++		t0 = mach_absolute_time();
++		gu_ring(GU_QUEUE_DB);
++		done = 0;
++		for (int k = 0; k < 100000; k++) {
++			flush_dcache64((addr64_t)gu_q_kva + 0x1000, 0x80, FALSE);
++			if (tgt[0x10] == 1u) {
++				done = 1;
++				break;
++			}
++			if (GU_MMU_FAULTS() || (gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u)) {
++				break;
++			}
++			delay(10);
++		}
++		t = gu_now_us(t0);
++		delay(1000);
++		flush_dcache64((addr64_t)gu_q_kva + 0x1000, 0x80, FALSE);
++		printf("SWEET GPU: second kick (SYNC_ADD32): %s, sync object %#x (want 1) %llu us after the doorbell\n",
++		    done ? "SYNC OBJECT INCREMENTED" : "no increment", tgt[0x10], (unsigned long long)t);
++		gu_cs_log("after the second kick", ci, co, gi, gout);
++	}
+ 	/* term_csg_slot */
+ 	error = gu_csg_state(gi, gout, gn, CSG_STATE_TERMINATE, 0, &t);
+ 	printf("SWEET GPU: group %u TERMINATE %s after %llu us\n", gn, error ? "NOT ACKNOWLEDGED" : "acknowledged",
