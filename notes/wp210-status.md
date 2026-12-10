@@ -2367,3 +2367,20 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     - Then 5 instructions (MOVE48 d2, MOVE32 r4/r5 = 0xcafe1234/0x600df00d, STORE_MULTIPLE r4-r5 -> [d2], WAIT 0xff). CS_INSERT = 40, doorbell 1 (0x13090000).
     - Waits up to 1 s for both words, logs the CSG/CS status, faults and EXTRACT, then TERMINATE.
   - Test: `gpu 6`, `gpu 8`, `gpu 9`, `gpu 0`, then the sweetlog.
+- **0320 test (2026-12-11 00:01, sweetlog-gpu9.bin): global init works; the queue test stopped too early (my bug).**
+  - `gpu 6` was as in 0319: GLB 1.1.0 after 58 us. The queue pages and the suspend buffer are mapped, with 9 page tables.
+  - **`gpu 8`:**
+    - CNTFRQ is 13 MHz, so PWROFF_TIMER = 10 (800 us).
+    - **The CFG_ALLOC_EN/PWROFF/PROGRESS toggles were acknowledged in 42 us** (GLB_REQ 0 -> 0xe, GLB_ACK 0xe). **PING answered in 23 us** (GLB_ACK 0x10e). JOB_IRQ bit 31 rises with each acknowledge.
+    - The shader cores stay off (SHADER_READY 0, mfg1-2 on only; TILER_READY 1, L2 1). The firmware powers cores when there is work.
+  - **`gpu 9`, group and stream:**
+    - Group 0: input 0x4004000, output 0x400c000, **SUSPEND_SIZE 0x6600**, PROTM_SUSPEND_SIZE 0x6600, 8 streams with stride 0xc.
+    - Stream 0: FEATURES 0x7085f (**96 registers, 8 scoreboards**, compute/fragment/tiler), input 0x4014000, output 0x4054000.
+  - **`gpu 9`, what went wrong:**
+    - AS1 UPDATE is fine. The CSG START request (REQ 0x11, CS_REQ 0x501, EP_REQ 0xf0010606) was sent, but the wait ended after 0 us. **MMU_IRQ_RAWSTAT was 0x20000 = AS1 COMMAND_COMPLETED from our own UPDATE**: on CSF GPUs bits 16-31 are command completion, not bus errors (Panthor masks them out; dri-devel 2025-04 "Let IRQ handlers clear the interrupts themselves").
+    - No CSG_ACK was seen in that 0 us. The group was not terminated before `gpu 0` (that stopped the MCU cleanly anyway).
+- **0321 (kwt 4e87ee3, xnu run 48658193760):**
+  - Only MMU_IRQ bits 0-15 count as faults (GU_MMU_FAULTS), and the command-completed bit is cleared after the AS1 UPDATE.
+  - A failed group start now terminates the group.
+  - After a good first kick, gpu 9 sends a second one: MOVE48 d8 = result + 0x40, MOVE32 r10 = 1, then SYNC_ADD32 (opcode 37: data register bits 32-39, address pair 40-47, scope 1-2 = 0 system, wait mask 16-31, signal slot 48-51), then WAIT 0xff. The 32-bit sync object at result + 0x40 must become 1.
+  - Same test as 0320 (boot image gpu10).
