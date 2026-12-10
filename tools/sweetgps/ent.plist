@@ -24,5 +24,11 @@
 	<true/>
 	<key>com.apple.logging.local-store</key>
 	<true/>
+	<key>com.apple.private.logging.admin</key>
+	<true/>
+	<key>com.apple.private.logging.diagnostic</key>
+	<true/>
+	<key>com.apple.private.logging.stream</key>
+	<true/>
 </dict>
 </plist>

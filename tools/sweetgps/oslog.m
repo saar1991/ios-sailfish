@@ -23,14 +23,21 @@ oslog_cmd(int argc, char **argv)
 		NSString *proc = argc > 1 ? @(argv[1]) : @"locationd";
 		NSString *text = argc > 2 ? @(argv[2]) : nil;
 		NSError *err = nil;
+		/* iOS's OSLog has no +localStoreAndReturnError: (run 2026-12-10 08:24); try the system scope next */
+		OSLogStore *store = nil;
 		SEL ls = NSSelectorFromString(@"localStoreAndReturnError:");
-		if (![OSLogStore respondsToSelector:ls]) {
-			printf("oslog: OSLogStore has no localStoreAndReturnError:\n");
-			return 1;
+		if ([OSLogStore respondsToSelector:ls]) {
+			store = ((id (*)(id, SEL, NSError **))objc_msgSend)([OSLogStore class], ls, &err);
+			printf("oslog: localStoreAndReturnError: %s %s\n", store ? "ok" : "failed", err ? err.description.UTF8String : "");
 		}
-		OSLogStore *store = ((id (*)(id, SEL, NSError **))objc_msgSend)([OSLogStore class], ls, &err);
+		SEL ss = NSSelectorFromString(@"storeWithScope:error:");
+		if (store == nil && [OSLogStore respondsToSelector:ss]) {
+			err = nil;
+			store = ((id (*)(id, SEL, long, NSError **))objc_msgSend)([OSLogStore class], ss, 0 /* OSLogStoreSystem */, &err);
+			printf("oslog: storeWithScope:system %s %s\n", store ? "ok" : "failed", err ? err.description.UTF8String : "");
+		}
 		if (store == nil) {
-			printf("oslog: no local log store: %s\n", err.description.UTF8String);
+			printf("oslog: no system log store; run 'sweetgps objc' and send me the list\n");
 			return 1;
 		}
 		NSDate *since = [NSDate dateWithTimeIntervalSinceNow:-mins * 60];
@@ -68,6 +75,50 @@ oslog_cmd(int argc, char **argv)
 			n++;
 		}
 		printf("oslog: %lu entries since %s (%s)\n", n, [df stringFromDate:since].UTF8String, proc.UTF8String);
+	}
+	return 0;
+}
+
+/*
+ * "sweetgps objc [CLASS...]": lists the methods (with type encodings) of Objective-C classes on the phone, after
+ * loading the private logging framework. Default: the OSLog / LoggingSupport classes needed to read the system log.
+ */
+#include <dlfcn.h>
+#include <objc/runtime.h>
+
+static void
+objc_dump_methods(Class c, char kind)
+{
+	unsigned int n = 0;
+	Method *m = class_copyMethodList(c, &n);
+	for (unsigned int i = 0; i < n; i++) {
+		printf("  %c%s  %s\n", kind, sel_getName(method_getName(m[i])), method_getTypeEncoding(m[i]) ?: "");
+	}
+	free(m);
+}
+
+int
+objc_cmd(int argc, char **argv)
+{
+	static const char *def[] = { "OSLogStore", "OSLogEventStore", "OSLogEventLocalStore", "OSLogEventSource", "OSLogEventStream",
+		"OSLogEventLiveStore", "OSLogEventLiveSource", "OSLogEventLiveStream", "OSLogEventProxy", "OSLogEventStreamBase",
+		"OSLogDevice", "OSLogPersistence", "_OSLogEnumeratorCatalog", NULL };
+	dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_LAZY);
+	dlopen("/System/Library/Frameworks/OSLog.framework/OSLog", RTLD_LAZY);
+	int ndef = 0;
+	while (def[ndef]) ndef++;
+	const char **names = argc > 0 ? (const char **)argv : def;
+	int count = argc > 0 ? argc : ndef;
+	for (int i = 0; i < count; i++) {
+		Class c = objc_getClass(names[i]);
+		if (c == Nil) {
+			printf("%s: no such class\n", names[i]);
+			continue;
+		}
+		Class sup = class_getSuperclass(c);
+		printf("%s : %s\n", names[i], sup ? class_getName(sup) : "-");
+		objc_dump_methods(object_getClass(c), '+');
+		objc_dump_methods(c, '-');
 	}
 	return 0;
 }
