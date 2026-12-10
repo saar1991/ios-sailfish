@@ -2280,3 +2280,14 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
 - **Settings > Privacy Location Services row (21:42, privacyui.bin disassembly of -[PUIPrivacyController refreshLocationServicesAvailable] 0x1ce6cb26c):**
   - **Logic:** getSubscriptionInfoWithError:. If there is an error, it logs and returns without setting the value, so the row stays hidden; that is the current case, because CommCenter's job was removed from launchd.plist by sweet-root-tweaks.py (it blocked Setup). Without an error it enumerates the subscription contexts and asks copyCarrierBundleValueWithDefault:key:"LocationServicesAvailable"; the first NSNumber decides. With no subscription or no value it sets a default constant (0x1daca5820, presumably YES as on a phone without a SIM).
   - **So a running CommCenter that answers, even with no SIM, should show the row.** This ties it to cellular. CommCenterMobileHelper and CommCenterRootHelper are still in launchd.plist. The original com.apple.CommCenter job dict is only in the IPSW's launchd.plist (the OS.dmg the root was built from with mkiosroot.sh).
+
+## Metal (started 2026-12-10 21:45, user's choice)
+
+- **Why:** Maps' map (VectorKit) and other GPU-drawn apps need a Metal device. On this port MTLCreateSystemDefaultDevice() returns nothing, and CoreAnimation draws through OpenGL ES (sweetgl.dylib, Mesa on the CPU, in backboardd).
+- **Plan (proposed):**
+  1. Research, read-only: how iOS 16's Metal.framework finds and loads a GPU driver (IOKit service + plugin bundle/class, e.g. AGXMetalA11 on the iPhone 8), what the driver class must implement, and what VectorKit's shaders/metallibs need (AIR = LLVM bitcode).
+  2. A software Metal driver bundle (CPU): device, buffers, textures, command queue, blit; visible at first only to test tools, so that CoreAnimation in backboardd stays on sweetgl.
+  3. Shaders: metallib -> AIR bitcode -> LLVM (the LLVM from the sweetgl-llvmpipe build) -> arm64 code, with the AIR intrinsics (textures, samplers, threads) implemented in the driver; compute first, then vertex/fragment.
+  4. Rasterizer and render passes on the CPU (tiles, all cores), then CAMetalLayer drawables backed by IOSurfaces that CA composites.
+  5. Turn it on for Maps and fill in what VectorKit uses.
+  - **Later: Mali-G610 hardware.** It needs a kernel GPU driver (Panthor/kbase class) in XNU plus a hardware back end; that is a separate, larger project.
