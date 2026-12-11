@@ -24,6 +24,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
 #include <IOKit/IOKitLib.h>
@@ -61,6 +63,14 @@ struct dump_range {
 };
 static struct dump_range dranges[8];
 static uint32_t ndranges;
+/* SWEET_PANTHOR_HANG_S (default 5, 0: never): a wait for one GPU job that lasts this long, or a group the kernel
+ * reports broken (a fault, or xnu 0328's progress timeout), is reported (the queue's state from QUEUE_STATE, the
+ * commands around its CMD_PTR, the sync object it waits on, this thread's stack) and ends in sweetgl_gpu_failed()
+ * (no GPU from the next start). */
+static int hang_s = 5;
+static uint32_t group_vm[WP210_GROUPS_MAX + 1];
+static uint32_t group_reported[WP210_GROUPS_MAX + 1];  /* generation + 1 already reported */
+static void dump_gva(uint32_t vm, uint64_t va, uint64_t size, const char *what, uint32_t max);
 
 /* ---------------------------------------------------------------- kernel calls */
 
@@ -114,6 +124,10 @@ sweet_panthor_open(void)
 	flushall = e != NULL && e[0] == '1';
 	if (flushall) {
 		sweet_drm_log("sweetgl: SWEET_PANTHOR_FLUSHALL: every bo is flushed before each submit");
+	}
+	e = getenv("SWEET_PANTHOR_HANG_S");
+	if (e != NULL) {
+		hang_s = atoi(e);
 	}
 	e = getenv("SWEET_PANTHOR_DUMP");
 	dumpmode = e != NULL && e[0] == '1';
@@ -317,6 +331,57 @@ now_ns(void)
 	return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
 
+/*
+ * A job that does not finish or a broken group: everything the kernel knows about the queue into the log, then
+ * sweetgl_gpu_failed() (backboardd: no GPU from the next start, abort). Once per group generation.
+ */
+static void
+gpu_failure(const struct fence *f, int64_t waited_ns, const char *why)
+{
+	if (f->group == 0 || f->group > WP210_GROUPS_MAX || group_reported[f->group] == f->gen + 1) {
+		return;
+	}
+	group_reported[f->group] = f->gen + 1;
+	uint64_t in[2] = { f->group, f->queue }, sq[2] = { 0 }, st[2] = { 0 }, qs[8] = { 0 };
+	int rs = sm_call(SM_SEQNO, in, 2, sq, 2);
+	int rg = sm_call(SM_GROUP_STATE, in, 1, st, 2);
+	int rq = sm_call(SM_QUEUE_STATE, in, 2, qs, 8);
+	sweet_drm_log("sweetgl: GPU FAILURE: %s: group %u queue %u job %llu (waited %lld ms): completed %llu, submitted %llu "
+	    "(%d); group state %#llx, fatal queues %#llx (%d)", why, f->group, f->queue, (unsigned long long)f->seqno,
+	    (long long)(waited_ns / 1000000), (unsigned long long)sq[0], (unsigned long long)sq[1], rs,
+	    (unsigned long long)st[0], (unsigned long long)st[1], rg);
+	if (rq == 0) {
+		sweet_drm_log("sweetgl: queue: CMD_PTR %#llx, STATUS_WAIT %#x, BLOCKED_REASON %#x, WAIT_SYNC %#llx for %#llx, "
+		    "SCOREBOARDS %#x, REQ_RESOURCE %#x, EXTRACT %#llx, INSERT %#llx, ACTIVE %u, CSG state %u",
+		    (unsigned long long)qs[0], (unsigned)qs[1], (unsigned)(qs[1] >> 32), (unsigned long long)qs[2],
+		    (unsigned long long)qs[3], (unsigned)qs[4], (unsigned)(qs[4] >> 32), (unsigned long long)qs[5],
+		    (unsigned long long)qs[6], (unsigned)qs[7], (unsigned)(qs[7] >> 32));
+		uint32_t vm = group_vm[f->group];
+		if (vm != 0 && qs[0] >= 128) {
+			dump_gva(vm, (qs[0] & ~31ull) - 128, 256, "commands before/at CMD_PTR", 8);
+		}
+		if (vm != 0 && qs[2] != 0) {
+			dump_gva(vm, qs[2] & ~31ull, 32, "sync object waited on", 1);
+		}
+	} else {
+		sweet_drm_log("sweetgl: QUEUE_STATE: %d (a kernel before xnu 0328?)", rq);
+	}
+	void *pcs[24];
+	int n = backtrace(pcs, 24);
+	for (int i = 0; i < n; i++) {
+		Dl_info di;
+		if (dladdr(pcs[i], &di) && di.dli_fname != NULL) {
+			const char *b = strrchr(di.dli_fname, '/');
+			sweet_drm_log("sweetgl: stack %d: %s+%#lx%s%s", i, b ? b + 1 : di.dli_fname,
+			    (unsigned long)((uintptr_t)pcs[i] - (uintptr_t)di.dli_fbase), di.dli_sname ? " " : "",
+			    di.dli_sname ? di.dli_sname : "");
+		} else {
+			sweet_drm_log("sweetgl: stack %d: %p", i, pcs[i]);
+		}
+	}
+	sweetgl_gpu_failed(why);
+}
+
 /* 1 if signalled (the queue's sync object reached it, or the group is gone/broken) */
 static int
 fence_done(const struct fence *f)
@@ -336,7 +401,11 @@ fence_done(const struct fence *f)
 		return 1;
 	}
 	uint64_t s[2] = { 0 };
-	if (sm_call(SM_GROUP_STATE, in, 1, s, 2) != 0 || (s[0] & SM_STATE_FATAL_FAULT)) {
+	if (sm_call(SM_GROUP_STATE, in, 1, s, 2) != 0) {
+		return 1;
+	}
+	if (s[0] & SM_STATE_FATAL_FAULT) {
+		gpu_failure(f, 0, "the GPU reported the group broken");
 		return 1;               /* a broken queue never completes: its fences count as signalled (with error) */
 	}
 	return 0;
@@ -346,7 +415,11 @@ fence_done(const struct fence *f)
 static int
 fence_wait(const struct fence *f, int64_t abs_ns)
 {
+	int64_t t0 = now_ns();
 	while (!fence_done(f)) {
+		if (hang_s > 0 && now_ns() - t0 >= (int64_t)hang_s * 1000000000ll) {
+			gpu_failure(f, now_ns() - t0, "a GPU job did not finish");
+		}
 		int64_t left = abs_ns == INT64_MAX ? 1000000000ll : abs_ns - now_ns();
 		if (left <= 0) {
 			return -ETIME;
@@ -867,6 +940,9 @@ group_create(struct drm_panthor_group_create *g)
 	}
 	g->group_handle = (uint32_t)h;
 	group_gone(g->group_handle);    /* a new group on this handle: start its sequence numbers afresh */
+	if (g->group_handle <= WP210_GROUPS_MAX) {
+		group_vm[g->group_handle] = g->vm_id;
+	}
 	DBG("sweetgl: pan GROUP_CREATE vm %u: %u queues (ring %u), prio %u, cores %#llx/%#llx/%#llx max %u/%u/%u: group %u",
 	    g->vm_id, g->queues.count, c.queues[0].ringbuf_size, g->priority, (unsigned long long)g->compute_core_mask,
 	    (unsigned long long)g->fragment_core_mask, (unsigned long long)g->tiler_core_mask, g->max_compute_cores,

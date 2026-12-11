@@ -27,6 +27,9 @@ enum {
 	SM_DEBUG_READ = 15,             /* in: vm id, GPU VA, size (<= 4096); struct out: the memory; out: bytes mapped
 	                                 * (xnu 0325) */
 	SM_BO_IMPORT = 16,              /* in: IOSurface id; out: handle, size (xnu 0327) */
+	SM_QUEUE_STATE = 17,            /* in: group, queue; out: CMD_PTR, STATUS_WAIT | BLOCKED_REASON << 32,
+	                                 * WAIT_SYNC_POINTER, WAIT_SYNC_VALUE, SCOREBOARDS | REQ_RESOURCE << 32,
+	                                 * EXTRACT, INSERT, ACTIVE | CSG state << 32 (xnu 0328; also logged) */
 };
 
 #define SM_BIND_READONLY        (1u << 0)

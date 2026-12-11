@@ -15,6 +15,9 @@ int sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *hand
 
 /* printf-style line to the kernel log (writes to /dev/null are teed there). */
 void sweet_drm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* the GPU path failed (a job that does not finish, a broken group): no GPU from the next start; then abort()
+ * unless SWEETGL_GPU_FAILURE=continue (sweetgl.c) */
+void sweetgl_gpu_failed(const char *why);
 
 /* softpipe build (sweet_sw.c): a sw_winsys whose display targets wrap IOSurface memory */
 struct sw_winsys;

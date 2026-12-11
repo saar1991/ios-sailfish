@@ -147,11 +147,53 @@ sweetgl_gpu_frame(void)
 	sweet_drm_log("sweetgl: panfrost: %u frames, running fine: failed-start count cleared", frames);
 }
 
+/*
+ * After a GPU failure (sweetgl_gpu_failed) the tries file says 3, and this file (in a directory backboardd can
+ * write even when the tries file is not its own) exists: either keeps the GPU off.
+ */
+#define SWEETGL_GPU_OFF_FILE "/private/var/tmp/sweetgl/gpu-off"
+
+void
+sweetgl_gpu_failed(const char *why)
+{
+	bool test = strncmp(getprogname(), "sweetgl-", 8) == 0;
+	if (!test) {
+		int fd = open(SWEETGL_TRIES_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		int ok = fd >= 0 && write(fd, "3\n", 2) == 2;
+		if (fd >= 0) {
+			close(fd);
+		}
+		mkdir("/private/var/tmp/sweetgl", 0755);
+		fd = open(SWEETGL_GPU_OFF_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		if (fd >= 0) {
+			(void)write(fd, why, strlen(why));
+			(void)write(fd, "\n", 1);
+			close(fd);
+		}
+		sweet_drm_log("sweetgl: GPU failure (%s): llvmpipe from the next start (%s %s; %s)", why,
+		    SWEETGL_TRIES_FILE, ok ? "set to 3" : "NOT WRITABLE", fd >= 0 ? SWEETGL_GPU_OFF_FILE " written" :
+		    "the off file not writable either");
+	} else {
+		sweet_drm_log("sweetgl: GPU failure (%s)", why);
+	}
+	const char *c = getenv("SWEETGL_GPU_FAILURE");
+	if (c != NULL && strcmp(c, "continue") == 0) {
+		return;
+	}
+	sweet_drm_log("sweetgl: GPU failure: abort (%s restarts on the CPU)", getprogname());
+	abort();
+}
+
 static bool
 sweetgl_tries_ok(void)
 {
 	if (strncmp(getprogname(), "sweetgl-", 8) == 0) {
 		return true;    /* test programs */
+	}
+	if (access(SWEETGL_GPU_OFF_FILE, F_OK) == 0) {
+		sweet_drm_log("sweetgl: panfrost skipped: an earlier GPU failure (see %s; delete it and reset %s to retry)",
+		    SWEETGL_GPU_OFF_FILE, SWEETGL_TRIES_FILE);
+		return false;
 	}
 	char buf[16] = "";
 	int tries = 0;
@@ -600,11 +642,54 @@ selftest_thread(void *arg)
 void sweetgl_layerdump_start(void);
 void sweetgl_vibrant_fill_install(void);
 
+/*
+ * Debug settings without boot-args: /private/var/mobile/gpu/sweetgl-env, one NAME=VALUE per line (# comments),
+ * set in backboardd's environment at load unless already set (e.g. SWEET_PANTHOR_DEBUG=1, PAN_MESA_DEBUG=sync,
+ * MESA_LOG_FILE=/private/var/tmp/sweetgl/mesa.log, SWEETGL_GPU_FAILURE=continue).
+ */
+#define SWEETGL_ENV_FILE "/private/var/mobile/gpu/sweetgl-env"
+static void
+sweetgl_env_file(void)
+{
+	int fd = open(SWEETGL_ENV_FILE, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return;
+	}
+	char buf[2048];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		return;
+	}
+	buf[n] = 0;
+	for (char *line = buf, *next; line != NULL && *line; line = next) {
+		next = strchr(line, '\n');
+		if (next != NULL) {
+			*next++ = 0;
+		}
+		size_t l = strlen(line);
+		while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ')) {
+			line[--l] = 0;
+		}
+		char *eq = strchr(line, '=');
+		if (line[0] == '#' || eq == NULL || eq == line) {
+			continue;
+		}
+		*eq = 0;
+		int had = getenv(line) != NULL;
+		setenv(line, eq + 1, 0);
+		sweet_drm_log("sweetgl: %s: %s=%s%s", SWEETGL_ENV_FILE, line, eq + 1, had ? " (already set: kept)" : "");
+	}
+}
+
 __attribute__((constructor)) static void
 sweetgl_load(void)
 {
 	if (strncmp(getprogname(), "sweetgl-", 8) == 0) {
 		return;                 /* test programs (sweetgl-pan-test) drive it themselves */
+	}
+	if (strcmp(getprogname(), "backboardd") == 0) {
+		sweetgl_env_file();
 	}
 	if (strcmp(getprogname(), "SpringBoard") == 0) {
 		sweetgl_vibrant_fill_install();
