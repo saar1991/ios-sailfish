@@ -24,6 +24,8 @@ enum {
 	SM_TILER_HEAP_CREATE = 13,      /* in: vm id, initial chunks, chunk size, max chunks, target in flight
 	                                 * out: heap handle, heap context GPU VA, first chunk GPU VA (xnu 0323) */
 	SM_TILER_HEAP_DESTROY = 14,     /* in: heap handle (xnu 0323) */
+	SM_DEBUG_READ = 15,             /* in: vm id, GPU VA, size (<= 4096); struct out: the memory; out: bytes mapped
+	                                 * (xnu 0325) */
 };
 
 #define SM_BIND_READONLY        (1u << 0)

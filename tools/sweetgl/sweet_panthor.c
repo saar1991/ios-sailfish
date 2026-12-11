@@ -45,6 +45,21 @@ static int dbg = -1;
 /* SWEET_PANTHOR_FLUSHALL=1: before each submit, push every bo out of the CPU caches (not only the pages the
  * kernel saw written) */
 static int flushall;
+/* SWEET_PANTHOR_DUMP=1: each submit waits for its job, then the tiler heaps (context, first chunk's start and
+ * top) and the no-mmap bos (the geometry buffer) as the GPU sees them are logged (xnu 0325 DEBUG_READ) */
+static int dumpmode;
+struct dump_heap {
+	uint32_t vm;
+	uint64_t ctx, chunk, chunk_size;
+};
+static struct dump_heap dheaps[4];
+static uint32_t ndheaps;
+struct dump_range {
+	uint32_t vm;
+	uint64_t va, size;
+};
+static struct dump_range dranges[8];
+static uint32_t ndranges;
 
 /* ---------------------------------------------------------------- kernel calls */
 
@@ -99,6 +114,11 @@ sweet_drm_open(void)
 	if (flushall) {
 		sweet_drm_log("sweetgl: SWEET_PANTHOR_FLUSHALL: every bo is flushed before each submit");
 	}
+	e = getenv("SWEET_PANTHOR_DUMP");
+	dumpmode = e != NULL && e[0] == '1';
+	if (dumpmode) {
+		sweet_drm_log("sweetgl: SWEET_PANTHOR_DUMP: submits wait, then tiler heaps and geometry buffers are logged");
+	}
 	sweet_drm_log("sweetgl: SweetMali: GPU %#x, %u cores, %u CS registers", query.gpu.gpu_id,
 	    __builtin_popcountll(query.gpu.shader_present), query.csif.cs_reg_count);
 	return open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -108,6 +128,7 @@ sweet_drm_open(void)
 
 struct sbo {
 	uint64_t map, size;
+	uint32_t flags;         /* DRM_PANTHOR_BO_* */
 };
 
 static struct sbo *bos;                 /* index = kernel handle */
@@ -673,6 +694,12 @@ vm_bind(struct drm_panthor_vm_bind *b)
 			if (r == 0) {
 				r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
 			}
+			pthread_mutex_lock(&lock);
+			if (r == 0 && dumpmode && op.bo_handle < nbos && (bos[op.bo_handle].flags & DRM_PANTHOR_BO_NO_MMAP) &&
+			    ndranges < 8) {
+				dranges[ndranges++] = (struct dump_range){ .vm = b->vm_id, .va = op.va, .size = op.size };
+			}
+			pthread_mutex_unlock(&lock);
 		} else if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
 			uint64_t in[6] = { b->vm_id, SM_BIND_UNMAP, 0, 0, op.va, op.size };
 			r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
@@ -743,6 +770,61 @@ flush_all_bos(void)
 	DBG("sweetgl: pan flushed all %u bos (%llu KiB)", n, (unsigned long long)(bytes >> 10));
 }
 
+/* log the non-zero 32-byte rows of GPU memory [va, va + size) (at most max rows) */
+static void
+dump_gva(uint32_t vm, uint64_t va, uint64_t size, const char *what, uint32_t max)
+{
+	static uint8_t buf[4096];
+	uint32_t rows = 0, zero = 0;
+	for (uint64_t o = 0; o < size; o += sizeof(buf)) {
+		uint64_t n = size - o < sizeof(buf) ? size - o : sizeof(buf);
+		uint64_t in[3] = { vm, va + o, n }, out[1] = { 0 };
+		uint32_t no = 1;
+		size_t bs = n;
+		kern_return_t kr = IOConnectCallMethod(conn, SM_DEBUG_READ, in, 3, NULL, 0, out, &no, buf, &bs);
+		if (kr != KERN_SUCCESS) {
+			sweet_drm_log("sweetgl: dump %s at %#llx: DEBUG_READ %#x (xnu before 0325?)", what,
+			    (unsigned long long)(va + o), kr);
+			return;
+		}
+		for (uint64_t r = 0; r + 32 <= n; r += 32) {
+			const uint32_t *w = (const uint32_t *)(buf + r);
+			if ((w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0) {
+				zero++;
+				continue;
+			}
+			if (rows++ < max) {
+				sweet_drm_log("sweetgl: dump %s %#llx: %08x %08x %08x %08x %08x %08x %08x %08x", what,
+				    (unsigned long long)(va + o + r), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+			}
+		}
+	}
+	sweet_drm_log("sweetgl: dump %s [%#llx, +%#llx): %u non-zero rows of 32 bytes%s, %u zero", what,
+	    (unsigned long long)va, (unsigned long long)size, rows, rows > max ? " (first shown)" : "", zero);
+}
+
+static void
+dump_after(const struct fence *f)
+{
+	(void)fence_wait(f, now_ns() + 2000000000ll);
+	uint64_t in[2] = { f->group, f->queue }, out[2] = { 0 };
+	(void)sm_call(SM_SEQNO, in, 2, out, 2);
+	uint64_t st[2] = { 0 };
+	(void)sm_call(SM_GROUP_STATE, in, 1, st, 2);
+	sweet_drm_log("sweetgl: dump after job #%llu: completed #%llu, group state %#llx", (unsigned long long)f->seqno,
+	    (unsigned long long)out[0], (unsigned long long)st[0]);
+	for (uint32_t i = 0; i < ndheaps; i++) {
+		const struct dump_heap *h = &dheaps[i];
+		dump_gva(h->vm, h->ctx, 64, "heap context", 4);
+		dump_gva(h->vm, h->chunk, 0x800, "heap chunk start", 24);
+		dump_gva(h->vm, h->chunk + h->chunk_size - 0x1000, 0x1000, "heap chunk top", 40);
+	}
+	for (uint32_t i = 0; i < ndranges; i++) {
+		dump_gva(dranges[i].vm, dranges[i].va, dranges[i].size < 0x800 ? dranges[i].size : 0x800,
+		    "geometry buffer", 24);
+	}
+}
+
 static int
 group_submit(struct drm_panthor_group_submit *g)
 {
@@ -769,6 +851,9 @@ group_submit(struct drm_panthor_group_submit *g)
 		    g->group_handle, qs.queue_index, qs.stream_size, (unsigned long long)qs.stream_addr, qs.latest_flush,
 		    qs.syncs.count, (unsigned long long)out[0]);
 		do_signals(&qs.syncs, f);
+		if (dumpmode) {
+			dump_after(&f);
+		}
 	}
 	return 0;
 }
@@ -819,6 +904,7 @@ drmIoctl(int fd, unsigned long request, void *arg)
 			b->size = out[1];
 			pthread_mutex_lock(&lock);
 			bo_set_locked(b->handle, out[2], out[1]);
+			bos[b->handle].flags = b->flags;
 			pthread_mutex_unlock(&lock);
 		}
 		DBG("sweetgl: pan BO_CREATE %#llx flags %#x: %d: bo %u at %#llx", (unsigned long long)b->size, b->flags, r,
@@ -875,6 +961,10 @@ drmIoctl(int fd, unsigned long request, void *arg)
 			t->handle = (uint32_t)out[0];
 			t->tiler_heap_ctx_gpu_va = out[1];
 			t->first_heap_chunk_gpu_va = out[2];
+			if (ndheaps < 4) {
+				dheaps[ndheaps++] = (struct dump_heap){ .vm = t->vm_id, .ctx = out[1], .chunk = out[2],
+					                                .chunk_size = t->chunk_size };
+			}
 			DBG("sweetgl: pan TILER_HEAP_CREATE vm %u: %u x %#x bytes (max %u, %u in flight): heap %u, context %#llx, "
 			    "first chunk %#llx", t->vm_id, t->initial_chunk_count, t->chunk_size, t->max_chunks,
 			    t->target_in_flight, t->handle, (unsigned long long)out[1], (unsigned long long)out[2]);

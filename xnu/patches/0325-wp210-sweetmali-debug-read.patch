@@ -1,0 +1,81 @@
+From 6a9c6d1fa3149497a023761371878814884fda9a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 13:15:52 +0200
+Subject: [PATCH] wp210 GPU: SweetMali DEBUG_READ (selector 15): GPU memory as
+ the GPU's page tables map it
+
+For debugging the tiler: read up to 4 KiB at a GPU VA of a VM (bos and
+kernel objects: rings, heap contexts and chunks) after a CPU cache
+clean+invalidate.
+---
+ iokit/Kernel/arm/SweetMali.cpp | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 815a362..5c89cfa 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -23,6 +23,7 @@
+  *  13 HEAP_CREATE    in: vm, initial chunks, chunk size, max chunks, target in flight
+  *                    out: heap handle, heap context GPU VA, first chunk GPU VA (panthor TILER_HEAP_CREATE)
+  *  14 HEAP_DESTROY   in: heap handle
++ *  15 DEBUG_READ     in: vm, GPU VA, size (<= 4096)  struct out: the memory there  out: bytes mapped
+  * Tiler heaps grow on the firmware's TILER_OOM (panthor_heap_grow) up to max chunks while fewer than "target in
+  * flight" render passes are pending; otherwise the reply is "no memory" and the firmware waits or calls the
+  * stream's exception handler (Mesa's incremental rendering).
+@@ -55,6 +56,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+ extern "C" void pmap_clear_modify(ppnum_t pn);
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
++extern "C" unsigned long long ml_phys_read_double_64(addr64_t paddr64);
+ 
+ /* ------------------------------------------------------------------------------------------- interface */
+ 
+@@ -1200,7 +1202,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		uint8_t sin, sout;
+ 	} shape[] = {
+ 		{ 0, 0 }, { 1, 2 }, { 1, 0 }, { 6, 0 }, { 2, 3 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 0, 8 }, { 1, 2 },
+-		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 },
++		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 }, { 3, 1 },
+ 	};
+ 	if (selector >= sizeof(shape) / sizeof(shape[0]) || a->scalarInputCount != shape[selector].sin ||
+ 	    a->scalarOutputCount < shape[selector].sout) {
+@@ -1293,6 +1295,35 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		r = in[0] >= 1 && in[0] <= SM_MAX_HEAPS && gHeaps[in[0] - 1].owner == this ?
+ 		    (sm_heap_free((uint32_t)in[0] - 1), kIOReturnSuccess) : kIOReturnBadArgument;
+ 		break;
++	case 15: {
++		/* debugging: in vm id, GPU VA, size (<= 4096, 8-byte aligned); out: bytes that were mapped. The memory
++		 * as the GPU's page tables map it (kernel objects too), after a CPU cache clean+invalidate; unmapped
++		 * words read 0 */
++		struct sm_vm *v = vm(in[0]);
++		uint64_t va = in[1], size = in[2];
++		if (v == NULL || a->structureOutput == NULL || size == 0 || size > 4096 || size > a->structureOutputSize ||
++		    ((va | size) & 7u)) {
++			r = kIOReturnBadArgument;
++			break;
++		}
++		uint8_t *dst = (uint8_t *)a->structureOutput;
++		uint64_t mapped = 0;
++		for (uint64_t o = 0; o < size; o += 8) {
++			uint64_t *pte = sm_pte(v, va + o, false), val = 0;
++			if (pte != NULL && (*pte & 3ull) == PTE_PAGE) {
++				addr64_t pa = (*pte & PTE_PA) + ((va + o) & 0xfffu);
++				if (o == 0 || ((va + o) & 63u) == 0) {
++					flush_dcache64(pa & ~63ull, 64, TRUE);
++				}
++				val = ml_phys_read_double_64(pa);
++				mapped += 8;
++			}
++			memcpy(dst + o, &val, 8);
++		}
++		out[0] = mapped;
++		a->structureOutputSize = (uint32_t)size;
++		break;
++	}
+ 	}
+ 	IOLockUnlock(gLock);
+ 	return r;
+-- 
+2.43.0
+

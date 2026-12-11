@@ -9,8 +9,9 @@
  *   5. the same triangle from a vertex buffer the CPU filled
  *   6. sweetgl_selftest(): the 256x256 version of 5
  *
- *   sweetgl-pan-test [PAN_MESA_DEBUG flags, e.g. "sync,trace"]
+ *   sweetgl-pan-test [PAN_MESA_DEBUG flags, e.g. "sync,trace", or "-"] [steps, e.g. "4" or "146"; default all]
  *   SWEET_PANTHOR_FLUSHALL=1 sweetgl-pan-test: every bo is pushed out of the CPU caches before each submit
+ *   SWEET_PANTHOR_DUMP=1 sweetgl-pan-test: after each job, the tiler heap and geometry buffer as the GPU sees them
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -265,9 +266,10 @@ main(int argc, char **argv)
 {
 	setenv("SWEETGL_STDERR", "1", 1);
 	setenv("SWEET_PANTHOR_DEBUG", "1", 0);
-	if (argc > 1) {
+	if (argc > 1 && strcmp(argv[1], "-") != 0) {
 		setenv("PAN_MESA_DEBUG", argv[1], 1);
 	}
+	const char *steps = argc > 2 ? argv[2] : "123456";
 	if (!sweetgl_init()) {
 		fprintf(stderr, "sweetgl-pan-test: no GPU screen (SweetMali service, firmware?)\n");
 		return 1;
@@ -277,13 +279,13 @@ main(int argc, char **argv)
 		fprintf(stderr, "sweetgl-pan-test: no context\n");
 		return 1;
 	}
-	int r1 = clear_tests();
-	int r2 = compute_tests();
-	int r4 = triangle_test(0);
-	int r5 = triangle_test(1);
+	int r1 = strchr(steps, '1') ? clear_tests() : 1;
+	int r2 = strchr(steps, '2') || strchr(steps, '3') ? compute_tests() : 1;
+	int r4 = strchr(steps, '4') ? triangle_test(0) : 1;
+	int r5 = strchr(steps, '5') ? triangle_test(1) : 1;
 	sweetgl_make_current(NULL);
 	sweetgl_destroy(c);
-	int ok = sweetgl_selftest();
+	int ok = strchr(steps, '6') ? sweetgl_selftest() : r1 && r2 && r4 && r5;
 	fprintf(stderr, "sweetgl-pan-test: clears %s, compute %s, triangle from gl_VertexID %s, from a buffer %s, "
 	    "selftest %s\n", r1 ? "OK" : "WRONG", r2 ? "OK" : "WRONG", r4 ? "OK" : "WRONG", r5 ? "OK" : "WRONG",
 	    ok ? "OK" : "WRONG");
