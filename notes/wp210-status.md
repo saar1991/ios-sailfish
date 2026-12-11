@@ -2492,3 +2492,29 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - **eagl.c:** on panfrost, IOSurfaces reach resource_from_handle as FD handles (closed after the import).
   - **sweetgl-pan-test step 7:** the GPU draws into a BGRA IOSurface that the CPU reads, and samples one the CPU filled.
   - **Deployment still to decide:** backboardd loads sweetgl via `sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/standalone/update/ramdisk/arm64SURamDisk.dmg` (the llvmpipe dylib written into that file's extent). The panfrost dylib (~21 MB) fits that space, but a failure would take the UI down until the llvmpipe dylib is written back. A safer option: one dylib with llvmpipe and panfrost, plus a runtime switch file.
+- **Kernel gpu14 (xnu 0327), 2026-12-11:** sweetgl-pan-test (run 48782467039) passes every step in both modes (linear,noafbc,nocrc and AFBC), with the IOSurface steps: 7a "row 0 starts 0000ffff, 2016 red, 2080 blue", 7b 4096 green. sweetlog clean. Clear + draw + finish: 0.3-0.5 ms a frame.
+- **Stage 4: the combined shim (decided: one file, a switch, the CPU as fallback).**
+  - **llvmpipe-test 9713c77:** one dylib with llvmpipe, softpipe and panfrost.
+    - sweetgl.c uses panfrost when SGLDRIVER=panfrost, or, with no SGLDRIVER, when `/var/mobile/gpu/sweetgl-driver` starts with `panfrost`. Otherwise, or when the GPU cannot start, it uses llvmpipe as before.
+    - Guard: each GPU start counts in `/var/mobile/gpu/sweetgl-gpu-tries` (backboardd is uid 501: the file must be 501's). 120 frames at least 20 s after the start clear it. After 3 starts that never got there, llvmpipe until the file is deleted. Test programs (`sweetgl-*`) skip the guard.
+    - PAN_MESA_DEBUG=nofp16 by default.
+    - eagl.c on the GPU: no CPU fast paths. IOSurfaces are imported through BO_IMPORT as FD handles. Surfaces drawn since the last flush get SM_BO_SYNC after glFinish, because the kernel copies the displayed surface to the panel with the CPU.
+    - The build also makes sweetgl-pan-test (SGLDRIVER=panfrost unless set). An llvmpipe run of it is not possible: llvmpipe's JIT needs `sweetjit=`, which names only backboardd, and a copy named backboardd would also get the old shim through sweetenv.
+  - **Duplicate-symbol bug (fixed in ecdf7af):** the first build (run 48791394440; LLVM rebuilt because its cache had expired) linked every static library of the configuration, libglsl_standalone.a included. That is the offline compiler's stubs of Mesa functions: `_mesa_program_state_flags` returning 0, `_mesa_reference_shader` without reference counts, and so on. ld reported 12 duplicate symbols and kept one definition of each.
+    - ecdf7af leaves the `*standalone*` libraries out (76 libraries) and fails the build on any duplicate symbol. The link has no undefined symbols, so nothing needed them.
+    - wp210-a55-step's build-pan.sh got the same filter (e553fd1, not pushed yet). The GPU tests ran with that link.
+  - **ecdf7af build (run 48806385848, macos-15-intel: no arm64 runner was free for 30 minutes, x64 LLVM cache hit):**
+    - sweetgl.dylib: 55009424 bytes, sha256 766b73dc…ea8ba (fits under the bundle at 96 MiB).
+    - sweetgl-pan-test: 55590832 bytes, 86543bec….
+  - **Install from iOS:** `notes/scripts/ios-install-sweetgl-gpu-ecdf7af.sh`.
+    - `--check` (read only) checks:
+      - the new dylib's size and sha;
+      - that it fits below 96 MiB;
+      - the shim file's size and the SWSSHB01 bundle at block 24576;
+      - that the first 51412768 bytes are 606a1cb (b7eaf67a…);
+      - that reboot and sync exist, and 200 MB are free.
+    - `--install` makes the same checks, then backs up the first 96 MiB to `/var/mobile/sweetgl-area-backup.bin`.
+    - The write then runs detached, because backboardd maps the old shim from this file and crashes once it changes. The writer ignores HUP and PIPE and uses `toybox setsid` when it exists. Dropbear has its own session (POSIX_SPAWN_SETSID), so launchd's kill of backboardd's process group does not reach it.
+    - The writer then does dd, sync, verify, and reboot. If verify fails, it restores the backup and reboots. The log is `/var/mobile/sweetgl-install.log`.
+    - The kernel caches a loaded file's code signature per vnode, so the new shim only loads after the reboot.
+    - The script's logic was checked on a sparse copy of the layout: check, install, verify, the restore path, and "already installed".
