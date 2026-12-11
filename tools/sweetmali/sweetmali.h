@@ -21,6 +21,9 @@ enum {
 	SM_WAIT = 10,           /* in: group, queue, seqno, timeout ms  out: completed seqno, sync status */
 	SM_BO_SYNC = 11,        /* in: handle, offset, size, op (0 clean, 1 clean + invalidate) */
 	SM_SEQNO = 12,          /* in: group, queue                  out: completed, submitted */
+	SM_TILER_HEAP_CREATE = 13,      /* in: vm id, initial chunks, chunk size, max chunks, target in flight
+	                                 * out: heap handle, heap context GPU VA, first chunk GPU VA (xnu 0323) */
+	SM_TILER_HEAP_DESTROY = 14,     /* in: heap handle (xnu 0323) */
 };
 
 #define SM_BIND_READONLY        (1u << 0)

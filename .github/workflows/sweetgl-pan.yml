@@ -1,0 +1,110 @@
+name: sweetgl-pan
+
+# wp210: sweetgl.dylib with Mesa panfrost (Mali-G610, v10 CSF) for iOS 16 arm64, over the SweetMali service
+# (tools/sweetgl/sweet_panthor.c). Mesa's libpan OpenCL helpers need mesa_clc/panfrost_compile, which are built
+# natively on Linux (job libpan); their generated sources are platform independent and go into the iOS build.
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: Mesa commit (github.com/mirror/mesa)
+        default: e24dc5bd1e7fe6101bdc866fb16a15a8fcae1aae
+      stage:
+        description: "libs: Mesa static libraries only; all: also sweetgl.dylib and sweetgl-pan-test"
+        default: all
+  push:
+    branches: [wp210-a55-step]
+    paths:
+      - "tools/sweetgl/**"
+      - ".github/workflows/sweetgl-pan.yml"
+
+concurrency:
+  group: sweetgl-pan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MESA_REF: ${{ inputs.mesa_ref || 'e24dc5bd1e7fe6101bdc866fb16a15a8fcae1aae' }}
+
+jobs:
+  libpan:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 60
+    steps:
+      - name: Deps
+        run: |
+          apt-get update -qq
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y -qq --no-install-recommends git ca-certificates meson ninja-build python3-mako \
+            python3-yaml python3-packaging bison flex pkg-config gcc g++ llvm-19-dev libclang-19-dev \
+            libclang-cpp19-dev libllvmspirvlib-19-dev spirv-tools glslang-tools libdrm-dev libexpat1-dev \
+            zlib1g-dev libelf-dev libzstd-dev > /dev/null
+          for p in libclc-19-dev libclc-19 libspirv-tools-dev; do apt-get install -y -qq --no-install-recommends "$p" > /dev/null || echo "no $p"; done
+          meson --version; pkg-config --modversion libclc SPIRV-Tools LLVMSPIRVLib || true
+      - name: Fetch Mesa
+        run: |
+          git init -q mesa
+          git -C mesa fetch -q --depth 1 https://github.com/mirror/mesa.git "$MESA_REF"
+          git -C mesa checkout -q FETCH_HEAD
+          cat mesa/VERSION
+      - name: Generate libpan
+        run: |
+          cd mesa
+          meson setup b -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled \
+            -Dgbm=disabled -Dllvm=enabled -Dshared-llvm=enabled -Dgles1=disabled -Dbuild-tests=false \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dtools= -Dgallium-va=disabled \
+            -Dgallium-rusticl=false -Dteflon=false -Dhtml-docs=disabled -Dperfetto=false
+          T=""
+          for v in 4 5 6 7 9 10 12 13 14; do
+            T="$T src/panfrost/libpan/libpan_v$v.cpp src/panfrost/libpan/libpan_v$v.h"
+            T="$T src/panfrost/libpan/libpan_shaders_v$v.c src/panfrost/libpan/libpan_shaders_v$v.h"
+          done
+          ninja -C b $T
+          mkdir -p ../libpan
+          cp b/src/panfrost/libpan/libpan_v*.cpp b/src/panfrost/libpan/libpan_v*.h \
+             b/src/panfrost/libpan/libpan_shaders_v*.c b/src/panfrost/libpan/libpan_shaders_v*.h ../libpan/
+          ls -l ../libpan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libpan
+          path: libpan/
+          if-no-files-found: error
+
+  build:
+    needs: libpan
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deps
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          for p in ninja bison flex; do brew list --versions "$p" >/dev/null 2>&1 || brew install "$p"; done
+          python3 -m pip install --break-system-packages meson mako pyyaml packaging
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          xcrun -sdk iphoneos --show-sdk-path
+      - name: Fetch Mesa
+        run: |
+          git init -q mesa
+          git -C mesa fetch -q --depth 1 https://github.com/mirror/mesa.git "$MESA_REF"
+          git -C mesa checkout -q FETCH_HEAD
+          git -C mesa apply "$PWD/tools/sweetgl/mesa-pan.patch"
+          cat mesa/VERSION
+      - uses: actions/download-artifact@v4
+        with:
+          name: libpan
+          path: mesa/src/panfrost/libpan
+      - name: Build
+        run: |
+          MESA_SRC=$PWD/mesa MESA_BUILD=$PWD/mesa-ios-pan SWEETGL_STAGE="${{ inputs.stage || 'all' }}" \
+            bash tools/sweetgl/build-pan.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sweetgl-pan
+          path: |
+            tools/sweetgl/out-pan/sweetgl.dylib
+            tools/sweetgl/out-pan/sweetgl-pan-test
+            tools/sweetgl/out-pan/build-errors.txt
+          if-no-files-found: warn

@@ -1,7 +1,7 @@
 /*
- * The subset of libdrm's xf86drm.h that Mesa's freedreno uses. There is no
- * DRM on iOS: sweet_drm.c implements these calls in user space on top of
- * the SweetGPU IOKit user client, answering the msm DRM ioctls itself.
+ * The subset of libdrm's xf86drm.h that Mesa's freedreno and panfrost use. There is no
+ * DRM on iOS: sweet_drm.c (msm, on SweetGPU) and sweet_panthor.c (panthor, on SweetMali)
+ * implement these calls in user space, answering the DRM ioctls themselves.
  */
 #ifndef SWEET_XF86DRM_H
 #define SWEET_XF86DRM_H
@@ -47,5 +47,12 @@ int drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t time
     unsigned flags, uint32_t *first_signaled);
 int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned num_handles,
     int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled);
+int drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point, uint32_t src_handle, uint64_t src_point,
+    uint32_t flags);
+int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count);
+int drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, uint32_t handle_count);
+int drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count);
+int drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count, uint32_t flags);
+int drmCloseBufferHandle(int fd, uint32_t handle);
 
 #endif

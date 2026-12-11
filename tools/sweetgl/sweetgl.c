@@ -27,6 +27,9 @@
 #include "util/xmlconfig.h"
 #ifdef SWEETGL_SOFTPIPE
 #include "softpipe/sp_public.h"
+#elif defined(SWEETGL_PANFROST)
+#include "panfrost/drm/panfrost_drm_public.h"
+#include "renderonly/renderonly.h"
 #else
 #include "freedreno/drm/freedreno_drm_public.h"
 #include "renderonly/renderonly.h"
@@ -38,7 +41,9 @@
 
 static const driOptionDescription sweetgl_driconf[] = {
 #include "pipe-loader/driinfo_gallium.h"
-#ifndef SWEETGL_SOFTPIPE
+#ifdef SWEETGL_PANFROST
+#include "panfrost/driinfo_panfrost.h"
+#elif !defined(SWEETGL_SOFTPIPE)
 #include "freedreno/driinfo_freedreno.h"
 #endif
 };
@@ -61,6 +66,19 @@ renderonly_create_gpu_import_for_resource(struct pipe_resource *rsc, struct rend
 	(void)out_handle;
 	return NULL;
 }
+
+#ifdef SWEETGL_PANFROST
+/* panfrost's winsys links this (renderonly.c needs libdrm); without a KMS device it is never called */
+struct renderonly_scanout *
+renderonly_create_kms_dumb_buffer_for_resource(struct pipe_resource *rsc, struct renderonly *ro,
+    struct winsys_handle *out_handle)
+{
+	(void)rsc;
+	(void)ro;
+	(void)out_handle;
+	return NULL;
+}
+#endif
 #endif /* !SWEETGL_SOFTPIPE */
 
 struct sweetgl_ctx {
@@ -100,6 +118,14 @@ sweet_drm_log(const char *fmt, ...)
 	}
 	line[n++] = '\n';
 	(void)write(fd, line, n);
+	static int to_stderr = -1;
+	if (to_stderr < 0) {
+		const char *e = getenv("SWEETGL_STDERR");
+		to_stderr = e != NULL && e[0] == '1';
+	}
+	if (to_stderr) {
+		(void)write(2, line, n);
+	}
 }
 
 bool
@@ -124,6 +150,25 @@ sweetgl_init(void)
 			sweetgl_image_hooks(fscreen);
 			sweet_drm_log("sweetgl: screen %s (%s)", sscreen->get_name(sscreen),
 			    sscreen->get_vendor(sscreen));
+		}
+#elif defined(SWEETGL_PANFROST)
+		/* wp210: Mesa panfrost on the Mali-G610 through the SweetMali service (sweet_panthor.c) */
+		int fd = sweet_drm_open();
+		if (fd >= 0) {
+			driParseOptionInfo(&opt_info, sweetgl_driconf, ARRAY_SIZE(sweetgl_driconf));
+			struct pipe_screen_config cfg = {.options = &opts, .options_info = &opt_info};
+			struct pipe_screen *screen = panfrost_drm_screen_create(fd, &cfg);
+			if (screen == NULL) {
+				sweet_drm_log("sweetgl: panfrost screen creation failed");
+				close(fd);
+			} else {
+				fscreen = calloc(1, sizeof(*fscreen));
+				fscreen->screen = screen;
+				fscreen->get_param = sweetgl_get_param;
+				sweetgl_image_hooks(fscreen);
+				sweet_drm_log("sweetgl: screen %s (%s)", screen->get_name(screen),
+				    screen->get_vendor(screen));
+			}
 		}
 #else
 		int fd = sweet_drm_open();
@@ -297,7 +342,7 @@ sweetgl_selftest(void)
 	sweet_drm_log("sweetgl: selftest fbo %x linked %d err %x px(32,32) %02x%02x%02x%02x px(224,224) %02x%02x%02x%02x "
 	    "context %.1f ms draw+readback %.2f ms -> %s",
 	    fbs, linked, err, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], t_ctx, t_draw,
-	    ok ? "MESA GLES ON THE ADRENO WORKS" : "WRONG");
+	    ok ? "MESA GLES ON THE GPU WORKS" : "WRONG");
 
 	/* second frame timing, without compile and allocation */
 	uint64_t t2 = mach_absolute_time();
@@ -333,6 +378,9 @@ void sweetgl_vibrant_fill_install(void);
 __attribute__((constructor)) static void
 sweetgl_load(void)
 {
+	if (strncmp(getprogname(), "sweetgl-", 8) == 0) {
+		return;                 /* test programs (sweetgl-pan-test) drive it themselves */
+	}
 	if (strcmp(getprogname(), "SpringBoard") == 0) {
 		sweetgl_vibrant_fill_install();
 		const char *d = getenv("SWEETGL_LAYERDUMP");
