@@ -2538,3 +2538,13 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     - Then sweetgl_gpu_failed(): tries file 3 plus `/private/var/tmp/sweetgl/gpu-off` (writable by backboardd), then abort, so backboardd comes back on llvmpipe without help. SWEETGL_GPU_FAILURE=continue keeps going.
     - `/private/var/mobile/gpu/sweetgl-env`: NAME=VALUE lines become backboardd's environment at load (not overriding), for SWEET_PANTHOR_DEBUG, PAN_MESA_DEBUG, MESA_LOG_FILE and so on, without boot-args.
     - kwt's copy of sweet_panthor.c is now behind lp-wt's.
+- **Diagnostic boot (gpu15 + shim ad79b67, SWEET_PANTHOR_DEBUG=1 via sweetgl-env; sweetlog-gl2):**
+  - CA drew its first frames on the GPU (swap_submit happened) and hung at job 14. The safety net worked: "GPU FAILURE: a GPU job did not finish: group 1 queue 0 job 14 (waited 5017 ms): completed 12, submitted 14", gpu-off written, abort, backboardd back on llvmpipe (Apple logo, spinner, home screen, touch).
+  - Queue state: EXTRACT 0x600 (= 12 jobs × 128 bytes, job 12's end), INSERT 0x700 (jobs 13-14 in the ring), no fault, CSG/CS events all acknowledged. CMD_PTR/STATUS_WAIT were 0: stale, because QUEUE_STATE did not ask for a CSG STATUS_UPDATE.
+  - Just before job 13: BO_CREATE + VM_BIND (bo 22) while job 12 was still running. vmBind's flush (0324) = wp210_mali_as_flush, which wrote AS_COMMAND LOCK then FLUSH_MEM back to back.
+  - LOCK drains the AS's transactions, which is slow when the GPU is busy in the AS, and a command written while AS_STATUS.ACTIVE is set is not taken. So FLUSH_MEM (which also unlocks) was lost, the whole VA range stayed locked, and every AS1 access stalled, including the ring fetch.
+  - The pan tests bind while the GPU is idle, so they never hit it. The first GPU boot (gl1) hung in frame 1 the same way (a bind right after job 2's submit).
+- **xnu 0329 (kwt 41e5474, run 48891398763, flashed as gpu16):**
+  - As panthor's write_cmd/wait_ready: wait for AS_STATUS.ACTIVE clear before LOCK, before FLUSH_MEM, after it, and before UPDATE in as_set. A flush ≥ 2 ms or failing is logged.
+  - QUEUE_STATE first requests CSG STATUS_UPDATE (bit 3).
+  - The xnu workflow's Deps no longer compiles gum/bash from source (Homebrew has no Intel bottles any more): a gum stub, and bash 5.2.37 from GNU's tarball in the Actions cache. 2 min 18 s uncached, 8 s cached, instead of 18-34 min.
