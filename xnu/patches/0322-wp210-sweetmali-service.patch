@@ -1,0 +1,1895 @@
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+index 8fe7c97..41a6743 100644
+--- a/bsd/dev/wp210_gpu.c
++++ b/bsd/dev/wp210_gpu.c
+@@ -93,6 +93,10 @@
+ #include <sys/proc.h>
+ #include <sys/fcntl.h>
+ #include <sys/uio.h>
++#include <stdbool.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include "wp210_gpu.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+@@ -254,6 +258,7 @@ gu_ipi(uint32_t cmd, uint32_t target, uint32_t arg, uint32_t *reply)
+ }
+ 
+ static void gu_mali_log(uint32_t on);
++static void gu_irq_stop(void);
+ 
+ /* wait until (reg & mask) == want, up to ms; returns the last value */
+ static uint32_t
+@@ -310,6 +315,7 @@ gu_mali_power_down(void)
+ 		return;
+ 	}
+ 	int us = 0;
++	gu_irq_stop();
+ 	gu_mcu_up = 0;
+ 	gu_glb_ok = 0;
+ 	if (gu_rd(gu_mali, 0x704) != 0) {
+@@ -659,16 +665,19 @@ gu_fw_load(void)
+ 	}
+ 	gu_nsec = n;
+ 	if (first) {
+-		gu_uio_pa = gu_alloc(&gu_uio_kva, 0x4000);
++		gu_uio_pa = gu_alloc(&gu_uio_kva, WP210_MALI_SLOTS * WP210_MALI_STREAMS * 0x2000u);
+ 		gu_susp_pa = gu_alloc(&gu_susp_kva, GU_SUSP_MAX);
+ 		if (gu_uio_pa == 0 || gu_susp_pa == 0) {
+ 			printf("SWEET GPU: queue pages / suspend buffer: allocation failed\n");
+ 			error = ENOMEM;
+ 			goto out;
+ 		}
+-		error = gu_map_page(GU_UIO_VA, gu_uio_pa, (MEMATTR_IDX_NC << 2) | PTE_RO | PTE_NX);
+-		if (error == 0) {
+-			error = gu_map_page(GU_UIO_VA + 0x1000u, gu_uio_pa + 0x1000u, (MEMATTR_IDX_NC << 2) | PTE_RW | PTE_NX);
++		for (uint32_t i = 0; error == 0 && i < WP210_MALI_SLOTS * WP210_MALI_STREAMS; i++) {
++			error = gu_map_page(GU_UIO_VA + i * 0x2000u, gu_uio_pa + i * 0x2000u, (MEMATTR_IDX_NC << 2) | PTE_RO | PTE_NX);
++			if (error == 0) {
++				error = gu_map_page(GU_UIO_VA + i * 0x2000u + 0x1000u, gu_uio_pa + i * 0x2000u + 0x1000u,
++				    (MEMATTR_IDX_NC << 2) | PTE_RW | PTE_NX);
++			}
+ 		}
+ 		if (error == 0) {
+ 			error = gu_map_range(gu_l0_pa, GU_SUSP_VA, gu_susp_pa, GU_SUSP_MAX, (MEMATTR_IDX_CACHED << 2) | PTE_RW | PTE_NX);
+@@ -677,8 +686,9 @@ gu_fw_load(void)
+ 			printf("SWEET GPU: page tables: pool exhausted (queue pages)\n");
+ 			goto out;
+ 		}
+-		printf("SWEET GPU: queue input/output pages: MCU %#x/%#x <- PA %#llx; suspend buffer MCU %#x-%#x <- PA %#llx\n",
+-		    GU_UIO_VA, GU_UIO_VA + 0x1000u, (unsigned long long)gu_uio_pa, GU_SUSP_VA, GU_SUSP_VA + GU_SUSP_MAX,
++		printf("SWEET GPU: queue input/output pages: MCU %#x-%#x <- PA %#llx; suspend buffers MCU %#x-%#x <- PA %#llx\n",
++		    GU_UIO_VA, GU_UIO_VA + WP210_MALI_SLOTS * WP210_MALI_STREAMS * 0x2000u, (unsigned long long)gu_uio_pa,
++		    GU_SUSP_VA, GU_SUSP_VA + GU_SUSP_MAX,
+ 		    (unsigned long long)gu_susp_pa);
+ 	}
+ 	flush_dcache64((addr64_t)gu_pt_va, GU_PT_POOL, FALSE);
+@@ -736,6 +746,7 @@ gu_mcu_boot(void)
+ 		printf("SWEET GPU: the MCU runs already (MCU_STATUS %#x): gpu 7 or gpu 0 first\n", gu_rd(gu_mali, M_MCU_STATUS));
+ 		return;
+ 	}
++	gu_irq_stop();
+ 	gu_mcu_up = 0;
+ 	gu_glb_ok = 0;
+ 	/* soft reset (kbase_pm_do_reset) */
+@@ -809,6 +820,7 @@ gu_mcu_halt(void)
+ 		return;
+ 	}
+ 	int us = 0;
++	gu_irq_stop();
+ 	gu_mcu_up = 0;
+ 	gu_glb_ok = 0;
+ 	gu_wr(gu_mali, M_MCU_CONTROL, 0);
+@@ -821,7 +833,7 @@ gu_mcu_halt(void)
+ /* Doorbells (CSF_HW_DOORBELL_PAGE_OFFSET 0x80000, 0x10000 apart): 0 = kernel (global/CSG requests), 1 = our queue */
+ #define GU_DB_PA(n)        (GU_MALI_PA + 0x80000u + 0x10000u * (n))
+ #define GU_QUEUE_DB        1u
+-static vm_offset_t gu_db[2];
++static vm_offset_t gu_db[1 + WP210_MALI_SLOTS];  /* 0 kernel, slot + 1 for each group's queues */
+ 
+ /* GLB input block (mali_gpu_csf_registers.h) */
+ #define GLB_REQ              0x00u
+@@ -984,7 +996,7 @@ gu_msync(uint32_t va, uint32_t len)
+ static int
+ gu_db_map(void)
+ {
+-	for (uint32_t i = 0; i < 2; i++) {
++	for (uint32_t i = 0; i < 1 + WP210_MALI_SLOTS; i++) {
+ 		if (gu_db[i] == 0) {
+ 			gu_db[i] = ml_io_map(GU_DB_PA(i), 0x4000);
+ 		}
+@@ -1365,6 +1377,538 @@ gu_queue_test(void)
+ 	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
+ }
+ 
++/* ------------------------------------------------------------------ 0322: stage 3, the core for SweetMali */
++
++/* GPU / job / MMU interrupt registers */
++#define M_GPU_IRQ_MASK     0x028u
++#define M_GPU_IRQ_STATUS   0x02cu
++#define M_JOB_IRQ_MASK     0x1008u
++#define M_JOB_IRQ_STATUS   0x100cu
++#define M_MMU_IRQ_MASK     0x2008u
++#define M_MMU_IRQ_STATUS   0x200cu
++#define AS_LOCKADDR_LO     0x10u
++#define AS_LOCKADDR_HI     0x14u
++#define AS_CMD_UPDATE      1u
++#define AS_CMD_LOCK        2u
++#define AS_CMD_FLUSH_MEM   5u
++#define CSG_IRQ_ACK          0x0cu
++#define CSG_PROTM_SUSPEND_BUF_LO 0x48u
++#define CSG_PROTM_SUSPEND_BUF_HI 0x4cu
++#define CSG_EVENTS         ((1u << 28) | (1u << 29) | (1u << 31))   /* SYNC_UPDATE, IDLE, PROGRESS_TIMER_EVENT */
++#define CS_TILER_OOM       (1u << 26)
++#define CS_FATAL_BIT       (1u << 30)
++#define CS_FAULT_BIT       (1u << 31)
++#define GLB_EVENTS         0x07f00000u                              /* GLB_REQ bits 20-26 */
++#define GU_SUSP_STRIDE     0x20000u
++/* GPU interrupts: DT mali@13000000 interrupts SPI 0x200 GPU, 0x201 MMU, 0x202 JOB (level) = INTID 544..546 */
++#define GU_INTID           544u
++
++extern bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
++extern void sweet_spi_mask(uint32_t intid, bool masked);
++
++struct gu_slot {
++	uint32_t gi, gout, nq, as;
++	uint32_t ci[WP210_MALI_STREAMS], co[WP210_MALI_STREAMS];
++};
++
++static int gu_up;
++static uint32_t gu_slot_used;
++static struct gu_slot gu_slots[WP210_MALI_SLOTS];
++static uint32_t gu_streams, gu_cs_regs = 96, gu_scoreboards = 8;
++static volatile uint32_t gu_irq_live, gu_pend_job, gu_pend_mmu, gu_pend_gpu;
++static volatile uint32_t gu_irqs, gu_irq_spurious[3];
++static int gu_irq_attached;
++static int gu_irq_chan;
++
++static void
++gu_irq(void *arg)
++{
++	uint32_t which = (uint32_t)(uintptr_t)arg, s = 0;
++	if (gu_irq_live) {
++		static const uint32_t st[3] = { M_GPU_IRQ_STATUS, M_MMU_IRQ_STATUS, M_JOB_IRQ_STATUS };
++		static const uint32_t cl[3] = { M_GPU_IRQ_CLEAR, M_MMU_IRQ_CLEAR, M_JOB_IRQ_CLEAR };
++		s = gu_rd(gu_mali, st[which]);
++		if (s) {
++			gu_wr(gu_mali, cl[which], s);
++			volatile uint32_t *p = which == 0 ? &gu_pend_gpu : which == 1 ? &gu_pend_mmu : &gu_pend_job;
++			__atomic_fetch_or(p, s, __ATOMIC_RELAXED);
++		}
++	}
++	if (s) {
++		gu_irqs++;
++	} else if (++gu_irq_spurious[which] == 10000u) {
++		/* not ours, or nobody clears it: leave the line masked, the worker polls */
++		sweet_spi_mask(GU_INTID + which, true);
++	}
++	thread_wakeup((event_t)&gu_irq_chan);
++}
++
++static void
++gu_irq_setup(void)
++{
++	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
++	gu_wr(gu_mali, M_MMU_IRQ_CLEAR, 0xffffffffu);
++	gu_wr(gu_mali, M_GPU_IRQ_CLEAR, 0xffffffffu);
++	gu_wr(gu_mali, M_JOB_IRQ_MASK, 0x800000ffu);    /* global interface + 8 groups */
++	gu_wr(gu_mali, M_MMU_IRQ_MASK, 0xffffu);        /* page faults (bits 16-31: command completed, not wanted) */
++	gu_wr(gu_mali, M_GPU_IRQ_MASK, 1u);             /* GPU_FAULT */
++	gu_irq_live = 1;
++	if (!gu_irq_attached) {
++		gu_irq_attached = 1;
++		for (uint32_t i = 0; i < 3; i++) {
++			if (!sweet_spi_attach(GU_INTID + i, false, gu_irq, (void *)(uintptr_t)i)) {
++				printf("SWEET GPU: INTID %u: attach failed (polling)\n", GU_INTID + i);
++			}
++		}
++	} else {
++		for (uint32_t i = 0; i < 3; i++) {
++			gu_irq_spurious[i] = 0;
++			sweet_spi_mask(GU_INTID + i, false);
++		}
++	}
++}
++
++/* before the GPU loses power: nothing may read its registers from an interrupt any more */
++static void
++gu_irq_stop(void)
++{
++	if (gu_irq_live) {
++		gu_wr(gu_mali, M_JOB_IRQ_MASK, 0);
++		gu_wr(gu_mali, M_MMU_IRQ_MASK, 0);
++		gu_wr(gu_mali, M_GPU_IRQ_MASK, 0);
++	}
++	gu_irq_live = 0;
++	gu_up = 0;
++	gu_slot_used = 0;
++	if (gu_irq_attached) {
++		for (uint32_t i = 0; i < 3; i++) {
++			sweet_spi_mask(GU_INTID + i, true);
++		}
++	}
++	__atomic_store_n(&gu_pend_job, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&gu_pend_mmu, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&gu_pend_gpu, 0, __ATOMIC_RELAXED);
++}
++
++int
++wp210_mali_is_up(void)
++{
++	return gu_up;
++}
++
++int
++wp210_mali_up(void)
++{
++	if (gu_up) {
++		return 0;
++	}
++	int error = gu_map();
++	if (error) {
++		return error;
++	}
++	if ((gu_mfg_log("service start") & 1u) && gu_rd(gu_mali, M_MCU_STATUS) != 0) {
++		gu_mcu_halt();                          /* left running by a gpu 6 test */
++	}
++	gu_mcu_boot();
++	if (!gu_mcu_up) {
++		return EIO;
++	}
++	gu_glb_init();
++	if (!gu_glb_ok) {
++		return EIO;
++	}
++	gu_sh_sync(0x2000);
++	uint32_t gc = GU_SHARED_VA + 0x1000u;
++	uint32_t sfeat = *gu_m(gc + 0x40u + STREAM_FEATURES);
++	gu_streams = MIN(*gu_m(gc + GROUP_STREAM_NUM), WP210_MALI_STREAMS);
++	gu_cs_regs = (sfeat & 0xffu) + 1u;
++	gu_scoreboards = (sfeat >> 8) & 0xffu;
++	if (gu_sh_rd(0x10) < WP210_MALI_SLOTS || gu_streams == 0 || *gu_m(gc + GROUP_SUSPEND_SIZE) > GU_SUSP_STRIDE ||
++	    gu_db_map() != 0) {
++		printf("SWEET GPU: service: unexpected interface (groups %u, streams %u, suspend %#x)\n", gu_sh_rd(0x10),
++		    gu_streams, *gu_m(gc + GROUP_SUSPEND_SIZE));
++		return EIO;
++	}
++	gu_slot_used = 0;
++	gu_irq_setup();
++	gu_up = 1;
++	printf("SWEET GPU: service up: %u groups x %u streams, %u CS registers, %u scoreboards, interrupts INTID %u-%u\n",
++	    gu_sh_rd(0x10), gu_streams, gu_cs_regs, gu_scoreboards, GU_INTID, GU_INTID + 2);
++	return 0;
++}
++
++void
++wp210_mali_info(struct wp210_mali_info *info)
++{
++	bzero(info, sizeof(*info));
++	if (!gu_up) {
++		return;
++	}
++	for (uint32_t i = 0; i < sizeof(info->regs) / 4; i++) {
++		info->regs[i] = gu_rd(gu_mali, i * 4u);
++	}
++	info->coherency_features = gu_rd(gu_mali, 0x300);
++	info->groups = WP210_MALI_SLOTS;
++	info->streams = gu_streams;
++	info->cs_regs = gu_cs_regs;
++	info->scoreboards = gu_scoreboards;
++	uint32_t hi, lo;
++	do {
++		hi = gu_rd(gu_mali, 0x9c);
++		lo = gu_rd(gu_mali, 0x98);
++	} while (hi != gu_rd(gu_mali, 0x9c));
++	info->timestamp = (uint64_t)hi << 32 | lo;
++	info->timestamp_offset = (uint64_t)gu_rd(gu_mali, 0x8c) << 32 | gu_rd(gu_mali, 0x88);
++	uint64_t f = 0;
++	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(f));
++	info->timestamp_hz = f;
++}
++
++void
++wp210_mali_as_set(uint32_t as, uint64_t l0)
++{
++	if (!gu_up || as == 0 || as >= WP210_MALI_AS) {
++		return;
++	}
++	uint64_t cfg = l0 ? GU_TRANSCFG : 1ull;          /* 1: ADRMODE_UNMAPPED */
++	gu_wr(gu_mali, GU_AS(as) + AS_TRANSCFG_LO, (uint32_t)cfg);
++	gu_wr(gu_mali, GU_AS(as) + AS_TRANSCFG_HI, (uint32_t)(cfg >> 32));
++	gu_wr(gu_mali, GU_AS(as) + AS_TRANSTAB_LO, (uint32_t)l0);
++	gu_wr(gu_mali, GU_AS(as) + AS_TRANSTAB_HI, (uint32_t)(l0 >> 32));
++	gu_wr(gu_mali, GU_AS(as) + AS_MEMATTR_LO, (uint32_t)GU_MEMATTR);
++	gu_wr(gu_mali, GU_AS(as) + AS_MEMATTR_HI, (uint32_t)(GU_MEMATTR >> 32));
++	gu_wr(gu_mali, GU_AS(as) + AS_COMMAND, AS_CMD_UPDATE);
++	int us = 0;
++	uint32_t v = gu_mali_wait(GU_AS(as) + AS_STATUS, 1u, 0, 10, &us);
++	printf("SWEET GPU: AS%u %s %#llx: AS_STATUS %#x after %d us\n", as, l0 ? "TRANSTAB" : "unmapped",
++	    (unsigned long long)l0, v, us);
++}
++
++/* after page table changes: lock the whole VA range, flush the GPU's caches and TLB for it (kbase FLUSH_MEM) */
++int
++wp210_mali_as_flush(uint32_t as)
++{
++	if (!gu_up || as == 0 || as >= WP210_MALI_AS) {
++		return ENXIO;
++	}
++	gu_wr(gu_mali, GU_AS(as) + AS_LOCKADDR_LO, 47u);  /* base 0, 2^48 bytes */
++	gu_wr(gu_mali, GU_AS(as) + AS_LOCKADDR_HI, 0);
++	gu_wr(gu_mali, GU_AS(as) + AS_COMMAND, AS_CMD_LOCK);
++	gu_wr(gu_mali, GU_AS(as) + AS_COMMAND, AS_CMD_FLUSH_MEM);
++	int us = 0;
++	uint32_t v = gu_mali_wait(GU_AS(as) + AS_STATUS, 1u, 0, 10, &us);
++	if (v & 1u) {
++		printf("SWEET GPU: AS%u flush: still active after 10 ms\n", as);
++		return ETIMEDOUT;
++	}
++	return 0;
++}
++
++static vm_offset_t
++gu_uio(uint32_t slot, uint32_t cs)
++{
++	return gu_uio_kva + (vm_offset_t)(slot * WP210_MALI_STREAMS + cs) * 0x2000u;
++}
++
++/* kbase_csf_ring_csg_doorbell: toggle the group's bit of GLB_DB_REQ, ring the kernel doorbell */
++static void
++gu_csg_doorbell(uint32_t slot)
++{
++	uint32_t gli = gu_sh_rd(0x08), glo = gu_sh_rd(0x0c);
++	gu_msync(glo, 0x40);
++	uint32_t dbr = *gu_m(gli + GLB_DB_REQ), dba = *gu_m(glo + GLB_DB_ACK);
++	*gu_m(gli + GLB_DB_REQ) = (dbr & ~(1u << slot)) | ((dba ^ (1u << slot)) & (1u << slot));
++	gu_msync(gli, 0x40);
++	gu_ring(0);
++}
++
++/* program_cs for each queue, then program_csg_slot; the group's queues share doorbell slot + 1 (as Panthor) */
++int
++wp210_mali_csg_start(uint32_t slot, uint32_t as, uint32_t nq, const struct wp210_cs_cfg *cs, uint64_t cmask,
++    uint64_t fmask, uint64_t tmask, uint32_t maxc, uint32_t maxf, uint32_t maxt, uint32_t prio)
++{
++	if (!gu_up || slot >= WP210_MALI_SLOTS || (gu_slot_used & (1u << slot)) || as == 0 || as >= WP210_MALI_AS ||
++	    nq == 0 || nq > gu_streams) {
++		return EINVAL;
++	}
++	gu_sh_sync(0x2000);
++	uint32_t gc = GU_SHARED_VA + 0x1000u + slot * gu_sh_rd(0x14);
++	if (!gu_mva_ok(gc, 0x40u + WP210_MALI_STREAMS * 0x10u)) {
++		return EIO;
++	}
++	struct gu_slot s = { .gi = *gu_m(gc + GROUP_INPUT_VA), .gout = *gu_m(gc + GROUP_OUTPUT_VA), .nq = nq, .as = as };
++	uint32_t sstride = *gu_m(gc + GROUP_STREAM_STRIDE);
++	if (!gu_blocks_ok("group", s.gi, s.gout) || *gu_m(gc + GROUP_SUSPEND_SIZE) > GU_SUSP_STRIDE) {
++		return EIO;
++	}
++	gu_msync(s.gout, 0x40);
++	uint32_t dbr = *gu_m(s.gi + CSG_DB_REQ), dba = *gu_m(s.gout + CSG_DB_ACK), dbt = 0;
++	for (uint32_t q = 0; q < nq; q++) {
++		uint32_t sc = gc + 0x40u + q * sstride;
++		s.ci[q] = *gu_m(sc + STREAM_INPUT_VA);
++		s.co[q] = *gu_m(sc + STREAM_OUTPUT_VA);
++		if (!gu_blocks_ok("stream", s.ci[q], s.co[q]) || cs[q].ring_size < 0x1000u ||
++		    (cs[q].ring_size & (cs[q].ring_size - 1u)) || (cs[q].ring_gva & 0xfffu)) {
++			return EINVAL;
++		}
++		vm_offset_t u = gu_uio(slot, q);
++		bzero((void *)u, 0x2000);
++		flush_dcache64((addr64_t)u, 0x2000, FALSE);
++		uint32_t uva = GU_UIO_VA + (slot * WP210_MALI_STREAMS + q) * 0x2000u;
++		*gu_m(s.ci[q] + CS_BASE_LO) = (uint32_t)cs[q].ring_gva;
++		*gu_m(s.ci[q] + CS_BASE_HI) = (uint32_t)(cs[q].ring_gva >> 32);
++		*gu_m(s.ci[q] + CS_SIZE) = cs[q].ring_size;
++		*gu_m(s.ci[q] + CS_USER_INPUT_LO) = uva;
++		*gu_m(s.ci[q] + CS_USER_INPUT_HI) = 0;
++		*gu_m(s.ci[q] + CS_USER_OUTPUT_LO) = uva + 0x1000u;
++		*gu_m(s.ci[q] + CS_USER_OUTPUT_HI) = 0;
++		*gu_m(s.ci[q] + CS_CONFIG) = (cs[q].priority & 0xfu) | (slot + 1u) << 8;
++		*gu_m(s.ci[q] + CS_ACK_IRQ_MASK) = 0xffffffffu;
++		uint32_t creq = *gu_m(s.ci[q] + CS_REQ);
++		*gu_m(s.ci[q] + CS_REQ) = (creq & ~(CS_IDLE_EMPTY | CS_IDLE_SYNC_WAIT | CS_STATE_MASK)) | CS_IDLE_EMPTY |
++		    CS_IDLE_SYNC_WAIT | CS_STATE_START;
++		gu_msync(s.ci[q], 0x100);
++		dbt |= 1u << q;
++	}
++	*gu_m(s.gi + CSG_DB_REQ) = (dbr & ~dbt) | ((dba ^ dbt) & dbt);
++	*gu_m(s.gi + CSG_ALLOW_COMPUTE_LO) = (uint32_t)cmask;
++	*gu_m(s.gi + CSG_ALLOW_COMPUTE_HI) = (uint32_t)(cmask >> 32);
++	*gu_m(s.gi + CSG_ALLOW_FRAGMENT_LO) = (uint32_t)fmask;
++	*gu_m(s.gi + CSG_ALLOW_FRAGMENT_HI) = (uint32_t)(fmask >> 32);
++	*gu_m(s.gi + CSG_ALLOW_OTHER) = (uint32_t)tmask;
++	*gu_m(s.gi + CSG_EP_REQ) = (maxc & 0xffu) | (maxf & 0xffu) << 8 | (maxt & 0xfu) << 16 | (prio & 0xfu) << 28;
++	*gu_m(s.gi + CSG_CONFIG) = as;
++	*gu_m(s.gi + CSG_SUSPEND_BUF_LO) = GU_SUSP_VA + slot * GU_SUSP_STRIDE;
++	*gu_m(s.gi + CSG_SUSPEND_BUF_HI) = 0;
++	*gu_m(s.gi + CSG_PROTM_SUSPEND_BUF_LO) = 0;
++	*gu_m(s.gi + CSG_PROTM_SUSPEND_BUF_HI) = 0;
++	*gu_m(s.gi + CSG_ACK_IRQ_MASK) = 0xffffffffu;
++	uint64_t t = 0;
++	int error = gu_csg_state(s.gi, s.gout, slot, CSG_STATE_START, CSG_EP_CFG, &t);
++	gu_msync(s.co[0], 0x40);
++	printf("SWEET GPU: group slot %u (AS%u, %u queues, EP_REQ %#x): START %s after %llu us, CS 0 ACK %#x\n", slot, as,
++	    nq, *gu_m(s.gi + CSG_EP_REQ), error ? "NOT ACKNOWLEDGED" : "acknowledged", (unsigned long long)t,
++	    *gu_m(s.co[0] + CS_ACK));
++	if (error) {
++		(void)gu_csg_state(s.gi, s.gout, slot, CSG_STATE_TERMINATE, 0, &t);
++		return ETIMEDOUT;
++	}
++	gu_slots[slot] = s;
++	gu_slot_used |= 1u << slot;
++	return 0;
++}
++
++int
++wp210_mali_csg_stop(uint32_t slot)
++{
++	if (!gu_up || slot >= WP210_MALI_SLOTS || !(gu_slot_used & (1u << slot))) {
++		return EINVAL;
++	}
++	struct gu_slot *s = &gu_slots[slot];
++	uint64_t t = 0;
++	int error = gu_csg_state(s->gi, s->gout, slot, CSG_STATE_TERMINATE, 0, &t);
++	printf("SWEET GPU: group slot %u: TERMINATE %s after %llu us\n", slot, error ? "NOT ACKNOWLEDGED" : "acknowledged",
++	    (unsigned long long)t);
++	gu_slot_used &= ~(1u << slot);
++	return error;
++}
++
++void
++wp210_mali_cs_kick(uint32_t slot, uint32_t cs, uint64_t insert)
++{
++	if (!gu_up || slot >= WP210_MALI_SLOTS || !(gu_slot_used & (1u << slot)) || cs >= gu_slots[slot].nq) {
++		return;
++	}
++	volatile uint32_t *ui = (volatile uint32_t *)gu_uio(slot, cs);
++	ui[CS_INSERT_LO / 4] = (uint32_t)insert;
++	ui[CS_INSERT_HI / 4] = (uint32_t)(insert >> 32);
++	flush_dcache64((addr64_t)(uintptr_t)ui, 0x40, FALSE);
++	__builtin_arm_dsb(0xf);
++	gu_ring(slot + 1u);
++}
++
++uint64_t
++wp210_mali_cs_extract(uint32_t slot, uint32_t cs)
++{
++	if (!gu_up || slot >= WP210_MALI_SLOTS || cs >= WP210_MALI_STREAMS) {
++		return 0;
++	}
++	volatile uint32_t *uo = (volatile uint32_t *)(gu_uio(slot, cs) + 0x1000);
++	flush_dcache64((addr64_t)(uintptr_t)uo, 0x40, FALSE);
++	return (uint64_t)uo[CS_EXTRACT_HI / 4] << 32 | uo[CS_EXTRACT_LO / 4];
++}
++
++void
++wp210_mali_cs_log(uint32_t slot, uint32_t cs, const char *when)
++{
++	if (!gu_up || slot >= WP210_MALI_SLOTS || !(gu_slot_used & (1u << slot)) || cs >= gu_slots[slot].nq) {
++		return;
++	}
++	struct gu_slot *s = &gu_slots[slot];
++	gu_cs_log(when, s->ci[cs], s->co[cs], s->gi, s->gout);
++}
++
++/* one group's events (kbase process_csg_interrupts / process_cs_interrupts) */
++static void
++gu_slot_events(uint32_t slot, struct wp210_mali_events *ev)
++{
++	struct gu_slot *s = &gu_slots[slot];
++	gu_msync(s->gout, 0x40);
++	uint32_t req = *gu_m(s->gi + CSG_REQ), ack = *gu_m(s->gout + CSG_ACK);
++	uint32_t irqreq = *gu_m(s->gout + CSG_IRQ_REQ), irqack = *gu_m(s->gi + CSG_IRQ_ACK);
++	int ring = 0;
++	if ((req ^ ack) & CSG_EVENTS) {
++		if ((req ^ ack) & ((1u << 28) | (1u << 29))) {
++			ev->sync_update |= 1u << slot;
++		}
++		*gu_m(s->gi + CSG_REQ) = (req & ~CSG_EVENTS) | (ack & CSG_EVENTS);
++		ring = 1;
++	}
++	if (irqreq != irqack) {
++		*gu_m(s->gi + CSG_IRQ_ACK) = irqreq;
++		uint32_t dbr = *gu_m(s->gi + CSG_DB_REQ), dba = *gu_m(s->gout + CSG_DB_ACK), dbt = 0;
++		for (uint32_t q = 0; q < s->nq; q++) {
++			if (!(((irqreq ^ irqack) >> q) & 1u)) {
++				continue;
++			}
++			uint32_t ci = s->ci[q], co = s->co[q];
++			gu_msync(co, 0x100);
++			uint32_t creq = *gu_m(ci + CS_REQ), cack = *gu_m(co + CS_ACK), n = creq;
++			if ((creq ^ cack) & CS_FATAL_BIT) {
++				uint32_t f = *gu_m(co + CS_FATAL);
++				ev->cs_fatal[slot] |= 1u << q;
++				ev->fatal_code[slot][q] = f;
++				printf("SWEET GPU: slot %u queue %u: CS_FATAL %#x (exception %#x) info %#x%08x, CMD_PTR %#x%08x\n", slot, q,
++				    f, f & 0xffu, *gu_m(co + CS_FATAL_INFO_HI), *gu_m(co + CS_FATAL_INFO_LO),
++				    *gu_m(co + CS_STATUS_CMD_PTR_HI), *gu_m(co + CS_STATUS_CMD_PTR_LO));
++				n = (n & ~CS_FATAL_BIT) | (cack & CS_FATAL_BIT);
++			}
++			if ((creq ^ cack) & CS_FAULT_BIT) {
++				uint32_t f = *gu_m(co + CS_FAULT);
++				ev->cs_fault[slot] |= 1u << q;
++				printf("SWEET GPU: slot %u queue %u: CS_FAULT %#x (exception %#x) info %#x%08x, CMD_PTR %#x%08x\n", slot, q,
++				    f, f & 0xffu, *gu_m(co + CS_FAULT_INFO_HI), *gu_m(co + CS_FAULT_INFO_LO),
++				    *gu_m(co + CS_STATUS_CMD_PTR_HI), *gu_m(co + CS_STATUS_CMD_PTR_LO));
++				n = (n & ~CS_FAULT_BIT) | (cack & CS_FAULT_BIT);
++			}
++			if ((creq ^ cack) & CS_TILER_OOM) {
++				printf("SWEET GPU: slot %u queue %u: TILER_OOM (not handled yet)\n", slot, q);
++			}
++			if (n != creq) {
++				*gu_m(ci + CS_REQ) = n;
++				gu_msync(ci, 0x40);
++				dbt |= 1u << q;
++			}
++		}
++		if (dbt) {
++			*gu_m(s->gi + CSG_DB_REQ) = (dbr & ~dbt) | ((dba ^ dbt) & dbt);
++		}
++		ring = 1;
++	}
++	if (ring) {
++		gu_msync(s->gi, 0x40);
++		gu_csg_doorbell(slot);
++	}
++}
++
++void
++wp210_mali_process(struct wp210_mali_events *ev)
++{
++	bzero(ev, sizeof(*ev));
++	if (!gu_up) {
++		return;
++	}
++	uint32_t job = __atomic_exchange_n(&gu_pend_job, 0, __ATOMIC_ACQ_REL);
++	uint32_t mmu = __atomic_exchange_n(&gu_pend_mmu, 0, __ATOMIC_ACQ_REL);
++	uint32_t gpu = __atomic_exchange_n(&gu_pend_gpu, 0, __ATOMIC_ACQ_REL);
++	/* also what arrived without an interrupt (lines masked, or not wired as we think) */
++	uint32_t r = gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT);
++	if (r) {
++		gu_wr(gu_mali, M_JOB_IRQ_CLEAR, r);
++		job |= r;
++	}
++	r = gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT);
++	if (r) {
++		gu_wr(gu_mali, M_MMU_IRQ_CLEAR, r);
++		mmu |= r & 0xffffu;
++	}
++	r = gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT) & 1u;
++	if (r) {
++		gu_wr(gu_mali, M_GPU_IRQ_CLEAR, r);
++		gpu |= r;
++	}
++	(void)job;
++	/* global events: acknowledge (idle, protected mode exit, counters) */
++	uint32_t gi = gu_sh_rd(0x08), go = gu_sh_rd(0x0c);
++	gu_msync(go, 0x40);
++	uint32_t req = *gu_m(gi + GLB_REQ), ack = *gu_m(go + GLB_ACK);
++	if ((req ^ ack) & GLB_EVENTS) {
++		*gu_m(gi + GLB_REQ) = (req & ~GLB_EVENTS) | (ack & GLB_EVENTS);
++		gu_msync(gi, 0x40);
++	}
++	for (uint32_t slot = 0; slot < WP210_MALI_SLOTS; slot++) {
++		if (gu_slot_used & (1u << slot)) {
++			gu_slot_events(slot, ev);
++		}
++	}
++	for (uint32_t as = 0; as < WP210_MALI_AS; as++) {
++		if (!(mmu & (1u << as))) {
++			continue;
++		}
++		uint32_t fs = gu_rd(gu_mali, GU_AS(as) + AS_FAULTSTATUS);
++		printf("SWEET GPU: AS%u PAGE FAULT: status %#x (exception %#x, access %u, source %#x) at %#x%08x\n", as, fs,
++		    fs & 0xffu, (fs >> 8) & 3u, fs >> 16, gu_rd(gu_mali, GU_AS(as) + AS_FAULTADDR_HI),
++		    gu_rd(gu_mali, GU_AS(as) + AS_FAULTADDR_LO));
++		ev->as_fault |= 1u << as;
++		if (as != 0) {
++			wp210_mali_as_set(as, 0);       /* kbase_mmu_disable: the jobs on it fault at once instead of hanging */
++		}
++	}
++	if (gpu & 1u) {
++		uint32_t fs = gu_rd(gu_mali, M_GPU_FAULTSTATUS);
++		printf("SWEET GPU: GPU_FAULT: status %#x at %#x%08x\n", fs, gu_rd(gu_mali, M_GPU_FAULTADDR_HI),
++		    gu_rd(gu_mali, M_GPU_FAULTADDR_LO));
++		ev->gpu_fault = fs ? fs : 1u;
++	}
++}
++
++void
++wp210_mali_irq_wait(uint32_t ms)
++{
++	assert_wait_timeout((event_t)&gu_irq_chan, THREAD_INTERRUPTIBLE, ms, NSEC_PER_MSEC);
++	if (__atomic_load_n(&gu_pend_job, __ATOMIC_ACQUIRE) | __atomic_load_n(&gu_pend_mmu, __ATOMIC_ACQUIRE) |
++	    __atomic_load_n(&gu_pend_gpu, __ATOMIC_ACQUIRE)) {
++		clear_wait(current_thread(), THREAD_AWAKENED);
++		return;
++	}
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* scheduling helpers for SweetMali.cpp */
++void
++wp210_mali_sleep(void *event, uint32_t ms)
++{
++	assert_wait_timeout((event_t)event, THREAD_INTERRUPTIBLE, ms, NSEC_PER_MSEC);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++wp210_mali_wakeup(void *event)
++{
++	thread_wakeup((event_t)event);
++}
++
++int
++wp210_mali_thread(void (*fn)(void *arg, int wr), void *arg)
++{
++	thread_t t = THREAD_NULL;
++	if (kernel_thread_start((thread_continue_t)fn, arg, &t) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	thread_deallocate(t);
++	return 0;
++}
++
+ int wp210_gpu(uint32_t n);
+ int
+ wp210_gpu(uint32_t n)
+@@ -1375,6 +1919,10 @@ wp210_gpu(uint32_t n)
+ 	}
+ 	uint32_t reply[GU_MSG_WORDS] = {0};
+ 	printf("SWEET GPU: 'gpu %u'\n", n);
++	if (gu_up && n != 4) {
++		printf("SWEET GPU: the SweetMali service owns the GPU: only 'gpu 4' while it runs\n");
++		return EBUSY;
++	}
+ 	switch (n) {
+ 	case 1:
+ 	case 2:
+diff --git a/bsd/dev/wp210_gpu.h b/bsd/dev/wp210_gpu.h
+new file mode 100644
+index 0000000..fdbc3f3
+--- /dev/null
++++ b/bsd/dev/wp210_gpu.h
+@@ -0,0 +1,62 @@
++/*
++ * WP210 Mali-G610 (CSF) core, bsd/dev/wp210_gpu.c, for the SweetMali service (iokit/Kernel/arm/SweetMali.cpp).
++ * Every call but wp210_mali_irq_wait is made with the service's lock held (one caller at a time).
++ */
++#ifndef _WP210_GPU_H_
++#define _WP210_GPU_H_
++
++#include <stdint.h>
++
++#define WP210_MALI_SLOTS        8u      /* CSG slots; groups stay resident on their slot */
++#define WP210_MALI_STREAMS      8u      /* CS per group */
++#define WP210_MALI_AS           8u      /* address spaces: 0 = the MCU's, 1..7 for VMs */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct wp210_cs_cfg {
++	uint64_t ring_gva;              /* in the group's VM, mapped non-cacheable */
++	uint32_t ring_size;             /* power of two, >= 4 KiB */
++	uint32_t priority;              /* 0..15 */
++};
++
++struct wp210_mali_info {
++	uint32_t regs[0x130 / 4];       /* GPU control 0x000-0x12c */
++	uint32_t coherency_features;
++	uint32_t groups, streams, cs_regs, scoreboards;
++	uint64_t timestamp, timestamp_offset, timestamp_hz;
++};
++
++struct wp210_mali_events {
++	uint32_t cs_fatal[WP210_MALI_SLOTS];            /* per slot: streams that reported CS_FATAL */
++	uint32_t cs_fault[WP210_MALI_SLOTS];            /* per slot: streams that reported CS_FAULT */
++	uint32_t fatal_code[WP210_MALI_SLOTS][WP210_MALI_STREAMS];
++	uint32_t as_fault;                              /* address spaces that faulted (now disabled) */
++	uint32_t sync_update;                           /* slots with SYNC_UPDATE / IDLE events */
++	uint32_t gpu_fault;
++};
++
++int wp210_mali_up(void);                                        /* 0 or errno */
++int wp210_mali_is_up(void);
++void wp210_mali_info(struct wp210_mali_info *info);
++void wp210_mali_as_set(uint32_t as, uint64_t l0_pa);            /* l0_pa 0: unmapped */
++int wp210_mali_as_flush(uint32_t as);
++int wp210_mali_csg_start(uint32_t slot, uint32_t as, uint32_t nq, const struct wp210_cs_cfg *cs,
++    uint64_t compute_mask, uint64_t fragment_mask, uint64_t tiler_mask, uint32_t max_compute,
++    uint32_t max_fragment, uint32_t max_tiler, uint32_t priority);
++int wp210_mali_csg_stop(uint32_t slot);
++void wp210_mali_cs_kick(uint32_t slot, uint32_t cs, uint64_t insert);
++uint64_t wp210_mali_cs_extract(uint32_t slot, uint32_t cs);
++void wp210_mali_process(struct wp210_mali_events *ev);
++void wp210_mali_irq_wait(uint32_t ms);                          /* without the lock */
++void wp210_mali_cs_log(uint32_t slot, uint32_t cs, const char *when);
++void wp210_mali_sleep(void *event, uint32_t ms);                /* up to ms, or until wp210_mali_wakeup(event) */
++void wp210_mali_wakeup(void *event);
++int wp210_mali_thread(void (*fn)(void *arg, int wr), void *arg);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _WP210_GPU_H_ */
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+new file mode 100644
+index 0000000..642d4ae
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -0,0 +1,1142 @@
++/*
++ * SweetMali: the WP210's Mali-G610 MC6 (CSF) for user space (core: bsd/dev/wp210_gpu.c).
++ *
++ * The objects and their meaning follow Linux's drm/panthor uAPI (include/uapi/drm/panthor_drm.h), so that a
++ * user-space shim can answer Mesa panfrost's DRM_IOCTL_PANTHOR_* calls with these selectors, the way
++ * tools/sweetgl/sweet_drm.c answered freedreno's msm calls with SweetGPU:
++ *
++ *   0 QUERY          struct out: struct sm_query (drm_panthor_gpu_info, csif_info, timestamp_info). Starts the
++ *                    GPU on first use: firmware /private/var/mobile/gpu/mali_csffw.bin, MCU boot, global init.
++ *   1 VM_CREATE      in: user_va_range (0: 4 GiB)                 out: vm id (= address space 1..7), user_va_range
++ *   2 VM_DESTROY     in: vm id
++ *   3 VM_BIND        in: vm id, op flags (panthor: bit 0 read-only, bit 1 no-exec, bit 2 uncached; type in
++ *                    bits 28-31: 0 map, 1 unmap), bo handle, bo offset, va, size. Synchronous.
++ *   4 BO_CREATE      in: size, flags                              out: handle, size, user address
++ *   5 BO_CLOSE       in: handle (the memory stays while a VM maps it)
++ *   6 GROUP_CREATE   struct in: struct sm_group_create             out: group handle
++ *   7 GROUP_DESTROY  in: group handle
++ *   8 GROUP_SUBMIT   struct in: struct sm_group_submit             out: per entry, the job's sequence number
++ *   9 GROUP_STATE    in: group handle                              out: panthor group state flags, fatal queues
++ *  10 WAIT           in: group, queue, sequence number, timeout ms  out: completed sequence number, sync status
++ *  11 BO_SYNC        in: handle, offset, size, op (0 clean, 1 clean + invalidate: before reading GPU writes)
++ *  12 SEQNO          in: group, queue                              out: completed, submitted
++ *
++ * Memory: bos are wired, cached in the caller (a write-combined user mapping of managed pages freezes this pmap,
++ * see SweetGPU.cpp); a submit pushes out the CPU writes to every bo its VM maps (pages written since, by the
++ * pmap's modified bit). The GPU maps bos cached in its L2 (memattr index 0), "uncached" ones non-cacheable (5).
++ * Each queue's ring buffer and the group's sync objects live in the VM above user_va_range, non-cacheable.
++ *
++ * Jobs: each submit entry becomes Panthor's 16-instruction call wrapper in the queue's ring buffer
++ * (panthor_sched.c queue_run_job): MOV32 flush id, FLUSH_CACHE2 clean+invalidate, MOV48 start, MOV32 size,
++ * WAIT, CALL, MOV48 sync object, MOV48 1, WAIT all, SYNC_ADD64 (propagate errors), ERROR_BARRIER.
++ * Groups stay on their CSG slot from create to destroy (8 slots); a VM keeps its address space (7).
++ * Events come from the GPU's interrupts (INTID 544-546) or, failing those, a 5 ms poll.
++ *
++ * Single-user bring-up device: limits are per client, but every client sees the same GPU.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include "../../../bsd/dev/wp210_gpu.h"
++
++extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern "C" boolean_t pmap_is_modified(ppnum_t pn);
++extern "C" void pmap_clear_modify(ppnum_t pn);
++extern "C" boolean_t pmap_valid_page(ppnum_t pn);
++
++/* ------------------------------------------------------------------------------------------- interface */
++
++struct sm_gpu_info {                    /* = struct drm_panthor_gpu_info */
++	uint32_t gpu_id, gpu_rev, csf_id, l2_features, tiler_features, mem_features, mmu_features, thread_features;
++	uint32_t max_threads, thread_max_workgroup_size, thread_max_barrier_size, coherency_features;
++	uint32_t texture_features[4];
++	uint32_t as_present, selected_coherency;
++	uint64_t shader_present, l2_present, tiler_present;
++	uint32_t core_features, pad;
++	uint64_t gpu_features;
++};
++
++struct sm_csif_info {                   /* = struct drm_panthor_csif_info */
++	uint32_t csg_slot_count, cs_slot_count, cs_reg_count, scoreboard_slot_count, unpreserved_cs_reg_count, pad;
++};
++
++struct sm_timestamp_info {              /* = struct drm_panthor_timestamp_info */
++	uint64_t timestamp_frequency, current_timestamp, timestamp_offset;
++};
++
++struct sm_query {
++	struct sm_gpu_info gpu;
++	struct sm_csif_info csif;
++	struct sm_timestamp_info ts;
++};
++
++struct sm_group_create {
++	uint32_t vm_id;
++	uint8_t queue_count, priority, max_compute_cores, max_fragment_cores;
++	uint8_t max_tiler_cores, pad[3];
++	uint64_t compute_core_mask, fragment_core_mask, tiler_core_mask;
++	struct {
++		uint8_t priority, pad[3];
++		uint32_t ringbuf_size;
++	} queues[WP210_MALI_STREAMS];
++};
++
++struct sm_submit_entry {
++	uint32_t queue_index, stream_size;
++	uint64_t stream_addr;
++	uint32_t latest_flush, pad;
++};
++
++struct sm_group_submit {
++	uint32_t group_handle, count;
++	struct sm_submit_entry e[WP210_MALI_STREAMS];
++};
++
++#define SM_STATE_TIMEDOUT       1u      /* = DRM_PANTHOR_GROUP_STATE_* */
++#define SM_STATE_FATAL_FAULT    2u
++#define SM_BIND_READONLY        (1u << 0)
++#define SM_BIND_NOEXEC          (1u << 1)
++#define SM_BIND_UNCACHED        (1u << 2)
++#define SM_BIND_TYPE(f)         ((f) >> 28)
++
++/* ------------------------------------------------------------------------------------------- state */
++
++#define SM_MAX_BOS              16384u
++#define SM_MAX_BO_BYTES         (256ull << 20)
++#define SM_CLIENT_BYTES         (1024ull << 20)
++#define SM_KVA_SIZE             0x40000000ull           /* kernel objects above user_va_range */
++#define SM_DEFAULT_USER_VA      (1ull << 32)
++#define SM_MAX_USER_VA          (1ull << 47)
++#define SM_JOB_BYTES            128u                    /* 16 instructions */
++#define SM_MAX_MAPS             8192u
++#define SM_SYNC_BYTES           16u                     /* struct panthor_syncobj_64b: seqno, status, pad */
++
++/* GPU page table entries (AArch64 4 KiB, as wp210_gpu.c) */
++#define PTE_TABLE               3ull
++#define PTE_PAGE                3ull
++#define PTE_AF                  (1ull << 10)
++#define PTE_RW                  (1ull << 6)
++#define PTE_RO                  (3ull << 6)
++#define PTE_NX                  (1ull << 54)
++#define PTE_PA                  0x000ffffffffff000ull
++
++class SweetMaliUserClient;
++
++struct sm_bo {
++	IOBufferMemoryDescriptor *md;
++	IOMemoryMap *umap;
++	uint64_t *pa;                   /* one per kernel page */
++	uint32_t npages, refs;          /* refs: the handle + each VM mapping */
++	uint64_t size;
++	SweetMaliUserClient *owner;
++};
++
++struct sm_map {
++	uint64_t va, size, bo_off;
++	struct sm_bo *bo;
++};
++
++struct sm_ptchunk {
++	IOBufferMemoryDescriptor *md;
++	uint64_t pa;
++	uint64_t *kva;
++};
++
++struct sm_vm {
++	SweetMaliUserClient *owner;     /* NULL: free */
++	uint64_t user_va, kva_next;
++	uint64_t l0;
++	struct sm_ptchunk *chunks;
++	uint32_t nchunks, capchunks, tables_free;  /* tables_free: unused 4 KiB tables in the last chunk */
++	struct sm_map *maps;
++	uint32_t nmaps, capmaps;
++	bool unusable;
++};
++
++struct sm_kbuf {                        /* kernel memory mapped in a VM */
++	IOBufferMemoryDescriptor *md;
++	uint64_t gva, size;
++	uint8_t *kva;
++};
++
++struct sm_queue {
++	struct sm_kbuf ring;
++	uint64_t insert, submitted;
++};
++
++struct sm_group {
++	SweetMaliUserClient *owner;     /* NULL: free */
++	uint32_t vm, nq, fatal_queues, state;
++	struct sm_queue q[WP210_MALI_STREAMS];
++	struct sm_kbuf sync;
++};
++
++static IOLock *gLock;
++static struct sm_vm gVms[WP210_MALI_AS];         /* index = address space; 0 unused (the MCU's) */
++static struct sm_group gGroups[WP210_MALI_SLOTS];
++static int gSyncEvent;                          /* waiters sleep here, the worker wakes them */
++static bool gWorker;
++static uint32_t gActive;                        /* groups resident */
++
++/* ------------------------------------------------------------------------------------------- service */
++
++class SweetMali : public IOService {
++	OSDeclareDefaultStructors(SweetMali);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetMali, IOService);
++
++static void sm_process_locked(void);
++
++/* interrupts (or the 5 ms poll) -> events -> waiters */
++static void
++sm_worker(void *arg __unused, int wr __unused)
++{
++	for (;;) {
++		IOLockLock(gLock);
++		bool busy = gActive != 0 && wp210_mali_is_up();
++		IOLockUnlock(gLock);
++		if (!busy) {
++			wp210_mali_sleep(&gWorker, 200);
++			continue;
++		}
++		wp210_mali_irq_wait(5);
++		IOLockLock(gLock);
++		sm_process_locked();
++		IOLockUnlock(gLock);
++		wp210_mali_wakeup(&gSyncEvent);
++	}
++}
++
++bool
++SweetMali::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	gLock = IOLockAlloc();
++	if (gLock == NULL) {
++		return false;
++	}
++	if (wp210_mali_thread(sm_worker, NULL) != 0) {
++		IOLog("SWEET GPU: SweetMali: no worker thread\n");
++		return false;
++	}
++	gWorker = true;
++	setProperty(kIOUserClientClassKey, "SweetMaliUserClient");
++	registerService();
++	IOLog("SWEET GPU: SweetMali registered\n");
++	return true;
++}
++
++static uint32_t
++sm_bits(uint64_t m)
++{
++	uint32_t n = 0;
++	for (; m; m &= m - 1) {
++		n++;
++	}
++	return n;
++}
++
++/* ------------------------------------------------------------------------------------------- page tables */
++
++/* Lock held: a zeroed 4 KiB table, its PA (0: no memory) */
++static uint64_t
++sm_pt_new(struct sm_vm *vm)
++{
++	if (vm->tables_free == 0) {
++		if (vm->nchunks == vm->capchunks) {
++			uint32_t cap = vm->capchunks ? vm->capchunks * 2 : 16;
++			struct sm_ptchunk *n = (struct sm_ptchunk *)IOMallocZeroData(cap * sizeof(n[0]));
++			if (n == NULL) {
++				return 0;
++			}
++			if (vm->chunks) {
++				memcpy(n, vm->chunks, vm->nchunks * sizeof(n[0]));
++				IOFreeData(vm->chunks, vm->capchunks * sizeof(n[0]));
++			}
++			vm->chunks = n;
++			vm->capchunks = cap;
++		}
++		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, page_size);
++		if (md == NULL) {
++			return 0;
++		}
++		IOByteCount seg = 0;
++		uint64_t pa = md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++		if (pa == 0 || (pa & PAGE_MASK) || seg < page_size) {
++			md->release();
++			return 0;
++		}
++		bzero(md->getBytesNoCopy(), page_size);
++		flush_dcache64((addr64_t)pa, (unsigned)page_size, TRUE);
++		vm->chunks[vm->nchunks++] = (struct sm_ptchunk){ .md = md, .pa = pa, .kva = (uint64_t *)md->getBytesNoCopy() };
++		vm->tables_free = (uint32_t)(page_size / 4096);
++	}
++	struct sm_ptchunk *c = &vm->chunks[vm->nchunks - 1];
++	uint32_t i = (uint32_t)(page_size / 4096) - vm->tables_free--;
++	return c->pa + i * 4096u;
++}
++
++static uint64_t *
++sm_pt_kva(struct sm_vm *vm, uint64_t pa)
++{
++	for (uint32_t i = 0; i < vm->nchunks; i++) {
++		if (pa - vm->chunks[i].pa < page_size) {
++			return (uint64_t *)((uint8_t *)vm->chunks[i].kva + (pa - vm->chunks[i].pa));
++		}
++	}
++	return NULL;
++}
++
++/* Lock held: the PTE for va (creating tables when create), or NULL */
++static uint64_t *
++sm_pte(struct sm_vm *vm, uint64_t va, bool create)
++{
++	uint64_t *t = sm_pt_kva(vm, vm->l0);
++	for (int level = 0; t != NULL && level < 3; level++) {
++		uint32_t idx = (uint32_t)(va >> (39 - 9 * level)) & 511u;
++		if ((t[idx] & 3ull) != PTE_TABLE) {
++			if (!create) {
++				return NULL;
++			}
++			uint64_t npa = sm_pt_new(vm);
++			if (npa == 0) {
++				return NULL;
++			}
++			t[idx] = npa | PTE_AF | PTE_TABLE;
++			flush_dcache64((addr64_t)(uintptr_t)&t[idx], 8, FALSE);
++		}
++		t = sm_pt_kva(vm, t[idx] & PTE_PA);
++	}
++	return t == NULL ? NULL : &t[(va >> 12) & 511u];
++}
++
++/* Lock held: map [va, va + size) to physical pages pa(i) */
++static int
++sm_map_pages(struct sm_vm *vm, uint64_t va, uint64_t size, uint64_t attr, const uint64_t *pa, uint64_t off)
++{
++	uint64_t *line = NULL;
++	for (uint64_t o = 0; o < size; o += 4096u) {
++		uint64_t b = off + o;
++		uint64_t *pte = sm_pte(vm, va + o, true);
++		if (pte == NULL) {
++			return ENOMEM;
++		}
++		*pte = ((pa[b / page_size] + (b % page_size)) & PTE_PA) | attr | PTE_AF | PTE_PAGE;
++		if (line != NULL && ((uintptr_t)pte & ~63ul) != (uintptr_t)line) {
++			flush_dcache64((addr64_t)(uintptr_t)line, 64, FALSE);
++		}
++		line = (uint64_t *)((uintptr_t)pte & ~63ul);
++	}
++	if (line != NULL) {
++		flush_dcache64((addr64_t)(uintptr_t)line, 64, FALSE);
++	}
++	return 0;
++}
++
++static void
++sm_unmap_pages(struct sm_vm *vm, uint64_t va, uint64_t size)
++{
++	for (uint64_t o = 0; o < size; o += 4096u) {
++		uint64_t *pte = sm_pte(vm, va + o, false);
++		if (pte != NULL && *pte != 0) {
++			*pte = 0;
++			flush_dcache64((addr64_t)(uintptr_t)pte, 8, FALSE);
++		}
++	}
++}
++
++/* ------------------------------------------------------------------------------------------- bos */
++
++static void
++sm_bo_unref(struct sm_bo *b)
++{
++	if (b == NULL || --b->refs != 0) {
++		return;
++	}
++	OSSafeReleaseNULL(b->umap);
++	if (b->pa != NULL) {
++		IOFreeData(b->pa, b->npages * sizeof(uint64_t));
++	}
++	OSSafeReleaseNULL(b->md);
++	IOFreeType(b, struct sm_bo);
++}
++
++/* CPU writes since the last submit to memory, so the GPU reads them (pages the user wrote: modified bit) */
++static void
++sm_bo_flush_written(struct sm_bo *b, uint64_t off, uint64_t size)
++{
++	for (uint64_t p = off / page_size; p < b->npages && p * page_size < off + size; p++) {
++		ppnum_t pn = (ppnum_t)(b->pa[p] >> PAGE_SHIFT);
++		if (!pmap_valid_page(pn)) {
++			flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
++		} else if (pmap_is_modified(pn)) {
++			pmap_clear_modify(pn);
++			flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
++		}
++	}
++}
++
++/* ------------------------------------------------------------------------------------------- VMs */
++
++static int
++sm_vm_add_map(struct sm_vm *vm, uint64_t va, uint64_t size, struct sm_bo *b, uint64_t off)
++{
++	if (vm->nmaps == vm->capmaps) {
++		uint32_t cap = vm->capmaps ? vm->capmaps * 2 : 64;
++		if (cap > SM_MAX_MAPS) {
++			return ENOSPC;
++		}
++		struct sm_map *n = (struct sm_map *)IOMallocZeroData(cap * sizeof(n[0]));
++		if (n == NULL) {
++			return ENOMEM;
++		}
++		if (vm->maps) {
++			memcpy(n, vm->maps, vm->nmaps * sizeof(n[0]));
++			IOFreeData(vm->maps, vm->capmaps * sizeof(n[0]));
++		}
++		vm->maps = n;
++		vm->capmaps = cap;
++	}
++	vm->maps[vm->nmaps++] = (struct sm_map){ .va = va, .size = size, .bo_off = off, .bo = b };
++	b->refs++;
++	return 0;
++}
++
++/* Lock held: drop [va, va + size) (splitting mappings that straddle it); true if anything was mapped there */
++static bool
++sm_vm_unmap_range(struct sm_vm *vm, uint64_t va, uint64_t size)
++{
++	bool any = false;
++	uint64_t end = va + size;
++	for (uint32_t i = 0; i < vm->nmaps;) {
++		struct sm_map m = vm->maps[i];
++		uint64_t mend = m.va + m.size;
++		if (mend <= va || m.va >= end) {
++			i++;
++			continue;
++		}
++		any = true;
++		uint64_t cut0 = MAX(m.va, va), cut1 = MIN(mend, end);
++		sm_unmap_pages(vm, cut0, cut1 - cut0);
++		vm->maps[i] = vm->maps[--vm->nmaps];
++		if (m.va < cut0) {
++			(void)sm_vm_add_map(vm, m.va, cut0 - m.va, m.bo, m.bo_off);
++		}
++		if (cut1 < mend) {
++			(void)sm_vm_add_map(vm, cut1, mend - cut1, m.bo, m.bo_off + (cut1 - m.va));
++		}
++		sm_bo_unref(m.bo);
++	}
++	return any;
++}
++
++static void
++sm_vm_free(uint32_t id)
++{
++	struct sm_vm *vm = &gVms[id];
++	if (vm->owner == NULL) {
++		return;
++	}
++	wp210_mali_as_set(id, 0);
++	for (uint32_t i = 0; i < vm->nmaps; i++) {
++		sm_bo_unref(vm->maps[i].bo);
++	}
++	if (vm->maps) {
++		IOFreeData(vm->maps, vm->capmaps * sizeof(vm->maps[0]));
++	}
++	for (uint32_t i = 0; i < vm->nchunks; i++) {
++		vm->chunks[i].md->release();
++	}
++	if (vm->chunks) {
++		IOFreeData(vm->chunks, vm->capchunks * sizeof(vm->chunks[0]));
++	}
++	bzero(vm, sizeof(*vm));
++}
++
++/* kernel memory, mapped non-cacheable at the VM's next kernel address */
++static int
++sm_kbuf_new(uint32_t vmid, uint64_t size, struct sm_kbuf *k)
++{
++	struct sm_vm *vm = &gVms[vmid];
++	size = round_page_64(size);
++	if (vm->kva_next + size > vm->user_va + SM_KVA_SIZE) {
++		return ENOSPC;
++	}
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
++	    size, page_size);
++	if (md == NULL) {
++		return ENOMEM;
++	}
++	uint32_t npages = (uint32_t)(size / page_size);
++	uint64_t pa[16];
++	if (npages > 16) {
++		md->release();
++		return EINVAL;
++	}
++	bzero(md->getBytesNoCopy(), size);
++	for (uint32_t p = 0; p < npages; p++) {
++		IOByteCount seg = 0;
++		pa[p] = md->getPhysicalSegment((IOByteCount)p * page_size, &seg, kIOMemoryMapperNone);
++		if (pa[p] == 0 || (pa[p] & PAGE_MASK) || seg < page_size) {
++			md->release();
++			return EIO;
++		}
++		flush_dcache64((addr64_t)pa[p], (unsigned)page_size, TRUE);
++	}
++	int error = sm_map_pages(vm, vm->kva_next, size, (5ull << 2) | PTE_RW | PTE_NX, pa, 0);
++	if (error) {
++		sm_unmap_pages(vm, vm->kva_next, size);
++		md->release();
++		return error;
++	}
++	*k = (struct sm_kbuf){ .md = md, .gva = vm->kva_next, .size = size, .kva = (uint8_t *)md->getBytesNoCopy() };
++	vm->kva_next += size;
++	return 0;
++}
++
++static void
++sm_kbuf_free(uint32_t vmid, struct sm_kbuf *k)
++{
++	if (k->md == NULL) {
++		return;
++	}
++	if (gVms[vmid].owner != NULL) {
++		sm_unmap_pages(&gVms[vmid], k->gva, k->size);
++	}
++	k->md->release();
++	bzero(k, sizeof(*k));
++}
++
++/* ------------------------------------------------------------------------------------------- groups */
++
++static uint64_t
++sm_sync_seqno(struct sm_group *g, uint32_t q, uint32_t *status)
++{
++	uint8_t *p = g->sync.kva + q * SM_SYNC_BYTES;
++	flush_dcache64((addr64_t)(uintptr_t)p, SM_SYNC_BYTES, FALSE);
++	if (status != NULL) {
++		*status = *(volatile uint32_t *)(p + 8);
++	}
++	return *(volatile uint64_t *)p;
++}
++
++static void
++sm_group_free(uint32_t slot)
++{
++	struct sm_group *g = &gGroups[slot];
++	if (g->owner == NULL) {
++		return;
++	}
++	(void)wp210_mali_csg_stop(slot);
++	gActive &= ~(1u << slot);
++	for (uint32_t q = 0; q < g->nq; q++) {
++		sm_kbuf_free(g->vm, &g->q[q].ring);
++	}
++	sm_kbuf_free(g->vm, &g->sync);
++	if (gVms[g->vm].owner != NULL) {
++		(void)wp210_mali_as_flush(g->vm);
++	}
++	bzero(g, sizeof(*g));
++}
++
++/* Lock held: apply the GPU's events */
++static void
++sm_process_locked(void)
++{
++	struct wp210_mali_events ev;
++	wp210_mali_process(&ev);
++	for (uint32_t s = 0; s < WP210_MALI_SLOTS; s++) {
++		struct sm_group *g = &gGroups[s];
++		if (g->owner == NULL) {
++			continue;
++		}
++		if (ev.cs_fatal[s]) {
++			g->fatal_queues |= ev.cs_fatal[s];
++			g->state |= SM_STATE_FATAL_FAULT;
++		}
++		if (ev.as_fault & (1u << g->vm)) {
++			gVms[g->vm].unusable = true;
++			g->state |= SM_STATE_FATAL_FAULT;
++			g->fatal_queues |= (1u << g->nq) - 1u;
++		}
++	}
++}
++
++/* ------------------------------------------------------------------------------------------- user client */
++
++class SweetMaliUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetMaliUserClient);
++
++	task_t fTask;
++	struct sm_bo **fBos;
++	uint32_t fBoCap;
++	uint64_t fBoBytes;
++
++	IOReturn up(void);
++	IOReturn query(struct sm_query *out);
++	IOReturn vmCreate(uint64_t va, uint64_t *out);
++	IOReturn vmBind(const uint64_t *in);
++	IOReturn boCreate(uint64_t size, uint64_t flags, uint64_t *out);
++	IOReturn boClose(uint64_t handle);
++	IOReturn boSync(const uint64_t *in);
++	IOReturn groupCreate(const struct sm_group_create *in, uint64_t *out);
++	IOReturn submit(const struct sm_group_submit *in, uint32_t len, uint64_t *out, uint32_t *nout);
++	IOReturn wait(const uint64_t *in, uint64_t *out);
++	struct sm_group *group(uint64_t handle);
++	struct sm_vm *vm(uint64_t id);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
++	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetMaliUserClient, IOUserClient);
++
++bool
++SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	return true;
++}
++
++IOReturn
++SweetMaliUserClient::clientClose(void)
++{
++	IOLockLock(gLock);
++	for (uint32_t s = 0; s < WP210_MALI_SLOTS; s++) {
++		if (gGroups[s].owner == this) {
++			sm_group_free(s);
++		}
++	}
++	for (uint32_t id = 1; id < WP210_MALI_AS; id++) {
++		if (gVms[id].owner == this) {
++			sm_vm_free(id);
++		}
++	}
++	for (uint32_t i = 0; i < fBoCap; i++) {
++		if (fBos[i] != NULL) {
++			fBoBytes -= fBos[i]->size;
++			OSSafeReleaseNULL(fBos[i]->umap);      /* the task's mapping goes with the handle */
++			sm_bo_unref(fBos[i]);
++			fBos[i] = NULL;
++		}
++	}
++	if (fBos != NULL) {
++		IOFreeData(fBos, fBoCap * sizeof(fBos[0]));
++		fBos = NULL;
++		fBoCap = 0;
++	}
++	IOLockUnlock(gLock);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++/* Lock held */
++IOReturn
++SweetMaliUserClient::up(void)
++{
++	int e = wp210_mali_up();
++	return e == 0 ? kIOReturnSuccess : e == ENOENT ? kIOReturnNotFound : kIOReturnNotReady;
++}
++
++IOReturn
++SweetMaliUserClient::query(struct sm_query *q)
++{
++	struct wp210_mali_info i;
++	wp210_mali_info(&i);
++	bzero(q, sizeof(*q));
++#define R(off) i.regs[(off) / 4]
++	q->gpu = (struct sm_gpu_info){
++		.gpu_id = R(0x000), .csf_id = R(0x01c), .l2_features = R(0x004), .tiler_features = R(0x00c),
++		.mem_features = R(0x010), .mmu_features = R(0x014), .thread_features = R(0x0ac), .max_threads = R(0x0a0),
++		.thread_max_workgroup_size = R(0x0a4), .thread_max_barrier_size = R(0x0a8),
++		.coherency_features = i.coherency_features,
++		.texture_features = { R(0x0b0), R(0x0b4), R(0x0b8), R(0x0bc) },
++		.as_present = R(0x018), .selected_coherency = 31,
++		.shader_present = (uint64_t)R(0x104) << 32 | R(0x100), .l2_present = (uint64_t)R(0x124) << 32 | R(0x120),
++		.tiler_present = (uint64_t)R(0x114) << 32 | R(0x110), .core_features = R(0x008),
++	};
++#undef R
++	q->csif = (struct sm_csif_info){ .csg_slot_count = i.groups, .cs_slot_count = i.streams, .cs_reg_count = i.cs_regs,
++		                         .scoreboard_slot_count = i.scoreboards, .unpreserved_cs_reg_count = 4 };
++	q->ts = (struct sm_timestamp_info){ .timestamp_frequency = i.timestamp_hz, .current_timestamp = i.timestamp,
++		                            .timestamp_offset = i.timestamp_offset };
++	return kIOReturnSuccess;
++}
++
++struct sm_vm *
++SweetMaliUserClient::vm(uint64_t id)
++{
++	return id >= 1 && id < WP210_MALI_AS && gVms[id].owner == this ? &gVms[id] : NULL;
++}
++
++struct sm_group *
++SweetMaliUserClient::group(uint64_t handle)
++{
++	return handle >= 1 && handle <= WP210_MALI_SLOTS && gGroups[handle - 1].owner == this ? &gGroups[handle - 1] : NULL;
++}
++
++/* out: vm id, user_va_range */
++IOReturn
++SweetMaliUserClient::vmCreate(uint64_t va, uint64_t *out)
++{
++	va = va ? va : SM_DEFAULT_USER_VA;
++	if ((va & 0xfffffull) || va > SM_MAX_USER_VA) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t id = 1;
++	while (id < WP210_MALI_AS && gVms[id].owner != NULL) {
++		id++;
++	}
++	if (id == WP210_MALI_AS) {
++		return kIOReturnNoResources;
++	}
++	struct sm_vm *v = &gVms[id];
++	bzero(v, sizeof(*v));
++	v->owner = this;
++	v->l0 = sm_pt_new(v);
++	if (v->l0 == 0) {
++		sm_vm_free(id);
++		return kIOReturnNoMemory;
++	}
++	v->user_va = va;
++	v->kva_next = va;
++	wp210_mali_as_set(id, v->l0);
++	out[0] = id;
++	out[1] = va;
++	return kIOReturnSuccess;
++}
++
++/* in: vm id, op flags, bo handle, bo offset, va, size */
++IOReturn
++SweetMaliUserClient::vmBind(const uint64_t *in)
++{
++	struct sm_vm *v = vm(in[0]);
++	uint32_t flags = (uint32_t)in[1];
++	uint64_t off = in[3], va = in[4], size = in[5];
++	if (v == NULL || ((va | size | off) & 0xfffull) || size == 0 || va + size < va || va + size > v->user_va) {
++		return kIOReturnBadArgument;
++	}
++	if (SM_BIND_TYPE(flags) == 1) {
++		if (sm_vm_unmap_range(v, va, size)) {
++			(void)wp210_mali_as_flush((uint32_t)in[0]);
++		}
++		return kIOReturnSuccess;
++	}
++	if (SM_BIND_TYPE(flags) != 0 || v->unusable) {
++		return kIOReturnBadArgument;
++	}
++	struct sm_bo *b = in[2] >= 1 && in[2] <= fBoCap ? fBos[in[2] - 1] : NULL;
++	if (b == NULL || off > b->size || size > b->size - off) {
++		return kIOReturnBadArgument;
++	}
++	bool replaced = sm_vm_unmap_range(v, va, size);
++	uint64_t attr = ((flags & SM_BIND_UNCACHED) ? 5ull : 0ull) << 2 | ((flags & SM_BIND_READONLY) ? PTE_RO : PTE_RW) |
++	    ((flags & SM_BIND_NOEXEC) ? PTE_NX : 0);
++	int e = sm_vm_add_map(v, va, size, b, off);
++	if (e == 0) {
++		e = sm_map_pages(v, va, size, attr, b->pa, off);
++		if (e != 0) {
++			(void)sm_vm_unmap_range(v, va, size);
++		}
++	}
++	if (replaced || e != 0) {
++		(void)wp210_mali_as_flush((uint32_t)in[0]);
++	}
++	return e == 0 ? kIOReturnSuccess : kIOReturnNoMemory;
++}
++
++/* out: handle, size, user address */
++IOReturn
++SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *out)
++{
++	size = round_page_64(size);
++	if (size == 0 || size > SM_MAX_BO_BYTES || fBoBytes + size > SM_CLIENT_BYTES) {
++		return kIOReturnNoMemory;
++	}
++	uint32_t h = 0;
++	while (h < fBoCap && fBos[h] != NULL) {
++		h++;
++	}
++	if (h == fBoCap) {
++		uint32_t cap = fBoCap ? fBoCap * 2 : 256;
++		if (cap > SM_MAX_BOS) {
++			return kIOReturnNoResources;
++		}
++		struct sm_bo **n = (struct sm_bo **)IOMallocZeroData(cap * sizeof(n[0]));
++		if (n == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if (fBos != NULL) {
++			memcpy(n, fBos, fBoCap * sizeof(n[0]));
++			IOFreeData(fBos, fBoCap * sizeof(fBos[0]));
++		}
++		fBos = n;
++		fBoCap = cap;
++	}
++	struct sm_bo *b = IOMallocType(struct sm_bo);
++	if (b == NULL) {
++		return kIOReturnNoMemory;
++	}
++	bzero(b, sizeof(*b));
++	b->refs = 1;
++	b->size = size;
++	b->owner = this;
++	b->md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
++	    size, page_size);
++	b->npages = (uint32_t)(size / page_size);
++	b->pa = b->md ? (uint64_t *)IOMallocData(b->npages * sizeof(uint64_t)) : NULL;
++	bool ok = b->pa != NULL;
++	for (uint32_t p = 0; ok && p < b->npages; p++) {
++		IOByteCount seg = 0;
++		b->pa[p] = b->md->getPhysicalSegment((IOByteCount)p * page_size, &seg, kIOMemoryMapperNone);
++		ok = b->pa[p] != 0 && (b->pa[p] & PAGE_MASK) == 0 && seg >= page_size;
++		if (ok) {
++			/* zeroed through the cached kernel alias: push it out, start the modified-bit tracking clean */
++			if (pmap_valid_page((ppnum_t)(b->pa[p] >> PAGE_SHIFT))) {
++				pmap_clear_modify((ppnum_t)(b->pa[p] >> PAGE_SHIFT));
++			}
++			flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
++		}
++	}
++	b->umap = ok ? b->md->createMappingInTask(fTask, 0, kIOMapAnywhere) : NULL;
++	if (b->umap == NULL) {
++		if (b->pa == NULL) {
++			b->npages = 0;
++		}
++		sm_bo_unref(b);
++		return kIOReturnNoMemory;
++	}
++	fBos[h] = b;
++	fBoBytes += size;
++	out[0] = h + 1;
++	out[1] = size;
++	out[2] = b->umap->getAddress();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetMaliUserClient::boClose(uint64_t handle)
++{
++	if (handle < 1 || handle > fBoCap || fBos[handle - 1] == NULL) {
++		return kIOReturnBadArgument;
++	}
++	struct sm_bo *b = fBos[handle - 1];
++	fBos[handle - 1] = NULL;
++	fBoBytes -= b->size;
++	OSSafeReleaseNULL(b->umap);
++	sm_bo_unref(b);
++	return kIOReturnSuccess;
++}
++
++/* in: handle, offset, size, op */
++IOReturn
++SweetMaliUserClient::boSync(const uint64_t *in)
++{
++	struct sm_bo *b = in[0] >= 1 && in[0] <= fBoCap ? fBos[in[0] - 1] : NULL;
++	if (b == NULL || in[1] > b->size || in[2] > b->size - in[1]) {
++		return kIOReturnBadArgument;
++	}
++	/* by physical page: the lines of every alias go */
++	uint64_t end = in[1] + in[2];
++	for (uint64_t o = in[1] & ~63ull; o < end;) {
++		uint64_t p = o / page_size, n = MIN(end - o, page_size - o % page_size);
++		flush_dcache64((addr64_t)(b->pa[p] + o % page_size), (unsigned)n, TRUE);
++		o += n;
++	}
++	return kIOReturnSuccess;
++}
++
++/* out: group handle */
++IOReturn
++SweetMaliUserClient::groupCreate(const struct sm_group_create *in, uint64_t *out)
++{
++	struct sm_vm *v = vm(in->vm_id);
++	struct wp210_mali_info i;
++	wp210_mali_info(&i);
++	uint64_t shaders = (uint64_t)i.regs[0x104 / 4] << 32 | i.regs[0x100 / 4];
++	uint64_t tilers = (uint64_t)i.regs[0x114 / 4] << 32 | i.regs[0x110 / 4];
++	if (v == NULL || v->unusable || in->queue_count == 0 || in->queue_count > i.streams || in->priority > 3 ||
++	    (in->compute_core_mask & ~shaders) || (in->fragment_core_mask & ~shaders) || (in->tiler_core_mask & ~tilers) ||
++	    in->max_compute_cores > sm_bits(in->compute_core_mask) ||
++	    in->max_fragment_cores > sm_bits(in->fragment_core_mask) ||
++	    in->max_tiler_cores > sm_bits(in->tiler_core_mask)) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t slot = 0;
++	while (slot < WP210_MALI_SLOTS && gGroups[slot].owner != NULL) {
++		slot++;
++	}
++	if (slot == WP210_MALI_SLOTS) {
++		return kIOReturnNoResources;
++	}
++	struct sm_group *g = &gGroups[slot];
++	bzero(g, sizeof(*g));
++	g->vm = in->vm_id;
++	g->nq = in->queue_count;
++	struct wp210_cs_cfg cs[WP210_MALI_STREAMS];
++	int e = sm_kbuf_new(g->vm, page_size, &g->sync);
++	for (uint32_t q = 0; e == 0 && q < g->nq; q++) {
++		uint32_t rs = in->queues[q].ringbuf_size;
++		if (rs < 0x1000u || rs > 0x40000u || (rs & (rs - 1u)) || in->queues[q].priority > 15) {
++			e = EINVAL;
++			break;
++		}
++		e = sm_kbuf_new(g->vm, rs, &g->q[q].ring);
++		cs[q] = (struct wp210_cs_cfg){ .ring_gva = g->q[q].ring.gva, .ring_size = rs, .priority = in->queues[q].priority };
++	}
++	if (e == 0) {
++		static const uint32_t prio[4] = { 4, 8, 12, 15 };
++		g->owner = this;
++		e = wp210_mali_csg_start(slot, g->vm, g->nq, cs, in->compute_core_mask, in->fragment_core_mask,
++		    in->tiler_core_mask, in->max_compute_cores, in->max_fragment_cores, in->max_tiler_cores, prio[in->priority]);
++		if (e != 0) {
++			g->owner = NULL;
++		}
++	}
++	if (e != 0) {
++		for (uint32_t q = 0; q < WP210_MALI_STREAMS; q++) {
++			sm_kbuf_free(g->vm, &g->q[q].ring);
++		}
++		sm_kbuf_free(g->vm, &g->sync);
++		bzero(g, sizeof(*g));
++		return e == EINVAL ? kIOReturnBadArgument : e == ENOMEM ? kIOReturnNoMemory : kIOReturnNotReady;
++	}
++	gActive |= 1u << slot;
++	wp210_mali_wakeup(&gWorker);
++	out[0] = slot + 1;
++	return kIOReturnSuccess;
++}
++
++/* Panthor's queue_run_job instructions for one job */
++static void
++sm_job(uint64_t *ins, uint32_t cs_regs, uint32_t sb, const struct sm_submit_entry *e, uint64_t sync_addr)
++{
++	uint64_t addr_reg = cs_regs - 4u, val_reg = addr_reg + 2u, waitall = (1ull << sb) - 1u;
++	uint32_t n = 0;
++	if (e->stream_size != 0) {
++		ins[n++] = (2ull << 56) | (val_reg << 48) | e->latest_flush;            /* MOV32 rX+2, flush id */
++		ins[n++] = (36ull << 56) | (val_reg << 40) | 0x233;                     /* FLUSH_CACHE2 clean+inv all, signal 0 */
++		ins[n++] = (1ull << 56) | (addr_reg << 48) | (e->stream_addr & 0xffffffffffffull);  /* MOV48 rX, start */
++		ins[n++] = (2ull << 56) | (val_reg << 48) | e->stream_size;             /* MOV32 rX+2, size */
++		ins[n++] = (3ull << 56) | (1ull << 16);                                 /* WAIT slot 0 (the flush) */
++		ins[n++] = (32ull << 56) | (addr_reg << 40) | (val_reg << 32);          /* CALL rX, rX+2 */
++	}
++	ins[n++] = (1ull << 56) | (addr_reg << 48) | (sync_addr & 0xffffffffffffull);   /* MOV48 rX, sync object */
++	ins[n++] = (1ull << 56) | (val_reg << 48) | 1u;                                 /* MOV48 rX+2, 1 */
++	ins[n++] = (3ull << 56) | (waitall << 16);                                      /* WAIT all */
++	ins[n++] = (51ull << 56) | (addr_reg << 40) | (val_reg << 32) | 1u;             /* SYNC_ADD64 system, propagate */
++	ins[n++] = (47ull << 56);                                                       /* ERROR_BARRIER */
++	while (n < SM_JOB_BYTES / 8) {
++		ins[n++] = 0;                                                           /* NOP */
++	}
++}
++
++/* out: per entry, its sequence number */
++IOReturn
++SweetMaliUserClient::submit(const struct sm_group_submit *in, uint32_t len, uint64_t *out, uint32_t *nout)
++{
++	struct sm_group *g = group(in->group_handle);
++	if (g == NULL || in->count == 0 || in->count > WP210_MALI_STREAMS ||
++	    len < offsetof(struct sm_group_submit, e) + in->count * sizeof(in->e[0])) {
++		return kIOReturnBadArgument;
++	}
++	if (g->state || gVms[g->vm].unusable) {
++		return kIOReturnIOError;
++	}
++	for (uint32_t i = 0; i < in->count; i++) {
++		const struct sm_submit_entry *e = &in->e[i];
++		if (e->queue_index >= g->nq || (e->stream_size & 7u) || (e->stream_addr & 63u) ||
++		    (e->stream_size == 0) != (e->stream_addr == 0)) {
++			return kIOReturnBadArgument;
++		}
++	}
++	/* the CPU's writes to anything this VM maps, out to memory */
++	struct sm_vm *v = &gVms[g->vm];
++	for (uint32_t m = 0; m < v->nmaps; m++) {
++		sm_bo_flush_written(v->maps[m].bo, v->maps[m].bo_off, v->maps[m].size);
++	}
++	struct wp210_mali_info info;
++	wp210_mali_info(&info);
++	uint32_t kicked = 0;
++	for (uint32_t i = 0; i < in->count; i++) {
++		const struct sm_submit_entry *e = &in->e[i];
++		struct sm_queue *q = &g->q[e->queue_index];
++		uint32_t rs = (uint32_t)q->ring.size;
++		/* ring space: at most size - 1 job in flight */
++		for (int t = 0; q->insert - wp210_mali_cs_extract((uint32_t)(g - gGroups), e->queue_index) + SM_JOB_BYTES > rs;
++		    t++) {
++			if (t == 2000) {
++				return kIOReturnBusy;
++			}
++			IOLockUnlock(gLock);
++			IOSleep(1);
++			IOLockLock(gLock);
++			if (g->owner != this) {
++				return kIOReturnAborted;
++			}
++		}
++		uint64_t *ins = (uint64_t *)(q->ring.kva + (q->insert % rs));
++		sm_job(ins, info.cs_regs, info.scoreboards, e, g->sync.gva + e->queue_index * SM_SYNC_BYTES);
++		flush_dcache64((addr64_t)(uintptr_t)ins, SM_JOB_BYTES, FALSE);
++		q->insert += SM_JOB_BYTES;
++		out[i] = ++q->submitted;
++		kicked |= 1u << e->queue_index;
++	}
++	for (uint32_t qi = 0; qi < g->nq; qi++) {
++		if (kicked & (1u << qi)) {
++			wp210_mali_cs_kick((uint32_t)(g - gGroups), qi, g->q[qi].insert);
++		}
++	}
++	*nout = in->count;
++	return kIOReturnSuccess;
++}
++
++/* in: group, queue, seqno, timeout ms; out: completed seqno, sync status. Sleeps without the lock. */
++IOReturn
++SweetMaliUserClient::wait(const uint64_t *in, uint64_t *out)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline((uint32_t)MIN(in[3], 60000ull), kMillisecondScale, &deadline);
++	for (;;) {
++		struct sm_group *g = group(in[0]);
++		if (g == NULL || in[1] >= g->nq) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t status = 0;
++		uint64_t done = sm_sync_seqno(g, (uint32_t)in[1], &status);
++		out[0] = done;
++		out[1] = status;
++		if (done >= in[2]) {
++			return kIOReturnSuccess;
++		}
++		if (g->state & SM_STATE_FATAL_FAULT) {
++			return kIOReturnIOError;
++		}
++		if (mach_absolute_time() >= deadline) {
++			return kIOReturnTimeout;
++		}
++		IOLockUnlock(gLock);
++		wp210_mali_sleep(&gSyncEvent, 10);
++		IOLockLock(gLock);
++	}
++}
++
++IOReturn
++SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	static const struct {
++		uint8_t sin, sout;
++	} shape[] = {
++		{ 0, 0 }, { 1, 2 }, { 1, 0 }, { 6, 0 }, { 2, 3 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 0, 8 }, { 1, 2 },
++		{ 4, 2 }, { 4, 0 }, { 2, 2 },
++	};
++	if (selector >= sizeof(shape) / sizeof(shape[0]) || a->scalarInputCount != shape[selector].sin ||
++	    a->scalarOutputCount < shape[selector].sout) {
++		return kIOReturnBadArgument;
++	}
++	const uint64_t *in = a->scalarInput;
++	uint64_t *out = a->scalarOutput;
++	IOLockLock(gLock);
++	IOReturn r = up();
++	if (r != kIOReturnSuccess) {
++		IOLockUnlock(gLock);
++		return r;
++	}
++	switch (selector) {
++	case 0:
++		if (a->structureOutputSize < sizeof(struct sm_query) || a->structureOutput == NULL) {
++			r = kIOReturnBadArgument;
++			break;
++		}
++		r = query((struct sm_query *)a->structureOutput);
++		a->structureOutputSize = sizeof(struct sm_query);
++		break;
++	case 1:
++		r = vmCreate(in[0], out);
++		break;
++	case 2: {
++		struct sm_vm *v = vm(in[0]);
++		bool busy = false;
++		for (uint32_t s = 0; v != NULL && s < WP210_MALI_SLOTS; s++) {
++			busy |= gGroups[s].owner != NULL && gGroups[s].vm == in[0];
++		}
++		r = v == NULL ? kIOReturnBadArgument : busy ? kIOReturnBusy : kIOReturnSuccess;
++		if (r == kIOReturnSuccess) {
++			sm_vm_free((uint32_t)in[0]);
++		}
++		break;
++	}
++	case 3:
++		r = vmBind(in);
++		break;
++	case 4:
++		r = boCreate(in[0], in[1], out);
++		break;
++	case 5:
++		r = boClose(in[0]);
++		break;
++	case 6:
++		r = a->structureInputSize == sizeof(struct sm_group_create) && a->structureInput != NULL ?
++		    groupCreate((const struct sm_group_create *)a->structureInput, out) : kIOReturnBadArgument;
++		break;
++	case 7:
++		r = group(in[0]) != NULL ? (sm_group_free((uint32_t)in[0] - 1), kIOReturnSuccess) : kIOReturnBadArgument;
++		break;
++	case 8: {
++		uint32_t n = 0;
++		r = a->structureInput != NULL && a->structureInputSize >= offsetof(struct sm_group_submit, e) ?
++		    submit((const struct sm_group_submit *)a->structureInput, a->structureInputSize, out, &n) :
++		    kIOReturnBadArgument;
++		a->scalarOutputCount = n;
++		break;
++	}
++	case 9: {
++		struct sm_group *g = group(in[0]);
++		r = g == NULL ? kIOReturnBadArgument : kIOReturnSuccess;
++		if (g != NULL) {
++			out[0] = g->state;
++			out[1] = g->fatal_queues;
++		}
++		break;
++	}
++	case 10:
++		r = wait(in, out);
++		break;
++	case 11:
++		r = boSync(in);
++		break;
++	case 12: {
++		struct sm_group *g = group(in[0]);
++		r = g == NULL || in[1] >= g->nq ? kIOReturnBadArgument : kIOReturnSuccess;
++		if (r == kIOReturnSuccess) {
++			out[0] = sm_sync_seqno(g, (uint32_t)in[1], NULL);
++			out[1] = g->q[in[1]].submitted;
++		}
++		break;
++	}
++	}
++	IOLockUnlock(gLock);
++	return r;
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 5b04f5c..175cd06 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -88,6 +88,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = SweetGPU;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetMali;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetMali;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IONetworkStack;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOResourceMatch' = IOBSD;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 5518e6b..8b1e01e 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitc
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
++iokit/Kernel/arm/SweetMali.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp

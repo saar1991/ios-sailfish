@@ -1,0 +1,23 @@
+name: sweetmali
+
+# wp210: sweetmali-test, user space for the SweetMali GPU service (Mali-G610, xnu 0322).
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/sweetmali/**"
+      - ".github/workflows/sweetmali.yml"
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: bash tools/sweetmali/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweetmali-test
+          path: tools/sweetmali/out/sweetmali-test
+          if-no-files-found: error
