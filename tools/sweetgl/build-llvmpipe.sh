@@ -118,7 +118,10 @@ t = json.loads(subprocess.check_output(["meson", "introspect", sys.argv[1], "--t
 for x in t:
     if x["type"] == "static library":
         for f in x["filename"]:
-            print(os.path.relpath(f, sys.argv[1]))
+            # the glsl/glcpp "standalone" libraries hold the offline compiler stubs of Mesa functions
+            # (_mesa_program_state_flags returning 0, ...): never in the driver
+            if "standalone" not in os.path.basename(f):
+                print(os.path.relpath(f, sys.argv[1]))
 ' "$B" > "$O/static-libs.txt"
 echo "$(wc -l < "$O/static-libs.txt") static libraries"
 LIBS=$(tr '\n' ' ' < "$O/static-libs.txt")
@@ -155,7 +158,14 @@ xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -dynamiclib 
 	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_sw.o" "$O/sweet_panthor.o" "$O/eagl.o" "$O/fastpath.o" "$O/layerdump.o" "$O/sweet_ssh.o" "$O/dispatch.o" \
 	$(for l in $LIBS; do echo "$B/$l"; done) \
 	"$L"/lib/libLLVM*.a \
-	-framework IOKit -framework CoreFoundation -framework IOSurface -framework OpenGLES -framework CoreGraphics -lobjc -lc++ -lz
+	-framework IOKit -framework CoreFoundation -framework IOSurface -framework OpenGLES -framework CoreGraphics -lobjc -lc++ -lz \
+	> "$O/link.log" 2>&1 || { cat "$O/link.log"; exit 1; }
+grep -v "static initializer\|was built for newer" "$O/link.log" || true
+# two definitions of one function: the linker keeps one of them, maybe the wrong one
+if grep -q "duplicate symbol" "$O/link.log"; then
+	echo "duplicate symbols in the dylib link"
+	exit 1
+fi
 # the GPU test program (SGLDRIVER=panfrost unless set; "SGLDRIVER=llvmpipe sweetgl-pan-test -" checks llvmpipe)
 xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -dead_strip \
 	-o "$O/sweetgl-pan-test" "$O/sweetgl-pan-test.o" "$O/sweetgl.o" "$O/sweet_sw.o" "$O/sweet_panthor.o" "$O/eagl.o" \
