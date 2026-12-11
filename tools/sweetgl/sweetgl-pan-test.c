@@ -390,6 +390,7 @@ main(int argc, char **argv)
 {
 	setenv("SWEETGL_STDERR", "1", 1);
 	setenv("SWEET_PANTHOR_DEBUG", "1", 0);
+	setenv("SGLDRIVER", "panfrost", 0);     /* the combined build: the GPU unless asked otherwise */
 	if (argc > 1 && strcmp(argv[1], "-") != 0) {
 		setenv("PAN_MESA_DEBUG", argv[1], 1);
 	}

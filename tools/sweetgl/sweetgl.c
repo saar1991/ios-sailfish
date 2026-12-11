@@ -153,7 +153,7 @@ sweetgl_init(void)
 		}
 #elif defined(SWEETGL_PANFROST)
 		/* wp210: Mesa panfrost on the Mali-G610 through the SweetMali service (sweet_panthor.c) */
-		int fd = sweet_drm_open();
+		int fd = sweet_panthor_open();
 		if (fd >= 0) {
 			driParseOptionInfo(&opt_info, sweetgl_driconf, ARRAY_SIZE(sweetgl_driconf));
 			struct pipe_screen_config cfg = {.options = &opts, .options_info = &opt_info};

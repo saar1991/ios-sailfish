@@ -1662,7 +1662,11 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 	};
 	img.res = img.format != PIPE_FORMAT_NONE ? surf_res_get(&key) : NULL;
 	if (img.res == NULL && img.format != PIPE_FORMAT_NONE &&
+#ifdef SWEETGL_PANFROST
+	    sweet_panthor_import_iosurface(IOSurfaceGetID(s), (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(s),
+#else
 	    sweet_drm_import_iosurface(IOSurfaceGetID(s), (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(s),
+#endif
 	    &handle, &size) == 0) {
 		struct pipe_screen *screen = sweetgl_screen();
 		struct pipe_resource templ = {

@@ -99,7 +99,7 @@ connect_locked(void)
 }
 
 int
-sweet_drm_open(void)
+sweet_panthor_open(void)
 {
 	pthread_mutex_lock(&lock);
 	connect_locked();
@@ -130,6 +130,7 @@ sweet_drm_open(void)
 struct sbo {
 	uint64_t map, size;
 	uint32_t flags;         /* DRM_PANTHOR_BO_* */
+	uint32_t sid;           /* imports: the IOSurface id */
 };
 
 static struct sbo *bos;                 /* index = kernel handle */
@@ -166,12 +167,6 @@ sweet_panthor_bo_map(int fd, uint64_t offset)
 	return p;
 }
 
-void *
-sweet_drm_bo_map(int fd, uint64_t offset)
-{
-	return sweet_panthor_bo_map(fd, offset);
-}
-
 /* the GPU wrote the bo and we waited for it: drop the CPU's (stale) lines before reading */
 void sweet_panthor_bo_gpu_done(int fd, uint32_t handle);
 void
@@ -191,7 +186,7 @@ sweet_panthor_bo_gpu_done(int fd, uint32_t handle)
 /* A bo for an IOSurface's memory (xnu 0327 BO_IMPORT); map: the caller's mapping of the surface (its start page is
  * the bo's CPU mapping). 0 or -errno. */
 int
-sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, uint64_t *size)
+sweet_panthor_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, uint64_t *size)
 {
 	if (conn == 0) {
 		return -ENODEV;
@@ -205,10 +200,36 @@ sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, 
 	}
 	pthread_mutex_lock(&lock);
 	bo_set_locked((uint32_t)out[0], map & ~(uint64_t)vm_page_mask, out[1]);
+	bos[out[0]].sid = surface_id;
 	pthread_mutex_unlock(&lock);
 	*handle = (uint32_t)out[0];
 	*size = out[1];
 	return 0;
+}
+
+/*
+ * The GPU finished writing IOSurface surface_id (EAGL's flush, after glFinish): drop the CPU's cached copies of
+ * its lines, so CPU readers (the kernel's framebuffer copy, by its own mapping) see the GPU's pixels. Clean +
+ * invalidate by physical address reaches every alias.
+ */
+void sweet_panthor_surface_written(uint32_t surface_id);
+void
+sweet_panthor_surface_written(uint32_t surface_id)
+{
+	uint32_t h = 0;
+	uint64_t size = 0;
+	pthread_mutex_lock(&lock);
+	for (uint32_t i = 1; i < nbos && h == 0; i++) {
+		if (bos[i].sid == surface_id && bos[i].size != 0) {
+			h = i;
+			size = bos[i].size;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	if (h != 0) {
+		uint64_t in[4] = { h, 0, size, 1 };
+		(void)sm_call(SM_BO_SYNC, in, 4, NULL, 0);
+	}
 }
 
 /*
@@ -1179,5 +1200,5 @@ drmOpenWithType(const char *name, const char *busid, int type)
 	(void)name;
 	(void)busid;
 	(void)type;
-	return sweet_drm_open();
+	return sweet_panthor_open();
 }

@@ -15,6 +15,8 @@ int sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *hand
 
 /* panfrost build (sweet_panthor.c): an fd standing for a bo's dma-buf, for resource_from_handle (-1 on error) */
 int sweet_panthor_handle_fd(uint32_t handle);
+int sweet_panthor_open(void);
+int sweet_panthor_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, uint64_t *size);
 
 /* printf-style line to the kernel log (writes to /dev/null are teed there). */
 void sweet_drm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
