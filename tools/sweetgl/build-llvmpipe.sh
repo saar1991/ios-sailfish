@@ -101,7 +101,7 @@ if [ ! -f "$B/build.ninja" ]; then
 	(cd "$M" && meson setup "$B" --cross-file "$O/ios-cross.txt" \
 		--buildtype=release -Db_ndebug=true -Ddefault_library=static \
 		-Dplatforms= -Degl=disabled -Dglx=disabled -Dgbm=disabled \
-		-Dgallium-drivers=softpipe,llvmpipe -Dvulkan-drivers= \
+		-Dgallium-drivers=softpipe,llvmpipe,panfrost -Dvulkan-drivers= \
 		-Dllvm=enabled -Dshared-llvm=disabled -Dcpp_rtti=false -Ddraw-use-llvm=true \
 		-Dgles1=disabled -Dgles2=enabled -Dopengl=true \
 		-Dzstd=disabled -Dzlib=enabled -Dexpat=disabled -Dxmlconfig=disabled \
@@ -111,18 +111,31 @@ if [ ! -f "$B/build.ninja" ]; then
 		-Dhtml-docs=disabled -Ddisplay-info=disabled -Dteflon=false)
 fi
 
-LIBS="src/mesa/libmesa.a src/gallium/auxiliary/libgallium.a
-	src/gallium/drivers/softpipe/libsoftpipe.a src/gallium/drivers/llvmpipe/libllvmpipe.a
-	src/compiler/glsl/libglsl.a src/compiler/glsl/glcpp/libglcpp.a src/compiler/nir/libnir.a
-	src/compiler/spirv/libvtn.a src/compiler/libcompiler.a
-	src/mesa/glapi/glapi/libglapi_bridge.a src/mesa/glapi/shared-glapi/libglapi.a
-	src/util/libxmlconfig.a src/util/libmesa_util.a src/util/libmesa_util_simd.a src/util/blake3/libblake3.a
-	src/c11/impl/libmesa_util_c11.a"
-(cd "$B" && ninja $LIBS)
+# every static library of the configuration (with panfrost: its per-arch libraries, genxml, kmod, libpan, ...)
+python3 -I -c '
+import json, os, subprocess, sys
+t = json.loads(subprocess.check_output(["meson", "introspect", sys.argv[1], "--targets"]))
+for x in t:
+    if x["type"] == "static library":
+        for f in x["filename"]:
+            print(os.path.relpath(f, sys.argv[1]))
+' "$B" > "$O/static-libs.txt"
+echo "$(wc -l < "$O/static-libs.txt") static libraries"
+LIBS=$(tr '\n' ' ' < "$O/static-libs.txt")
+set +e
+(cd "$B" && ninja -k 0 $LIBS) > "$O/ninja.log" 2>&1
+NINJA=$?
+set -e
+grep -E "error:|FAILED:|undefined|fatal" "$O/ninja.log" | head -400 > "$O/build-errors.txt" || true
+echo "ninja exit $NINJA; $(grep -c 'FAILED:' "$O/ninja.log" || true) failed edges"
+if [ "$NINJA" -ne 0 ]; then
+	grep -B2 -A12 "FAILED:" "$O/ninja.log" | head -600 || true
+	exit 1
+fi
 nm -g "$B/src/mesa/glapi/glapi/libglapi_bridge.a" > "$O/bridge.nm"
 
 CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0"
-INC="-I$H/include -I$M/include -I$M/src -I$M/src/mesa -I$M/src/mapi -I$M/src/gallium/include
+INC="-I$H/include -I$H/../sweetmali -I$M/include -I$M/src -I$M/src/mesa -I$M/src/mapi -I$M/src/gallium/include
 	-I$M/src/gallium/auxiliary -I$M/src/gallium/drivers -I$M/src/gallium/winsys
 	-I$B/src -I$B/src/mesa -I$B/src/mapi"
 python3 -I -c '
@@ -132,20 +145,31 @@ e = [x for x in cc if x["file"].endswith("state_tracker/st_manager.c")][0]
 print("\n".join(shlex.quote(a) for a in shlex.split(e["command"]) if a.startswith("-D")))
 ' "$B/compile_commands.json" > "$O/mesa-defines.rsp"
 python3 -I "$H/gen-dispatch.py" "$H/ios-dispatch.txt" "$M/include" "$O/bridge.nm" "$O/dispatch.c"
-for f in sweetgl sweet_sw eagl fastpath layerdump sweet_ssh "$O/dispatch"; do
+for f in sweetgl sweet_sw sweet_panthor eagl fastpath layerdump sweet_ssh sweetgl-pan-test "$O/dispatch"; do
 	case $f in /*) src=$f.c ;; *) src=$H/$f.c ;; esac
-	$CC -O2 -Wall -fvisibility=hidden -DSWEETGL_SOFTPIPE -DSWEETGL_LLVMPIPE -DSWEETGL_BUILD_ID="\"$BUILD_ID\"" @"$O/mesa-defines.rsp" $INC -I"$H" -c "$src" -o "$O/$(basename "$f").o"
+	$CC -O2 -Wall -fvisibility=hidden -DSWEETGL_SOFTPIPE -DSWEETGL_LLVMPIPE -DSWEETGL_PANFROST -DSWEETGL_BUILD_ID="\"$BUILD_ID\"" @"$O/mesa-defines.rsp" $INC -I"$H" -c "$src" -o "$O/$(basename "$f").o"
 done
 printf '_sweetgl_init\n_sweetgl_create\n_sweetgl_make_current\n_sweetgl_destroy\n_sweetgl_selftest\n' > "$O/exports.txt"
 xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -dynamiclib -dead_strip \
 	-install_name /usr/lib/sweetgl.dylib -exported_symbols_list "$O/exports.txt" \
-	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_sw.o" "$O/eagl.o" "$O/fastpath.o" "$O/layerdump.o" "$O/sweet_ssh.o" "$O/dispatch.o" \
+	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_sw.o" "$O/sweet_panthor.o" "$O/eagl.o" "$O/fastpath.o" "$O/layerdump.o" "$O/sweet_ssh.o" "$O/dispatch.o" \
 	$(for l in $LIBS; do echo "$B/$l"; done) \
 	"$L"/lib/libLLVM*.a \
 	-framework IOKit -framework CoreFoundation -framework IOSurface -framework OpenGLES -framework CoreGraphics -lobjc -lc++ -lz
+# the GPU test program (SGLDRIVER=panfrost unless set; "SGLDRIVER=llvmpipe sweetgl-pan-test -" checks llvmpipe)
+xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -dead_strip \
+	-o "$O/sweetgl-pan-test" "$O/sweetgl-pan-test.o" "$O/sweetgl.o" "$O/sweet_sw.o" "$O/sweet_panthor.o" "$O/eagl.o" \
+	"$O/fastpath.o" "$O/layerdump.o" "$O/dispatch.o" \
+	$(for l in $LIBS; do echo "$B/$l"; done) \
+	"$L"/lib/libLLVM*.a \
+	-framework IOKit -framework CoreFoundation -framework IOSurface -framework OpenGLES -framework CoreGraphics -lobjc -lc++ -lz
+xcrun -sdk iphoneos strip -x "$O/sweetgl-pan-test"
+codesign -f -s - "$O/sweetgl-pan-test"
 # The installed file must fit the ramdisk's 113246235 bytes: drop the local
 # symbols, keep a copy with them for reading profiles.
 cp "$O/sweetgl.dylib" "$O/sweetgl.unstripped.dylib"
 xcrun -sdk iphoneos strip -x "$O/sweetgl.dylib"
 codesign -f -s - "$O/sweetgl.dylib"
 ls -l "$O/sweetgl.dylib"
+ls -l "$O/sweetgl-pan-test"
+shasum -a 256 "$O/sweetgl.dylib" "$O/sweetgl-pan-test"

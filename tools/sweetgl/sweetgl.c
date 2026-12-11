@@ -33,6 +33,10 @@
 #ifdef SWEETGL_LLVMPIPE
 #include "llvmpipe/lp_public.h"
 #endif
+#ifdef SWEETGL_PANFROST
+#include "panfrost/drm/panfrost_drm_public.h"
+#include "renderonly/renderonly.h"
+#endif
 #else
 #include "freedreno/drm/freedreno_drm_public.h"
 #include "renderonly/renderonly.h"
@@ -47,7 +51,157 @@ static const driOptionDescription sweetgl_driconf[] = {
 #ifndef SWEETGL_SOFTPIPE
 #include "freedreno/driinfo_freedreno.h"
 #endif
+#ifdef SWEETGL_PANFROST
+#include "panfrost/driinfo_panfrost.h"
+#endif
 };
+
+/* 1: the screen is panfrost on the Mali-G610 (eagl.c: GPU paths, no CPU fast paths) */
+int sweetgl_gpu;
+static driOptionCache opt_info, opts;
+
+#ifdef SWEETGL_PANFROST
+/* panfrost links these from renderonly.c (which needs libdrm); without a KMS device they are never called */
+void
+renderonly_scanout_destroy(struct renderonly_scanout *scanout, struct renderonly *ro)
+{
+	(void)scanout;
+	(void)ro;
+}
+
+struct renderonly_scanout *
+renderonly_create_gpu_import_for_resource(struct pipe_resource *rsc, struct renderonly *ro,
+    struct winsys_handle *out_handle)
+{
+	(void)rsc;
+	(void)ro;
+	(void)out_handle;
+	return NULL;
+}
+
+struct renderonly_scanout *
+renderonly_create_kms_dumb_buffer_for_resource(struct pipe_resource *rsc, struct renderonly *ro,
+    struct winsys_handle *out_handle)
+{
+	(void)rsc;
+	(void)ro;
+	(void)out_handle;
+	return NULL;
+}
+
+int sweet_panthor_open(void);
+
+/*
+ * The GPU (panfrost, xnu 0327+ with the firmware in /var/mobile/gpu) when SGLDRIVER=panfrost, or when no
+ * SGLDRIVER is set and /private/var/mobile/gpu/sweetgl-driver starts with "panfrost". Delete the file (or put
+ * anything else in it) and restart backboardd for llvmpipe again.
+ */
+#define SWEETGL_DRIVER_FILE "/private/var/mobile/gpu/sweetgl-driver"
+static bool
+sweetgl_want_gpu(const char *drv)
+{
+	if (drv != NULL) {
+		return strcmp(drv, "panfrost") == 0;
+	}
+	char buf[16] = "";
+	int fd = open(SWEETGL_DRIVER_FILE, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	return n >= 8 && strncmp(buf, "panfrost", 8) == 0;
+}
+
+/*
+ * A guard against a GPU path that takes backboardd down or stops its frames: each GPU start counts in
+ * SWEETGL_TRIES_FILE, and 120 frames (EAGL flushes) at least 20 s after the start clear it
+ * (sweetgl_gpu_frame); after 3 starts that did not get there the GPU is skipped (llvmpipe) until the file is
+ * deleted.
+ */
+#define SWEETGL_TRIES_FILE "/private/var/mobile/gpu/sweetgl-gpu-tries"
+static uint64_t gpu_start;
+
+void sweetgl_gpu_frame(void);
+void
+sweetgl_gpu_frame(void)
+{
+	static unsigned frames;
+	static int cleared;
+	if (cleared || ++frames < 120) {
+		return;
+	}
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	if ((mach_absolute_time() - gpu_start) * tb.numer / tb.denom < 20000000000ull) {
+		return;
+	}
+	cleared = 1;
+	int fd = open(SWEETGL_TRIES_FILE, O_WRONLY | O_TRUNC | O_CLOEXEC);
+	if (fd >= 0) {
+		(void)write(fd, "0\n", 2);
+		close(fd);
+	}
+	sweet_drm_log("sweetgl: panfrost: %u frames, running fine: failed-start count cleared", frames);
+}
+
+static bool
+sweetgl_tries_ok(void)
+{
+	if (strncmp(getprogname(), "sweetgl-", 8) == 0) {
+		return true;    /* test programs */
+	}
+	char buf[16] = "";
+	int tries = 0;
+	int fd = open(SWEETGL_TRIES_FILE, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		tries = n > 0 ? atoi(buf) : 0;
+	}
+	if (tries >= 3) {
+		sweet_drm_log("sweetgl: panfrost skipped: %d starts in a row did not reach 120 frames (delete %s to retry)",
+		    tries, SWEETGL_TRIES_FILE);
+		return false;
+	}
+	fd = open(SWEETGL_TRIES_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd >= 0) {
+		snprintf(buf, sizeof(buf), "%d\n", tries + 1);
+		(void)write(fd, buf, strlen(buf));
+		close(fd);
+	}
+	gpu_start = mach_absolute_time();
+	sweet_drm_log("sweetgl: panfrost start %d of 3 (cleared after 120 frames and 20 s)", tries + 1);
+	return true;
+}
+
+static struct pipe_screen *
+sweetgl_panfrost_screen(void)
+{
+	if (!sweetgl_tries_ok()) {
+		return NULL;
+	}
+	int fd = sweet_panthor_open();
+	if (fd < 0) {
+		sweet_drm_log("sweetgl: panfrost: no SweetMali service (kernel 0327+, firmware?)");
+		return NULL;
+	}
+	/*
+	 * nofp16: CA's shaders count on Apple's mediump/lowp being enough for texture coordinates and corner
+	 * shapes; fp16 is not (seen with freedreno: App Library pod corners, the wallpaper "+").
+	 */
+	setenv("PAN_MESA_DEBUG", "nofp16", 0);
+	struct pipe_screen_config cfg = {.options = &opts, .options_info = &opt_info};
+	struct pipe_screen *screen = panfrost_drm_screen_create(fd, &cfg);
+	if (screen == NULL) {
+		sweet_drm_log("sweetgl: panfrost screen creation failed");
+		close(fd);
+	}
+	return screen;
+}
+#endif
 
 #ifndef SWEETGL_SOFTPIPE
 /* freedreno calls these only with a renderonly device (KMS scanout); we pass none */
@@ -84,7 +238,6 @@ sweetgl_get_param(struct pipe_frontend_screen *fscreen, enum st_manager_param pa
 
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct pipe_frontend_screen *fscreen;
-static driOptionCache opt_info, opts;
 
 void
 sweet_drm_log(const char *fmt, ...)
@@ -106,6 +259,14 @@ sweet_drm_log(const char *fmt, ...)
 	}
 	line[n++] = '\n';
 	(void)write(fd, line, n);
+	static int to_stderr = -1;
+	if (to_stderr < 0) {
+		const char *e = getenv("SWEETGL_STDERR");
+		to_stderr = e != NULL && e[0] == '1';
+	}
+	if (to_stderr) {
+		(void)write(2, line, n);
+	}
 }
 
 #ifdef SWEETGL_LLVMPIPE
@@ -186,7 +347,18 @@ sweetgl_init(void)
 		 */
 		const char *drv = getenv("SGLDRIVER");
 		sweetgl_cache_setup();
+#ifdef SWEETGL_PANFROST
+		if (sweetgl_want_gpu(drv)) {
+			sscreen = sweetgl_panfrost_screen();
+			sweetgl_gpu = sscreen != NULL;
+			if (sscreen == NULL) {
+				sweet_drm_log("sweetgl: panfrost failed, llvmpipe instead");
+			}
+		}
+		if (sscreen == NULL && (drv == NULL || strcmp(drv, "softpipe") != 0)) {
+#else
 		if (drv == NULL || strcmp(drv, "softpipe") != 0) {
+#endif
 			sscreen = llvmpipe_create_screen(sweet_sw_winsys_create());
 			if (sscreen == NULL) {
 				sweet_drm_log("sweetgl: llvmpipe screen creation failed, trying softpipe");
@@ -431,6 +603,9 @@ void sweetgl_vibrant_fill_install(void);
 __attribute__((constructor)) static void
 sweetgl_load(void)
 {
+	if (strncmp(getprogname(), "sweetgl-", 8) == 0) {
+		return;                 /* test programs (sweetgl-pan-test) drive it themselves */
+	}
 	if (strcmp(getprogname(), "SpringBoard") == 0) {
 		sweetgl_vibrant_fill_install();
 		const char *d = getenv("SWEETGL_LAYERDUMP");

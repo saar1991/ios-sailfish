@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/vm_page_size.h>
 #include <mach/mach_time.h>
@@ -41,6 +42,13 @@
 #include "fastpath.h"
 #include "sweet_drm.h"
 #include "sweetgl.h"
+
+/* sweetgl.c: 1 when the screen is panfrost on the Mali-G610 (sweet_panthor.c), else llvmpipe/softpipe */
+extern int sweetgl_gpu;
+void sweetgl_gpu_frame(void);
+int sweet_panthor_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, uint64_t *size);
+int sweet_panthor_handle_fd(uint32_t handle);
+void sweet_panthor_surface_written(uint32_t surface_id);
 
 /* not in the GL bridge (ES-only): Mesa's implementation */
 void _mesa_EGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image);
@@ -711,6 +719,9 @@ static int
 fbfetch_same_scene(void)
 {
 #ifdef SWEETGL_LLVMPIPE
+	if (sweetgl_gpu) {
+		return 0;       /* panfrost: flush and barrier, as for softpipe */
+	}
 	static int on = -1;
 	if (on < 0) {
 		const char *e = getenv("SGLFBSAME"), *d = getenv("GALLIUM_DRIVER");
@@ -1995,6 +2006,9 @@ fast_draw(GLint prog, GLenum mode, GLsizei count, int elements, GLenum itype, co
 {
 	int kind = prog > 0 && prog < PROG_MAX ? prog_kind[prog] : 0, idx[6 * FAST_RECTS], nrect;
 	fst.draws++;
+	if (sweetgl_gpu) {
+		return 0;       /* the GPU draws everything: no CPU fast paths, no llvmpipe rasterizer offers */
+	}
 	if (kind == 0 || (FAST_LP_ONLY(kind) && fast_mode != 0)) {
 		return fast_no(NO_KIND);
 	}
@@ -2775,10 +2789,63 @@ fs_end(uint64_t finish_abs, uint64_t now)
 	fs_start = now;
 }
 
+/*
+ * GPU: the IOSurfaces drawn into since the last flush. The kernel copies the displayed one to the panel with
+ * the CPU, through its own cached mapping: after glFinish their lines are dropped from the CPU caches
+ * (sweet_panthor_surface_written) so the copy reads the GPU's pixels.
+ */
+#define FB_MAX 4096
+static GLuint fb_color_tex[FB_MAX];     /* framebuffer -> texture at COLOR_ATTACHMENT0 */
+static uint32_t rt_dirty[8];
+static int rt_ndirty, rt_overflow;
+
+static void
+rt_mark(void)
+{
+	if (!sweetgl_gpu || fs_cur_fb == 0 || fs_cur_fb >= FB_MAX) {
+		return;
+	}
+	GLuint tex = fb_color_tex[fs_cur_fb];
+	uint32_t sid = tex > 0 && tex < TEXSZ_MAX ? tex_sid[tex] : 0;
+	if (sid == 0) {
+		return;
+	}
+	for (int i = 0; i < rt_ndirty; i++) {
+		if (rt_dirty[i] == sid) {
+			return;
+		}
+	}
+	if (rt_ndirty < 8) {
+		rt_dirty[rt_ndirty++] = sid;
+	} else {
+		rt_overflow++;
+	}
+}
+
+static void
+rt_written(void)
+{
+	if (!sweetgl_gpu) {
+		return;
+	}
+	for (int i = 0; i < rt_ndirty; i++) {
+		sweet_panthor_surface_written(rt_dirty[i]);
+	}
+	if (rt_overflow > 0) {
+		static int logged;
+		if (logged++ < 5) {
+			sweet_drm_log("sweetgl: more than 8 IOSurfaces drawn between flushes (%d not invalidated)", rt_overflow);
+		}
+	}
+	rt_ndirty = 0;
+	rt_overflow = 0;
+}
+
 void
 sgl_DrawArrays(void *rctx, GLenum mode, GLint first, GLsizei count)
 {
 	SGL_CUR(rctx);
+	rt_mark();
 	draw_prep(mode, count);
 	uint64_t t0 = mach_absolute_time();
 	GLint prog = 0;
@@ -2812,6 +2879,7 @@ void
 sgl_DrawElements(void *rctx, GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
 	SGL_CUR(rctx);
+	rt_mark();
 	draw_prep(mode, count);
 	uint64_t t0 = mach_absolute_time();
 	GLint prog = 0;
@@ -2892,6 +2960,9 @@ sgl_FramebufferTexture2DEXT(void *rctx, GLenum target, GLenum attachment, GLenum
 	GLint fb = 0;
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
 	TRACE("FramebufferTexture2D fb %d attachment %#x tex %u", fb, attachment, texture);
+	if (attachment == GL_COLOR_ATTACHMENT0 && fb > 0 && fb < FB_MAX) {
+		fb_color_tex[fb] = texture;
+	}
 	glFramebufferTexture2D(target, attachment, textarget == 0x84F5 ? GL_TEXTURE_2D : textarget, texture, level);
 	SGL_POST(677);
 }
@@ -2912,6 +2983,7 @@ void
 sgl_Clear(void *rctx, GLbitfield mask)
 {
 	SGL_CUR(rctx);
+	rt_mark();
 	glClear(mask);
 	fs.clears++;
 	if (fs_in_window() && fs_nrec < FS_DRAWS) {
@@ -3126,6 +3198,10 @@ sgl_Flush(void *rctx)
 	SGL_CUR(rctx);
 	uint64_t t0 = mach_absolute_time();
 	glFinish();
+	rt_written();
+	if (sweetgl_gpu) {
+		sweetgl_gpu_frame();
+	}
 	uint64_t t1 = mach_absolute_time();
 	flush_stats(t0, t1);
 	frame_timeline(t0, t1);
@@ -3139,6 +3215,7 @@ sgl_FinishObjectAPPLE(void *rctx, GLenum object, GLint name)
 	(void)name;
 	SGL_CUR(rctx);
 	glFinish();
+	rt_written();
 }
 
 GLboolean
@@ -3148,6 +3225,7 @@ sgl_TestObjectAPPLE(void *rctx, GLenum object, GLuint name)
 	(void)name;
 	SGL_CUR(rctx);
 	glFinish();
+	rt_written();
 	return GL_TRUE;
 }
 
@@ -3516,8 +3594,8 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 	};
 	img.res = img.format != PIPE_FORMAT_NONE ? surf_res_get(&key) : NULL;
 	if (img.res == NULL && img.format != PIPE_FORMAT_NONE &&
-	    sweet_drm_import_iosurface(IOSurfaceGetID(s), (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(s),
-	    &handle, &size) == 0) {
+	    (sweetgl_gpu ? sweet_panthor_import_iosurface : sweet_drm_import_iosurface)(IOSurfaceGetID(s),
+	    (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(s), &handle, &size) == 0) {
 		struct pipe_screen *screen = sweetgl_screen();
 		struct pipe_resource templ = {
 			.target = PIPE_TEXTURE_2D,
@@ -3528,9 +3606,12 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 			.array_size = 1,
 			.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED,
 		};
+		/* panfrost imports fds only: sweet_panthor's stand-in for a dma-buf of the bo (Mesa takes the handle;
+		 * the fd is ours to close) */
+		int prime_fd = sweetgl_gpu ? sweet_panthor_handle_fd(handle) : -1;
 		struct winsys_handle wh = {
-			.type = WINSYS_HANDLE_TYPE_KMS,
-			.handle = handle,
+			.type = sweetgl_gpu ? WINSYS_HANDLE_TYPE_FD : WINSYS_HANDLE_TYPE_KMS,
+			.handle = sweetgl_gpu ? (unsigned)prime_fd : handle,
 			.stride = (unsigned)pitch,
 			/* client-memory surfaces start inside their first page (kernel 0157) */
 			.offset = (unsigned)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, plane) & vm_page_mask),
@@ -3540,6 +3621,9 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		/* takes over the handle: closed with the resource, or now on failure */
 		step = "mesa layout";
 		img.res = screen->resource_from_handle(screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+		if (prime_fd >= 0) {
+			close(prime_fd);
+		}
 		surf_res_put(&key, img.res);
 	}
 	if (img.res == NULL) {
@@ -3568,6 +3652,14 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		    IOSurfaceGetID(s), w, h, pitch, e);
 	}
 	return e == GL_NO_ERROR;
+}
+
+/* sweetgl-pan-test: an IOSurface as the storage of the texture bound to target, the way attachImage does it */
+bool sgl_test_bind_iosurface(IOSurfaceRef s, GLenum target);
+bool
+sgl_test_bind_iosurface(IOSurfaceRef s, GLenum target)
+{
+	return bind_surface(s, target, 0, 0, 0, "test");
 }
 
 /* ---- EAGLContext ---- */
