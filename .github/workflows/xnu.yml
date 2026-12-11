@@ -98,11 +98,17 @@ jobs:
               { curl -fsSL --retry 3 https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz -o bash.tgz ||
                 curl -fsSL --retry 3 https://ftpmirror.gnu.org/bash/bash-5.2.37.tar.gz -o bash.tgz; } &&
               tar xzf bash.tgz && cd bash-5.2.37 &&
+              CFLAGS="-O2 -Wno-implicit-function-declaration -Wno-incompatible-function-pointer-types" \
               ./configure -q --prefix="$HOME/bash5" --without-bash-malloc --disable-nls &&
-              make -s -j"$(sysctl -n hw.ncpu)" && make -s install )
+              make -s -j"$(sysctl -n hw.ncpu)" && make -s install ) || rm -rf "$HOME/bash5"
           fi
-          echo "$HOME/bash5/bin" >> "$GITHUB_PATH"
-          "$HOME/bash5/bin/bash" --version | head -1
+          if [ -x "$HOME/bash5/bin/bash" ]; then
+            echo "$HOME/bash5/bin" >> "$GITHUB_PATH"
+            "$HOME/bash5/bin/bash" --version | head -1
+          else
+            echo "bash 5 from source failed: Homebrew's (slow)"
+            brew list --versions bash >/dev/null 2>&1 || brew install bash
+          fi
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
