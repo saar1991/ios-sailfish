@@ -2796,7 +2796,8 @@ fs_end(uint64_t finish_abs, uint64_t now)
  */
 #define FB_MAX 4096
 static GLuint fb_color_tex[FB_MAX];     /* framebuffer -> texture at COLOR_ATTACHMENT0 */
-static uint32_t rt_dirty[8];
+#define RT_MAX 64
+static uint32_t rt_dirty[RT_MAX];
 static int rt_ndirty, rt_overflow;
 
 static void
@@ -2815,7 +2816,7 @@ rt_mark(void)
 			return;
 		}
 	}
-	if (rt_ndirty < 8) {
+	if (rt_ndirty < RT_MAX) {
 		rt_dirty[rt_ndirty++] = sid;
 	} else {
 		rt_overflow++;
@@ -2834,7 +2835,8 @@ rt_written(void)
 	if (rt_overflow > 0) {
 		static int logged;
 		if (logged++ < 5) {
-			sweet_drm_log("sweetgl: more than 8 IOSurfaces drawn between flushes (%d not invalidated)", rt_overflow);
+			sweet_drm_log("sweetgl: more than %d IOSurfaces drawn between flushes (%d not invalidated)", RT_MAX,
+			    rt_overflow);
 		}
 	}
 	rt_ndirty = 0;
@@ -3647,9 +3649,24 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		    why, IOSurfaceGetID(s), FCC(fourcc),
 		    w, h, pitch, format, type, img.format, tex, c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0, e);
 	}
-	if (e != GL_NO_ERROR && logged++ < 50) {
-		sweet_drm_log("sweetgl: %s: surface %u %zux%zu pitch %zu: EGLImageTargetTexture2D error %#x", why,
-		    IOSurfaceGetID(s), w, h, pitch, e);
+	if (e != GL_NO_ERROR) {
+		/*
+		 * On panfrost some formats cannot back a texture (first GPU boot: three 2-byte-per-pixel surfaces,
+		 * 0x502 "format not supported"): copy the pixels into the texture instead, as for unaligned rows.
+		 */
+		GLenum uf = 0, ut = 0;
+		if (sweetgl_gpu && !multi) {
+			upload_format(fourcc, IOSurfaceGetBytesPerElement(s), &uf, &ut);
+		}
+		if (logged++ < 50) {
+			sweet_drm_log("sweetgl: %s: surface %u %c%c%c%c bpe %zu %zux%zu pitch %zu pipe format %d: "
+			    "EGLImageTargetTexture2D error %#x%s", why, IOSurfaceGetID(s), FCC(fourcc),
+			    IOSurfaceGetBytesPerElementOfPlane(s, plane), w, h, pitch, (int)img.format, e,
+			    uf != 0 ? ": copied instead" : "");
+		}
+		if (uf != 0) {
+			return copy_surface(s, target, uf, ut, w, h, pitch, why);
+		}
 	}
 	return e == GL_NO_ERROR;
 }
