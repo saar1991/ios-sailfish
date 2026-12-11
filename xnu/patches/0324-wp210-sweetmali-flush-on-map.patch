@@ -1,0 +1,45 @@
+From fb5294c183fd29af77226436d70dd8e5ea54f977 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 12:58:35 +0200
+Subject: [PATCH] wp210 GPU: SweetMali flushes the GPU MMU after every new
+ mapping
+
+A compute shader's write to a bo bound just before the submit took a
+level-3 translation fault (AS1 status 0x10003c3 at the bo's address): the
+GPU's MMU/L2 still held the empty page-table entries. Flush (LOCK +
+FLUSH_MEM) after every VM_BIND map and every kernel buffer (rings, sync
+objects, heap context and chunks, including chunks added on TILER_OOM).
+---
+ iokit/Kernel/arm/SweetMali.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 57c8fc6..815a362 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -536,6 +536,8 @@ sm_kbuf_new_attr(uint32_t vmid, uint64_t size, struct sm_kbuf *k, bool cached)
+ 		md->release();
+ 		return error;
+ 	}
++	/* the GPU's MMU and L2 may hold the old (empty) page-table entries: flush before it can use the new ones */
++	(void)wp210_mali_as_flush(vmid);
+ 	*k = (struct sm_kbuf){ .md = md, .gva = vm->kva_next, .size = size, .kva = (uint8_t *)md->getBytesNoCopy() };
+ 	vm->kva_next += size;
+ 	return 0;
+@@ -869,9 +871,10 @@ SweetMaliUserClient::vmBind(const uint64_t *in)
+ 			(void)sm_vm_unmap_range(v, va, size);
+ 		}
+ 	}
+-	if (replaced || e != 0) {
+-		(void)wp210_mali_as_flush((uint32_t)in[0]);
+-	}
++	/* always: a new mapping too, since the GPU's MMU and L2 may still hold the empty entries it replaced (as
++	 * Panthor's panthor_vm_map_pages and kbase_mmu_insert_pages flush) */
++	(void)replaced;
++	(void)wp210_mali_as_flush((uint32_t)in[0]);
+ 	return e == 0 ? kIOReturnSuccess : kIOReturnNoMemory;
+ }
+ 
+-- 
+2.43.0
+
