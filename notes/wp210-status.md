@@ -2426,3 +2426,16 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     1. Flash, reboot.
     2. Copy sweetmali-test to /var/mobile (rm first) and run it; then run `sweetmali-test fault`.
     3. Collect the sweetlog.
+- **0322 test (2026-12-11 08:49, sweetlog-gpu11.bin + sweetmali-test output): THE SWEETMALI SERVICE WORKS (stage 3a done).**
+  - **Service start:** on the first QUERY, 5.8 ms (POWER_ON, firmware, boot 57 us, global config 28 us, ping 14 us). A later QUERY takes 110 us.
+  - **What the GPU reports:** GPU_ID 0xa8670004, CSF_ID 0x40a0412, shaders 0x130013, MMU_FEATURES 0x2830, 2048 threads. CSIF: 8 groups, 8 streams, 96 registers, 8 scoreboards. Timestamp at 13 MHz.
+  - **Setup:** VM 1 = AS1 (user range 4 GiB). The bo is mapped at 0x102e18000 in the test. The group started on slot 0 in 24 us (group create in 187 us).
+  - **Store job:** 221 us submit-to-done, result correct.
+  - **1000 jobs:** average **139 us** submit-to-done (worst 1454 us on the first run, 187 us on the second), so **the GPU interrupts (INTID 544-546) work**; the 5 ms poll would give milliseconds.
+  - **SYNC_ADD32 +5:** correct.
+  - **Fault test:** store to unmapped 0x7000000. The log shows "AS1 PAGE FAULT status 0x7cc003c2 (exception 0xc2 = translation fault, access 3 = write) at 0x7000000", AS1 set unmapped, then CS_FATAL 0x10148 (exception 0x48 CS_BUS_FAULT). WAIT returned kIOReturnIOError after 151 us (outputs are not copied on an error return, hence "completed 0"). Group state FATAL_FAULT, fatal queues 0x1. TERMINATE was acknowledged after 46 us; VM destroyed. **No hang.**
+  - Cleanup took 326-422 us. The service stopped and restarted cleanly between the runs.
+- **Next: stage 3b**, Mesa panfrost (v10 CSF) for iOS:
+  1. a sweet_drm-style libdrm/panthor shim over SweetMali;
+  2. a Mesa build in CI (tools/sweetgl);
+  3. a GLES test.
