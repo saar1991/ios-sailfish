@@ -1,0 +1,131 @@
+From 85233f55a439f818e0a2e3bc6a701fbaebd96489 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 00:42:02 +0200
+Subject: [PATCH] wp210 GPU: AS commands only when the AS takes them (the lost
+ FLUSH_MEM that stalled a queue); fresh queue state
+
+wp210_mali_as_flush wrote AS_COMMAND LOCK and, right after it,
+FLUSH_MEM. LOCK drains the address space's transactions, which takes a
+while when the GPU is busy in it; a command written while AS_STATUS.ACTIVE
+is set is not taken. The FLUSH_MEM (which also unlocks) was lost, the whole
+VA range stayed locked, and every access of the AS stalled for good: the
+queue never fetched its next job from the ring, without a fault.
+CoreAnimation on the GPU hit it in its first frames (a VM_BIND while the
+previous job was still running): sweetlog-gl2 shows jobs 13-14 in the ring
+(INSERT 0x700) and EXTRACT stuck at job 12's end (0x600).
+
+As panthor's mmu_hw_do_operation_locked (write_cmd/wait_ready): wait for
+AS_STATUS.ACTIVE to clear before LOCK, before FLUSH_MEM and after it (and
+before UPDATE in wp210_mali_as_set). A flush that takes 2 ms or more, or
+fails, is logged.
+
+QUEUE_STATE asks the firmware for a CSG STATUS_UPDATE first, so CMD_PTR,
+STATUS_WAIT and the rest are current rather than the last update's.
+---
+ bsd/dev/wp210_gpu.c | 63 ++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 51 insertions(+), 12 deletions(-)
+
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+index 150bd67..de831e6 100644
+--- a/bsd/dev/wp210_gpu.c
++++ b/bsd/dev/wp210_gpu.c
+@@ -1582,6 +1582,30 @@ wp210_mali_info(struct wp210_mali_info *info)
+ 	info->timestamp_hz = f;
+ }
+ 
++/* panthor wait_ready: AS_STATUS.ACTIVE (bit 0) clear, i.e. the previous AS command done; up to 10 ms */
++static int
++gu_as_ready(uint32_t as, const char *before)
++{
++	int us = 0;
++	uint32_t v = gu_mali_wait(GU_AS(as) + AS_STATUS, 1u, 0, 10, &us);
++	if (v & 1u) {
++		printf("SWEET GPU: AS%u still busy before %s (AS_STATUS %#x after 10 ms)\n", as, before, v);
++		return ETIMEDOUT;
++	}
++	return 0;
++}
++
++/* panthor write_cmd: a command only when the AS takes one */
++static int
++gu_as_cmd(uint32_t as, uint32_t cmd, const char *what)
++{
++	int error = gu_as_ready(as, what);
++	if (error == 0) {
++		gu_wr(gu_mali, GU_AS(as) + AS_COMMAND, cmd);
++	}
++	return error;
++}
++
+ void
+ wp210_mali_as_set(uint32_t as, uint64_t l0)
+ {
+@@ -1595,31 +1619,40 @@ wp210_mali_as_set(uint32_t as, uint64_t l0)
+ 	gu_wr(gu_mali, GU_AS(as) + AS_TRANSTAB_HI, (uint32_t)(l0 >> 32));
+ 	gu_wr(gu_mali, GU_AS(as) + AS_MEMATTR_LO, (uint32_t)GU_MEMATTR);
+ 	gu_wr(gu_mali, GU_AS(as) + AS_MEMATTR_HI, (uint32_t)(GU_MEMATTR >> 32));
+-	gu_wr(gu_mali, GU_AS(as) + AS_COMMAND, AS_CMD_UPDATE);
++	(void)gu_as_cmd(as, AS_CMD_UPDATE, "UPDATE");
+ 	int us = 0;
+ 	uint32_t v = gu_mali_wait(GU_AS(as) + AS_STATUS, 1u, 0, 10, &us);
+ 	printf("SWEET GPU: AS%u %s %#llx: AS_STATUS %#x after %d us\n", as, l0 ? "TRANSTAB" : "unmapped",
+ 	    (unsigned long long)l0, v, us);
+ }
+ 
+-/* after page table changes: lock the whole VA range, flush the GPU's caches and TLB for it (kbase FLUSH_MEM) */
++/* after page table changes: lock the whole VA range, flush the GPU's caches and TLB for it (kbase FLUSH_MEM).
++ * Panthor's mmu_hw_do_operation_locked: each command only once the AS has finished the previous one (write_cmd
++ * waits for AS_STATUS.ACTIVE 0), and the flush waited for. LOCK takes a while when the GPU is busy in this AS (it
++ * drains the AS's transactions); a FLUSH_MEM written meanwhile was lost, the region stayed locked, and every access
++ * of the AS (the queue's ring included) stalled for good: no fault, a queue that never takes its next job. */
+ int
+ wp210_mali_as_flush(uint32_t as)
+ {
+ 	if (!gu_up || as == 0 || as >= WP210_MALI_AS) {
+ 		return ENXIO;
+ 	}
+-	gu_wr(gu_mali, GU_AS(as) + AS_LOCKADDR_LO, 47u);  /* base 0, 2^48 bytes */
+-	gu_wr(gu_mali, GU_AS(as) + AS_LOCKADDR_HI, 0);
+-	gu_wr(gu_mali, GU_AS(as) + AS_COMMAND, AS_CMD_LOCK);
+-	gu_wr(gu_mali, GU_AS(as) + AS_COMMAND, AS_CMD_FLUSH_MEM);
+-	int us = 0;
+-	uint32_t v = gu_mali_wait(GU_AS(as) + AS_STATUS, 1u, 0, 10, &us);
+-	if (v & 1u) {
+-		printf("SWEET GPU: AS%u flush: still active after 10 ms\n", as);
+-		return ETIMEDOUT;
++	uint64_t t0 = mach_absolute_time();
++	int error = gu_as_ready(as, "LOCK");
++	if (error == 0) {
++		gu_wr(gu_mali, GU_AS(as) + AS_LOCKADDR_LO, 47u);  /* base 0, 2^48 bytes */
++		gu_wr(gu_mali, GU_AS(as) + AS_LOCKADDR_HI, 0);
++		gu_wr(gu_mali, GU_AS(as) + AS_COMMAND, AS_CMD_LOCK);
++		error = gu_as_cmd(as, AS_CMD_FLUSH_MEM, "FLUSH_MEM");
+ 	}
+-	return 0;
++	if (error == 0) {
++		error = gu_as_ready(as, "the end of FLUSH_MEM");
++	}
++	uint64_t us = gu_now_us(t0);
++	if (us >= 2000 || error) {
++		printf("SWEET GPU: AS%u flush: %s after %llu us\n", as, error ? "FAILED" : "done", (unsigned long long)us);
++	}
++	return error;
+ }
+ 
+ static vm_offset_t
+@@ -1775,6 +1808,12 @@ wp210_mali_cs_state(uint32_t slot, uint32_t cs, uint64_t out[8])
+ 	}
+ 	struct gu_slot *s = &gu_slots[slot];
+ 	uint32_t co = s->co[cs];
++	/* the CS_STATUS_* words are only as fresh as the firmware's last update: ask for one (panthor
++	 * csg_slot_sync_queues_state_locked after CSG_STATUS_UPDATE) */
++	uint64_t t = 0;
++	int su = gu_csg_state(s->gi, s->gout, slot, CSG_STATE_START, 1u << 3, &t);
++	printf("SWEET GPU: slot %u: CSG STATUS_UPDATE %s after %llu us\n", slot, su ? "NOT ACKNOWLEDGED" : "acknowledged",
++	    (unsigned long long)t);
+ 	char when[40];
+ 	snprintf(when, sizeof(when), "slot %u queue %u on request", slot, cs);
+ 	gu_cs_log(when, s->ci[cs], co, s->gi, s->gout);     /* also syncs the output pages */
+-- 
+2.43.0
+
