@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <stdbool.h>
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
 #include <IOKit/IOKitLib.h>
@@ -68,6 +69,8 @@ static uint32_t ndranges;
  * commands around its CMD_PTR, the sync object it waits on, this thread's stack) and ends in sweetgl_gpu_failed()
  * (no GPU from the next start). */
 static int hang_s = 5;
+/* SWEET_PANTHOR_CACHED=1: bos as before 0330 (cached, flushed at submits and invalidated after GPU writes) */
+static int bo_cached;
 static uint32_t group_vm[WP210_GROUPS_MAX + 1];
 static uint32_t group_reported[WP210_GROUPS_MAX + 1];  /* generation + 1 already reported */
 static void dump_gva(uint32_t vm, uint64_t va, uint64_t size, const char *what, uint32_t max);
@@ -125,6 +128,8 @@ sweet_panthor_open(void)
 	if (flushall) {
 		sweet_drm_log("sweetgl: SWEET_PANTHOR_FLUSHALL: every bo is flushed before each submit");
 	}
+	e = getenv("SWEET_PANTHOR_CACHED");
+	bo_cached = e != NULL && e[0] == '1';
 	e = getenv("SWEET_PANTHOR_HANG_S");
 	if (e != NULL) {
 		hang_s = atoi(e);
@@ -145,7 +150,9 @@ struct sbo {
 	uint64_t map, size;
 	uint32_t flags;         /* DRM_PANTHOR_BO_* */
 	uint32_t sid;           /* imports: the IOSurface id */
+	bool wc;                /* write-combined for the CPU (xnu 0330): no cache maintenance */
 };
+
 
 static struct sbo *bos;                 /* index = kernel handle */
 static uint32_t nbos;
@@ -188,7 +195,7 @@ sweet_panthor_bo_gpu_done(int fd, uint32_t handle)
 {
 	(void)fd;
 	pthread_mutex_lock(&lock);
-	uint64_t size = handle < nbos ? bos[handle].size : 0;
+	uint64_t size = handle < nbos && !bos[handle].wc ? bos[handle].size : 0;
 	pthread_mutex_unlock(&lock);
 	if (size != 0) {
 		uint64_t in[4] = { handle, 0, size, 1 };
@@ -1099,18 +1106,23 @@ drmIoctl(int fd, unsigned long request, void *arg)
 		break;
 	case DRM_IOCTL_PANTHOR_BO_CREATE: {
 		struct drm_panthor_bo_create *b = arg;
-		uint64_t in[2] = { b->size, b->flags }, out[3];
+		/* write-combined for the CPU, as panthor maps bos without DRM_PANTHOR_BO_WB_MMAP (gallium panfrost never
+		 * asks for it): no cache flush at submits, no invalidate after GPU writes */
+		uint64_t in[2] = { b->size, b->flags | (bo_cached ? 0 : SM_BO_WC) }, out[3];
 		r = sm_call(SM_BO_CREATE, in, 2, out, 3);
+		bool wc = r == 0 && (out[1] & SM_BO_WC_DONE) != 0;
 		if (r == 0) {
+			out[1] &= ~SM_BO_WC_DONE;
 			b->handle = (uint32_t)out[0];
 			b->size = out[1];
 			pthread_mutex_lock(&lock);
 			bo_set_locked(b->handle, out[2], out[1]);
 			bos[b->handle].flags = b->flags;
+			bos[b->handle].wc = wc;
 			pthread_mutex_unlock(&lock);
 		}
-		DBG("sweetgl: pan BO_CREATE %#llx flags %#x: %d: bo %u at %#llx", (unsigned long long)b->size, b->flags, r,
-		    r == 0 ? b->handle : 0, (unsigned long long)(r == 0 ? out[2] : 0));
+		DBG("sweetgl: pan BO_CREATE %#llx flags %#x: %d: bo %u at %#llx%s", (unsigned long long)b->size, b->flags, r,
+		    r == 0 ? b->handle : 0, (unsigned long long)(r == 0 ? out[2] : 0), wc ? " (write-combined)" : "");
 		break;
 	}
 	case DRM_IOCTL_PANTHOR_BO_MMAP_OFFSET: {
