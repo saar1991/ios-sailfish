@@ -719,10 +719,10 @@ index 0000000..fdbc3f3
 +#endif /* _WP210_GPU_H_ */
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 new file mode 100644
-index 0000000..642d4ae
+index 0000000..9215e17
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetMali.cpp
-@@ -0,0 +1,1142 @@
+@@ -0,0 +1,1154 @@
 +/*
 + * SweetMali: the WP210's Mali-G610 MC6 (CSF) for user space (core: bsd/dev/wp210_gpu.c).
 + *
@@ -963,6 +963,18 @@ index 0000000..642d4ae
 +	return true;
 +}
 +
++static inline uint64_t
++sm_min(uint64_t a, uint64_t b)
++{
++	return a < b ? a : b;
++}
++
++static inline uint64_t
++sm_max(uint64_t a, uint64_t b)
++{
++	return a > b ? a : b;
++}
++
 +static uint32_t
 +sm_bits(uint64_t m)
 +{
@@ -1154,7 +1166,7 @@ index 0000000..642d4ae
 +			continue;
 +		}
 +		any = true;
-+		uint64_t cut0 = MAX(m.va, va), cut1 = MIN(mend, end);
++		uint64_t cut0 = sm_max(m.va, va), cut1 = sm_min(mend, end);
 +		sm_unmap_pages(vm, cut0, cut1 - cut0);
 +		vm->maps[i] = vm->maps[--vm->nmaps];
 +		if (m.va < cut0) {
@@ -1583,7 +1595,7 @@ index 0000000..642d4ae
 +	/* by physical page: the lines of every alias go */
 +	uint64_t end = in[1] + in[2];
 +	for (uint64_t o = in[1] & ~63ull; o < end;) {
-+		uint64_t p = o / page_size, n = MIN(end - o, page_size - o % page_size);
++		uint64_t p = o / page_size, n = sm_min(end - o, page_size - o % page_size);
 +		flush_dcache64((addr64_t)(b->pa[p] + o % page_size), (unsigned)n, TRUE);
 +		o += n;
 +	}
@@ -1740,7 +1752,7 @@ index 0000000..642d4ae
 +SweetMaliUserClient::wait(const uint64_t *in, uint64_t *out)
 +{
 +	uint64_t deadline;
-+	clock_interval_to_deadline((uint32_t)MIN(in[3], 60000ull), kMillisecondScale, &deadline);
++	clock_interval_to_deadline((uint32_t)sm_min(in[3], 60000ull), kMillisecondScale, &deadline);
 +	for (;;) {
 +		struct sm_group *g = group(in[0]);
 +		if (g == NULL || in[1] >= g->nq) {
