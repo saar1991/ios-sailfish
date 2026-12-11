@@ -1,7 +1,12 @@
 #!/bin/bash
-# build-boot.sh NAME - the one way to make a WP210 iOS boot image (run in WSL).
+# build-boot.sh NAME [auto] - the one way to make a WP210 iOS boot image (run in WSL).
 #
 #   bash /mnt/c/Users/artzi123/Downloads/wp210-shim/build-boot.sh 0313w
+#   bash /mnt/c/Users/artzi123/Downloads/wp210-shim/build-boot.sh gpu16auto auto
+#
+# "auto" adds wp210auto=90 to the boot-args (= args-fbbuf1.txt's set): kernel 0204's scripted input test, 90 s
+# after every boot (3 rounds of home, swipes, Spotlight, Phone, Control Center; WP210 AUTO lines in the log),
+# to compare runs. It gets in the way of normal use: flash a plain image again afterwards.
 #
 # Takes the kernel from wp210-shim\xnu-kernel.zip and writes wp210-shim\wp210-boot-NAME.img.
 # It refuses to build unless every input is the known-good one:
@@ -21,7 +26,8 @@
 # When the device tree or the boot-args change on purpose, change the checksums here.
 set -euo pipefail
 
-NAME=${1:?usage: build-boot.sh NAME   (for example 0313w)}
+NAME=${1:?usage: build-boot.sh NAME [auto]   (for example 0313w)}
+MODE=${2:-}
 SHIM=/mnt/c/Users/artzi123/Downloads/wp210-shim
 REPO=${REPO:-$HOME/ios-sailfish}
 ZIP=$SHIM/xnu-kernel.zip
@@ -36,6 +42,10 @@ OUT=$REPO/wp210-boot-$NAME.img
 
 fail() { echo "STOP: $*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+case "$MODE" in
+"" | auto) ;;
+*) fail "second argument: nothing, or auto (adds wp210auto=90, the scripted input test)" ;;
+esac
 
 for f in "$ZIP" "$ADT" "$ARGS" "$STOCK" "$REPO/tools/mkpayload.py" "$REPO/wp210/loader/build.sh"; do
 	[ -f "$f" ] || fail "missing $f"
@@ -48,6 +58,11 @@ CMDLINE=$(cat "$ARGS")
 [ "$(printf '%s' "$CMDLINE" | sha256sum | cut -d' ' -f1)" = "$ARGS_SHA" ] ||
 	fail "$ARGS is not args-fbbuf2.txt (${#CMDLINE} characters, want 586); if the boot-args changed on purpose, update ARGS_SHA in this script"
 echo "ok: device tree wp210-bigfirst-wlan-product-gps.adt, boot-args ${#CMDLINE} characters, stock boot.img"
+if [ "$MODE" = auto ]; then
+	CMDLINE="$CMDLINE wp210auto=90"
+	[ ${#CMDLINE} -le 608 ] || fail "boot-args with wp210auto=90 are ${#CMDLINE} characters (limit 608)"
+	echo "ok: + wp210auto=90 (scripted input test 90 s after boot): ${#CMDLINE} characters"
+fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
