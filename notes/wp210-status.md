@@ -2567,3 +2567,22 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Heavy frames are CPU-bound: about 50 ms wall with 46-62 ms CPU on CA's display thread, of which only 10-19 ms is in draw calls.
   - Interaction windows: slow frames average 72-82 ms wall, 15-28 ms CPU, 44-64 ms "off".
   - No like-for-like llvmpipe numbers yet: the old llvmpipe logs are idle. The PROF PC histogram is system-wide, not per process.
+- **Profiling the GPU path (sweetlog-gl4, kernel symbols via `xnu.yml symbols_from_run=48891398763`; now on Linux with llvm-nm, 45 s):**
+  - backboardd rounds 2-3: 10180 interrupts, **73% in kernel mode**.
+  - Kernel leaf: FlushPoC_DcacheRegion 36%, ml_set_interrupts_enabled 15% (wake-ups), lock/fast-fault bits a few %.
+  - Callers: SweetMaliUserClient::submit 33% (sm_bo_flush_written over every map), boSync 3.5%, pmap_clear_modify / arm_force_fast_fault 4%.
+  - The PROF pc list is backboardd's own (the top 640 pcs; callers tagged in the low bits), so user leaf pcs are under-listed. Use the "by cpu" totals and the kernel count for shares.
+  - The shared-cache slide is in UBT lines (`slide 0xd4cc000` in gl4).
+  - `notes/tools/prof-images.py` maps pcs to images (cache image list of the phone's dyld_shared_cache_arm64 header, slide, dylib base, SYM lines).
+- **xnu 0330 (kwt e4e85e3, run 48900124715, gpu17):** BO_CREATE flag SM_BO_WC (bit 8).
+  - The buffer is allocated kIOMapWriteCombineCache and mapped so into the task, like panthor without DRM_PANTHOR_BO_WB_MMAP, which gallium panfrost never sets.
+  - Submits skip such bos (DSB first), and BO_SYNC on them is a barrier.
+  - The returned size has bit 63 set when WC took effect; it falls back to cached when the WC allocation or mapping fails.
+  - Every 10 s: "SWEET GPU: submit flushes in N s: submits, pages of imported surfaces / created bos, us".
+- **Shim 4763c9d (run 48900240284; 55010000 bytes, sha256 f92848aa…28df):**
+  - Asks for SM_BO_WC and skips bo_gpu_done invalidation for WC bos. SWEET_PANTHOR_CACHED=1 (env file) restores cached bos.
+  - Logs "sweetgl: images: sweetgl.dylib at …; shared cache at … slide …".
+  - The hash_from_run job prints SYM lines.
+  - Install: `ios-install-sweetgl-gpu-4763c9d.sh`.
+  - The sweetgl-llvmpipe Deps took 18 s with Apple's flex.
+- **Comparison plan (auto test, `build-boot.sh gpu17auto auto`):** GPU with WC bos, GPU with SWEET_PANTHOR_CACHED=1, CPU (llvmpipe), on the same kernel and shim.
