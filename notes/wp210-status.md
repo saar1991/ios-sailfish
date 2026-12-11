@@ -2476,3 +2476,19 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     - The trace showed the tiler allocating the polygon list from the heap top (descriptor top moved down 0x580 per pass), but heap bottom, completed top/bottom and private state stayed 0: no primitive was binned.
   - **Cause (xnu 0326):** SweetMali's PTEs had no shareability bits. With the AS memattrs' SH_MIDGARD_INNER, inner-shareable is what makes a page coherent between the GPU's own agents (shader-core load/store caches, tiler, fragment). Panthor maps cached pages IS (uncached OS); kbase maps BASE_MEM_COHERENT_LOCAL memory, tiler heap chunks included, with SHARE_INNER_BITS (3 << 8). 0326 maps cached pages IS and uncached OS.
   - xnu 0325: SweetMali selector 15 DEBUG_READ (vm, GPU VA, size <= 4 KiB) reads GPU memory through the VM's page tables, kernel objects included.
+- **Result with kernel gpu13 (0324-0326), 2026-12-11 14:20: Mesa GLES draws on the GPU.**
+  - linear,noafbc,nocrc run: every step OK, ending with "MESA GLES ON THE GPU WORKS":
+    - clears
+    - compute (both steps)
+    - triangles: 2016 red, 2080 blue of 4096 pixels
+    - selftest: red at (32,32), blue at (224,224)
+  - A second frame (clear, draw, finish) takes 0.37 ms.
+  - Default (AFBC) run: steps 1-5 OK. The selftest read zeros: its second context got group handle 1 again, and the shim's done_seq[1][0] (13, from the first group) made the new jobs #2/#3 look finished, so the read-back ran before the blit.
+    - Fix in sweet_panthor.c: a group created or destroyed on a handle bumps a per-handle generation and clears done_seq; fences of an older generation count as signalled. Also removed the double bind, since 0324 flushes the MMU on map.
+- **Stage 4 groundwork (CoreAnimation's EAGL on panfrost):**
+  - **xnu 0327:** SweetMali selector 16 BO_IMPORT (IOSurface id → handle, size). The surface's memory descriptor (from SweetSurface) is prepared for the bo's life and mapped by VM_BIND like any bo. CPU writes in any process show in the pages' modified bits. Unmanaged memory (the panel) is not flushed at submits. Imports do not count toward the 1 GiB bo budget.
+  - **Shim:** sweet_drm_import_iosurface() over BO_IMPORT. dma-buf stand-ins: an fd (a /dev/null dup) stands for a bo in drmPrimeFDToHandle/HandleToFD, and sweet_panthor_fd_size() gives the size.
+  - **mesa-pan.patch:** pan_kmod_bo_import takes the size from the shim instead of lseek. panthor_kmod treats imported/exported bos as unshared (their own timeline syncobj, no dma-buf sync files) and skips the sync-point migration on export.
+  - **eagl.c:** on panfrost, IOSurfaces reach resource_from_handle as FD handles (closed after the import).
+  - **sweetgl-pan-test step 7:** the GPU draws into a BGRA IOSurface that the CPU reads, and samples one the CPU filled.
+  - **Deployment still to decide:** backboardd loads sweetgl via `sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/standalone/update/ramdisk/arm64SURamDisk.dmg` (the llvmpipe dylib written into that file's extent). The panfrost dylib (~21 MB) fits that space, but a failure would take the UI down until the llvmpipe dylib is written back. A safer option: one dylib with llvmpipe and panfrost, plus a runtime switch file.
