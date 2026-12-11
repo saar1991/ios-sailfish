@@ -1,0 +1,57 @@
+From 684c84b8fc2273e72072fe85c7f10daa1758059d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 13:18:26 +0200
+Subject: [PATCH] wp210 GPU: SweetMali maps GPU pages inner-shareable (cached)
+ / outer-shareable (uncached)
+
+Compute and clears worked but draws produced no fragments, with no fault:
+the PTEs had no shareability bits, so with the AS memattrs' SH_MIDGARD_INNER
+the GPU's own agents (shader cores' load/store caches, tiler, fragment
+units) were not coherent on any page, and the tiler did not see the
+positions the shader cores wrote. Panthor maps cached pages IS (uncached
+OS) through io-pgtable; kbase gives BASE_MEM_COHERENT_LOCAL memory,
+including tiler heap chunks, SHARE_INNER_BITS.
+---
+ iokit/Kernel/arm/SweetMali.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 5c89cfa..b81cfb1 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -132,6 +132,12 @@ struct sm_group_submit {
+ #define PTE_RW                  (1ull << 6)
+ #define PTE_RO                  (3ull << 6)
+ #define PTE_NX                  (1ull << 54)
++/* Shareability (bits 9:8). With the AS memattrs' SH_MIDGARD_INNER, inner-shareable makes a page coherent between
++ * the GPU's own agents (shader cores' load/store caches, tiler, fragment units), which IDVS needs: the tiler reads
++ * the positions the shader cores wrote. As Panthor (io-pgtable: cached = IS, else OS) and kbase
++ * (BASE_MEM_COHERENT_LOCAL = SHARE_INNER_BITS, used for tiler heap chunks) */
++#define PTE_SH_IS               (3ull << 8)
++#define PTE_SH_OS               (2ull << 8)
+ #define PTE_PA                  0x000ffffffffff000ull
+ 
+ class SweetMaliUserClient;
+@@ -531,7 +537,8 @@ sm_kbuf_new_attr(uint32_t vmid, uint64_t size, struct sm_kbuf *k, bool cached)
+ 		}
+ 		flush_dcache64((addr64_t)pa[p], (unsigned)page_size, TRUE);
+ 	}
+-	int error = sm_map_pages(vm, vm->kva_next, size, ((cached ? 0ull : 5ull) << 2) | PTE_RW | PTE_NX, pa, 0);
++	int error = sm_map_pages(vm, vm->kva_next, size,
++	    (cached ? (0ull << 2) | PTE_SH_IS : (5ull << 2) | PTE_SH_OS) | PTE_RW | PTE_NX, pa, 0);
+ 	IOFreeData(pa, npages * sizeof(uint64_t));
+ 	if (error) {
+ 		sm_unmap_pages(vm, vm->kva_next, size);
+@@ -864,7 +871,8 @@ SweetMaliUserClient::vmBind(const uint64_t *in)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	bool replaced = sm_vm_unmap_range(v, va, size);
+-	uint64_t attr = ((flags & SM_BIND_UNCACHED) ? 5ull : 0ull) << 2 | ((flags & SM_BIND_READONLY) ? PTE_RO : PTE_RW) |
++	uint64_t attr = ((flags & SM_BIND_UNCACHED) ? (5ull << 2) | PTE_SH_OS : (0ull << 2) | PTE_SH_IS) |
++	    ((flags & SM_BIND_READONLY) ? PTE_RO : PTE_RW) |
+ 	    ((flags & SM_BIND_NOEXEC) ? PTE_NX : 0);
+ 	int e = sm_vm_add_map(v, va, size, b, off);
+ 	if (e == 0) {
+-- 
+2.43.0
+
