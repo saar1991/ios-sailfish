@@ -76,12 +76,33 @@ jobs:
           grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
           ls dxb/patches
 
+      - name: Cache bash 5
+        uses: actions/cache@v4
+        with:
+          path: ~/bash5
+          key: bash-5.2.37-${{ runner.os }}-${{ runner.arch }}
+
       - name: Deps
         run: |
           # keep the runner's own versions: an upgrade of bash/cmake has no bottle on this image and builds from
           # source (cmake bootstrap > 15 min; runs 48651241736 and 48658193760 hung here)
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          for p in jq gum bash cmake ninja; do brew list --versions "$p" >/dev/null 2>&1 || brew install "$p"; done
+          for p in jq cmake ninja; do brew list --versions "$p" >/dev/null 2>&1 || brew install "$p"; done
+          # Homebrew has no bottles for Intel macOS any more: gum (with go) and bash (with readline, libunistring)
+          # were compiled from source on every run, ~18 min (run 48851243905). build.sh only checks that gum
+          # exists (MACOS_VERSION is set, so it never asks), and bash 5 is built from GNU's tarball once, cached.
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
+          sudo chmod +x /usr/local/bin/gum
+          if [ ! -x "$HOME/bash5/bin/bash" ]; then
+            ( cd "$RUNNER_TEMP" &&
+              { curl -fsSL --retry 3 https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz -o bash.tgz ||
+                curl -fsSL --retry 3 https://ftpmirror.gnu.org/bash/bash-5.2.37.tar.gz -o bash.tgz; } &&
+              tar xzf bash.tgz && cd bash-5.2.37 &&
+              ./configure -q --prefix="$HOME/bash5" --without-bash-malloc --disable-nls &&
+              make -s -j"$(sysctl -n hw.ncpu)" && make -s install )
+          fi
+          echo "$HOME/bash5/bin" >> "$GITHUB_PATH"
+          "$HOME/bash5/bin/bash" --version | head -1
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
