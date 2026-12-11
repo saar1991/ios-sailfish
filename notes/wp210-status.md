@@ -2457,3 +2457,22 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Selectors 13 HEAP_CREATE / 14 HEAP_DESTROY: a zeroed context plus initial chunks in the VM's kernel range, cached. Chunk headers link to the previous head: GPU VA | size >> 12.
   - TILER_OOM is left unacknowledged by wp210_mali_process. The worker then grows the heap by one chunk (up to max_chunks, while vt_start - frag_end <= target_in_flight), or answers 0, through wp210_mali_cs_heap_reply: CS_TILER_HEAP_START/END, the TILER_OOM acknowledge, CSG_DB_REQ, then the doorbell.
   - Kernel buffers can be any size (pa list allocated).
+- **Stage 3b, first runs on the phone (2026-12-11, kernel gpu12 = 0323):**
+  - Mesa came up: "Mali-G610 MC6 (Panfrost)", OpenGL ES 3.1, shaders compiled, jobs ran, no GPU faults and no hangs.
+  - PAN_MESA_DEBUG=linear,noafbc,nocrc: clears are right (read back directly). In AFBC mode the read-back is a GPU blit (a draw), so it showed zeros.
+  - "export failed": panfrost_fence_create() exports a sync file. Fixed in mesa-pan.patch: on iOS, the fence is a new syncobj given the context syncobj's fence (drmSyncobjTransfer).
+  - sweetgl-pan-test now runs the GL steps one at a time:
+    1. clears
+    2. compute writing a buffer
+    3. compute reading a CPU-filled buffer
+    4. a gl_VertexID triangle
+    5. a vertex-buffer triangle
+    6. the selftest
+  - Shim options: SWEET_PANTHOR_DEBUG=1 (log every object, submit and wait), SWEET_PANTHOR_FLUSHALL=1 (flush every bo before each submit), SWEET_PANTHOR_DUMP=1 (wait after each job, then log the tiler heap and geometry buffer through xnu 0325's DEBUG_READ). Optional second argument: which steps to run.
+  - **Compute's first write faulted:** AS1 status 0x10003c3, translation fault level 3, write, at a bo bound just before the submit. SweetMali flushed the GPU MMU only when a bind replaced a mapping, so the GPU still had the empty page-table entries cached. The VM was then unusable and every later VM_BIND returned EINVAL.
+    - Workaround in the shim: bind each map twice (the second bind replaces, which flushes).
+    - Fix: xnu 0324 flushes (LOCK + FLUSH_MEM) after every map and every kernel buffer, including TILER_OOM chunks.
+  - With the workaround: clears and both compute steps OK. The SWEET_PANTHOR_FLUSHALL run behaved the same, so CPU-to-GPU flushing is fine. Triangles (also from gl_VertexID) are not drawn and there is no fault.
+    - The trace showed the tiler allocating the polygon list from the heap top (descriptor top moved down 0x580 per pass), but heap bottom, completed top/bottom and private state stayed 0: no primitive was binned.
+  - **Cause (xnu 0326):** SweetMali's PTEs had no shareability bits. With the AS memattrs' SH_MIDGARD_INNER, inner-shareable is what makes a page coherent between the GPU's own agents (shader-core load/store caches, tiler, fragment). Panthor maps cached pages IS (uncached OS); kbase maps BASE_MEM_COHERENT_LOCAL memory, tiler heap chunks included, with SHARE_INNER_BITS (3 << 8). 0326 maps cached pages IS and uncached OS.
+  - xnu 0325: SweetMali selector 15 DEBUG_READ (vm, GPU VA, size <= 4 KiB) reads GPU memory through the VM's page tables, kernel objects included.
