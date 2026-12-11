@@ -434,6 +434,16 @@ sweetgl_init(void)
 				    "on" : "off", sweetgl_lp_cache_id_fallback ? "from the build id" : "from the dylib's mtime",
 				    ok ? di.dli_fname : "failed", sr, se, sr == 0 ? (long)st.st_mtime : 0L,
 				    (int)getuid(), (int)geteuid(), (int)getgid(), (int)getegid());
+				/* for the kernel's sweetprof PC samples: where this dylib and the shared cache are (the
+				 * cache's unslid start is 0x180000000; notes/tools/prof-images.py) */
+				/* private (dyld_priv.h), maybe not in the SDK's stubs: looked up at run time */
+				const void *(*scr)(size_t *) = (const void *(*)(size_t *))dlsym(RTLD_DEFAULT,
+				    "_dyld_get_shared_cache_range");
+				size_t sclen = 0;
+				const void *sc = scr != NULL ? scr(&sclen) : NULL;
+				sweet_drm_log("sweetgl: images: sweetgl.dylib at %p; shared cache at %p (%#zx bytes, slide %#llx)",
+				    ok ? di.dli_fbase : NULL, sc, sclen,
+				    sc != NULL ? (unsigned long long)((uintptr_t)sc - 0x180000000ull) : 0ull);
 			}
 #endif
 		}
