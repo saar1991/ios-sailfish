@@ -38,7 +38,8 @@ env:
 jobs:
   symbols:
     if: ${{ inputs.symbols_from_run != '' }}
-    runs-on: macos-15
+    # llvm-nm reads Mach-O: no Mac needed (arm64 Macs are often not free)
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       actions: read
@@ -54,7 +55,8 @@ jobs:
           find k -type f | head -20
           K=$(find k -name 'kernel.development.sweet' -type f | head -1)
           echo "kernel $K"; shasum -a 256 "$K"
-          xcrun nm -n "$K" | awk '$2 ~ /^[tTsS]$/ {print "SYM", $1, $2, $3}'
+          NM=$(command -v llvm-nm || ls /usr/bin/llvm-nm-* | sort -V | tail -1)
+          "$NM" -n "$K" | awk '$2 ~ /^[tTsS]$/ {print "SYM", $1, $2, $3}'
   build:
     if: ${{ !inputs.symbols_from_run }}
     # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
