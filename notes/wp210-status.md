@@ -2518,3 +2518,23 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     - The writer then does dd, sync, verify, and reboot. If verify fails, it restores the backup and reboots. The log is `/var/mobile/sweetgl-install.log`.
     - The kernel caches a loaded file's code signature per vnode, so the new shim only loads after the reboot.
     - The script's logic was checked on a sparse copy of the layout: check, install, verify, the restore path, and "already installed".
+- **ecdf7af installed (2026-12-11 20:38):**
+  - Before the install, both sweetgl-pan-test runs passed every step (linear,noafbc,nocrc and the default with nofp16).
+  - The writer used toybox setsid; `--check` passed, then VERIFIED and reboot.
+  - On the CPU (no switch file) the phone came back with SSH from the new shim.
+- **First boot with CoreAnimation on the GPU (switch file `panfrost`, sweetlog-gl1):**
+  - The GPU came up cleanly: "panfrost start 1 of 3", MCU booted, "screen Mali-G610 MC6 (Panfrost)", EAGLContext, group slot 0 started, CA's first two programs linked.
+  - Then IOMobileFramebuffer swap_begin (sel 4) and nothing more from the display path; the screen kept the boot text.
+  - No fault, no TILER_OOM, no Mesa error visible. backboardd was alive and almost idle (PROF: 661 then 460 samples a round, none in sweetgl), i.e. blocked: sweet_panthor's fence_wait loops on SM_WAIT for ever when a job never finishes.
+  - The kernel acknowledged CSG PROGRESS_TIMER_EVENT (bit 31 of CSG_EVENTS) silently, so a stuck stream never turned into an error.
+  - The user removed the switch file and rebooted to get back to the CPU.
+- **Diagnostic round:**
+  - **xnu 0328 (kwt 645074b):**
+    - PROGRESS_TIMER_EVENT is logged with each queue's state (now with the SYNC_WAIT pointer and value) and times the group out (TIMEDOUT | FATAL_FAULT, every queue fatal), like panthor.
+    - Selector 17 QUEUE_STATE {group, queue} returns and logs CMD_PTR, STATUS_WAIT, BLOCKED_REASON, WAIT_SYNC pointer and value, SCOREBOARDS, REQ_RESOURCE, EXTRACT, INSERT, ACTIVE and the CSG state.
+    - Note: gu_cs_log's EXTRACT/ACTIVE come from slot 0 queue 0's pages (a bring-up shortcut); QUEUE_STATE reads the right ones.
+  - **llvmpipe-test ad79b67:**
+    - A wait for one job longer than SWEET_PANTHOR_HANG_S (5 s), or a group reported broken, logs "GPU FAILURE": the queue state, the commands around CMD_PTR, the sync object waited on, and the thread's stack (image + offset; symbolize with the artifact's sweetgl.unstripped.dylib and llvm-nm).
+    - Then sweetgl_gpu_failed(): tries file 3 plus `/private/var/tmp/sweetgl/gpu-off` (writable by backboardd), then abort, so backboardd comes back on llvmpipe without help. SWEETGL_GPU_FAILURE=continue keeps going.
+    - `/private/var/mobile/gpu/sweetgl-env`: NAME=VALUE lines become backboardd's environment at load (not overriding), for SWEET_PANTHOR_DEBUG, PAN_MESA_DEBUG, MESA_LOG_FILE and so on, without boot-args.
+    - kwt's copy of sweet_panthor.c is now behind lp-wt's.
