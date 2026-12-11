@@ -198,10 +198,15 @@ jobs:
 
       - name: Deps
         run: |
-          brew install ninja bison flex
+          # Homebrew has no bottles for Intel macOS any more: its flex compiled from source every run, with a
+          # libunistring upgrade (5-8 min; runs 48806385848, 48895511862). macOS's own flex (2.6.4, Xcode) does
+          # for Mesa's lexers; bison still comes from Homebrew (Mesa needs > 2.3; it has a bottle).
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          for p in ninja bison; do brew list --versions "$p" >/dev/null 2>&1 || brew install "$p"; done
           python3 -m pip install --break-system-packages meson mako pyyaml packaging
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          if brew list --versions flex >/dev/null 2>&1; then echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"; fi
+          command -v flex && flex --version
           uname -m
           cmake --version
           xcrun -sdk iphoneos --show-sdk-path
