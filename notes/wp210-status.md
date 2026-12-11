@@ -2548,3 +2548,15 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - As panthor's write_cmd/wait_ready: wait for AS_STATUS.ACTIVE clear before LOCK, before FLUSH_MEM, after it, and before UPDATE in as_set. A flush ≥ 2 ms or failing is logged.
   - QUEUE_STATE first requests CSG STATUS_UPDATE (bit 3).
   - The xnu workflow's Deps no longer compiles gum/bash from source (Homebrew has no Intel bottles any more): a gum stub, and bash 5.2.37 from GNU's tarball in the Actions cache. 2 min 18 s uncached, 8 s cached, instead of 18-34 min.
+- **gpu16 + shim ad79b67, GPU on (sweetlog-gl3, video):** CoreAnimation runs on the GPU (over 1000 jobs in about 2 minutes, the guard cleared, no failure).
+  - Home screen, icons, Control Center blur, Spotlight and keyboard all draw.
+  - The Control Center glyphs for airplane, cellular and flashlight are solid white/pink boxes: three 2-byte-per-pixel surfaces failed EGLImageTargetTexture2D with 0x502.
+  - "more than 8 IOSurfaces drawn between flushes (28 not invalidated)".
+  - The user felt it slower than llvmpipe. SWEET_PANTHOR_DEBUG was on: it logs every call and filled the 4 MiB log.
+    - Slow frames (20-100 ms) averaged 45-70 ms wall: 13-45 ms CPU on the display thread, 31-46 ms "off" (blocked or not running), finish 0.2-0.6 ms.
+  - Maps shows no map: VectorKit draws with Metal in the app (stage 5), not through backboardd's GL.
+- **Shim c2bfe0a (run 48895511862: 55009984 bytes, sha256 2fce486c…5eaa):**
+  - On the GPU, a surface whose texture import fails is copied (upload_format), and the log names its fourcc, bpe and pipe format.
+  - 64 drawn surfaces tracked per flush.
+  - Install: `notes/scripts/ios-install-sweetgl-gpu-c2bfe0a.sh` (over ad79b67).
+- **CI:** the sweetgl-llvmpipe Deps no longer installs Homebrew flex: it compiled from source with libunistring, 5-8 min, on Intel. macOS's flex 2.6.4 is used instead (59e2ec0).
