@@ -2439,3 +2439,21 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   1. a sweet_drm-style libdrm/panthor shim over SweetMali;
   2. a Mesa build in CI (tools/sweetgl);
   3. a GLES test.
+- **Stage 3b: Mesa panfrost for iOS (sweetgl-pan workflow run 48732847669, the first attempt built):**
+  - **libpan:** Mesa's libpan OpenCL helpers need mesa_clc/vtn_bindgen2/panfrost_compile (LLVM + SPIRV-LLVM-Translator + libclc). Job `libpan` runs in a debian:trixie container (LLVM 19.1.7, libllvmspirvlib-19, libclc-19) and generates libpan_v{4..14}.{cpp,h} + libpan_shaders_v*.{c,h}. These are platform independent; the macOS job copies them into src/panfrost/libpan/.
+  - **mesa-pan.patch:**
+    - On darwin, panfrost is not a CL driver (with_driver_using_cl), and there is no src/panfrost/clc; libpan/meson.build uses the pre-generated files.
+    - pan_kmod_bo_mmap and the LATEST_FLUSH_ID map call sweet_panthor_bo_map(); no munmap.
+    - panfrost_bo_wait() calls sweet_panthor_bo_gpu_done() (SM_BO_SYNC clean+invalidate) after waiting on a GPU-written bo, because our bo maps are cached; gallium assumes uncached maps.
+  - **sweet_panthor.c (libdrm + Panthor uAPI over SweetMali):**
+    - drmGetVersion "panthor" 1.4 (timestamp info, priorities, BO_SET_LABEL; no user MMIO page).
+    - DEV_QUERY from SM_QUERY. VM_BIND is synchronous; its signals are signalled fences.
+    - Syncobjs are binary or timeline lists of fences (group, queue, seqno), checked with SM_SEQNO and waited with SM_WAIT. A broken group counts as signalled.
+    - GROUP_SUBMIT: CPU waits for fences of other queues, one SM_GROUP_SUBMIT per queue submit, then signals with the job's fence.
+    - TILER_HEAP_* map to selectors 13/14 (xnu 0323). Sync files and dma-bufs return -ENOSYS.
+  - **sweetgl.c / sweetgl-pan-test:** SWEETGL_PANFROST screen = panfrost_drm_screen_create(fd, cfg). renderonly_create_kms_dumb_buffer_for_resource is a stub (renderonly.c needs libdrm). SWEETGL_STDERR=1 sends the log to stderr. Programs named sweetgl-* skip the EAGL install.
+  - **Build:** 76 static libraries, ninja -k 0, 0 failures in 4.5 min. sweetgl.dylib (20.9 MB, sha256 21687c71…) and sweetgl-pan-test (20.3 MB, sha256 23ea399c…) linked with no undefined symbols.
+- **xnu 0323 (tiler heaps):**
+  - Selectors 13 HEAP_CREATE / 14 HEAP_DESTROY: a zeroed context plus initial chunks in the VM's kernel range, cached. Chunk headers link to the previous head: GPU VA | size >> 12.
+  - TILER_OOM is left unacknowledged by wp210_mali_process. The worker then grows the heap by one chunk (up to max_chunks, while vt_start - frag_end <= target_in_flight), or answers 0, through wp210_mali_cs_heap_reply: CS_TILER_HEAP_START/END, the TILER_OOM acknowledge, CSG_DB_REQ, then the doorbell.
+  - Kernel buffers can be any size (pa list allocated).
