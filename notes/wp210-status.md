@@ -2395,3 +2395,29 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - **Kernel GPU service:** an IOKit service with the Panthor uAPI semantics, as SweetGPU / sweet_drm.c did for msm on the Pixel. It provides DEV_QUERY, per-client VM on AS1-7 with VM_BIND, BO create/map, GROUP_CREATE / SUBMIT with Panthor's call wrapper (FLUSH_CACHE2, CALL, SYNC_ADD64, ERROR_BARRIER), and later a tiler heap.
   - **Interrupts:** GPU/MMU/JOB = SPI 0x200/0x201/0x202 = INTIDs 544/545/546 (level), through sweet_spi_attach (pe_fiq.c). No WP210 driver uses interrupts yet.
   - **User space:** a test tool, then sweet_drm for Panthor (DRM ioctls + syncobjs) and Mesa panfrost gallium (v10 CSF) built through tools/sweetgl.
+- **Stage 3a = xnu 0322 (kwt f6ccb2f, xnu run 48721903580) + tools/sweetmali (sweetmali workflow run 48721905064, sweetmali-test sha256 5915d57e…): the SweetMali service.**
+  - **Core (wp210_gpu.c + wp210_gpu.h):**
+    - wp210_mali_up: map, halt a leftover MCU, boot, global init, interrupts. Done on a client's first call, with the user's process context for the firmware read.
+    - Queue user I/O pages for 8 slots x 8 queues at MCU 0x4100000 + (slot*8+q)*0x2000, mapped before the MCU starts. Suspend buffers 0x4200000 + slot*0x20000.
+    - csg_start/stop: program_cs for each queue, then program_csg_slot. A group's queues share doorbell slot+1, as Panthor does.
+    - cs_kick (CS_INSERT + doorbell), cs_extract.
+    - AS set (unmapped = TRANSCFG 1) and AS flush (LOCKADDR 0|47 = all 2^48, LOCK, FLUSH_MEM, wait ACTIVE).
+    - wp210_mali_process, after kbase process_csg_interrupts/process_cs_interrupts:
+      - acks CSG SYNC_UPDATE/IDLE/PROGRESS events, CSG_IRQ_ACK = IRQ_REQ, CS FATAL/FAULT (logged, acked, CSG_DB_REQ toggled), then the CSG doorbell;
+      - GLB events acked;
+      - AS page faults logged, and the AS set unmapped (kbase_mmu_disable);
+      - GPU_FAULT logged.
+    - **Interrupts:** sweet_spi_attach INTID 544/545/546 (SPI 0x200 GPU, 0x201 MMU, 0x202 JOB, level). The handler reads and clears STATUS, ORs it into pending, wakes the worker. After 10000 interrupts with STATUS 0, the line is masked. Masks: JOB 0x800000ff, MMU 0xffff, GPU 1. Power-down/halt/reboot paths stop them first (gu_irq_stop).
+    - `gpu N` (except 4) is refused while the service owns the GPU.
+  - **SweetMali.cpp (IOResources personality):** selectors 0 QUERY, 1 VM_CREATE, 2 VM_DESTROY, 3 VM_BIND, 4 BO_CREATE, 5 BO_CLOSE, 6 GROUP_CREATE, 7 GROUP_DESTROY, 8 GROUP_SUBMIT, 9 GROUP_STATE, 10 WAIT, 11 BO_SYNC, 12 SEQNO (layout in tools/sweetmali/sweetmali.h).
+    - VMs: 1-7 = AS. Page tables come from 16 KiB pages carved into 4 KiB tables. Mappings are refcounted on bos, so unmap splits.
+    - Bos: IOBufferMemoryDescriptor, cached user mapping. Submit flushes pages the user wrote (modified bit), as SweetGPU does. GPU memattr is index 0, or 5 when uncached.
+    - Kernel VA above user_va_range for 64 KiB rings and the group's sync page, non-cacheable.
+    - Panthor's call wrapper, 128 bytes per job: r92/r94 = cs_regs - 4.
+    - Worker thread: interrupt wait, or a 5 ms poll while groups exist.
+    - WAIT sleeps on the per-queue sync object seqno.
+  - **sweetmali-test:** query, VM, 64 KiB bo at GPU VA 0x100000, group (1 queue, 64 KiB ring), then:
+    - a store test (MOVE/STORE_MULTIPLE + FLUSH_CACHE2 clean, because the bo is GPU-cached);
+    - 1000 submit+wait jobs, timed;
+    - SYNC_ADD32 +5;
+    - with `fault`, a store to an unmapped 0x7000000, which must fault, not hang.
