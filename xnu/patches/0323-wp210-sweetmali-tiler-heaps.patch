@@ -1,0 +1,350 @@
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+index 41a6743..9e91a65 100644
+--- a/bsd/dev/wp210_gpu.c
++++ b/bsd/dev/wp210_gpu.c
+@@ -1396,6 +1396,15 @@ gu_queue_test(void)
+ #define CSG_PROTM_SUSPEND_BUF_HI 0x4cu
+ #define CSG_EVENTS         ((1u << 28) | (1u << 29) | (1u << 31))   /* SYNC_UPDATE, IDLE, PROGRESS_TIMER_EVENT */
+ #define CS_TILER_OOM       (1u << 26)
++#define CS_TILER_HEAP_START_LO 0x20u
++#define CS_TILER_HEAP_START_HI 0x24u
++#define CS_TILER_HEAP_END_LO 0x28u
++#define CS_TILER_HEAP_END_HI 0x2cu
++#define CS_HEAP_VT_START   0xc0u
++#define CS_HEAP_VT_END     0xc4u
++#define CS_HEAP_FRAG_END   0xccu
++#define CS_HEAP_ADDRESS_LO 0xd0u
++#define CS_HEAP_ADDRESS_HI 0xd4u
+ #define CS_FATAL_BIT       (1u << 30)
+ #define CS_FAULT_BIT       (1u << 31)
+ #define GLB_EVENTS         0x07f00000u                              /* GLB_REQ bits 20-26 */
+@@ -1748,6 +1757,30 @@ wp210_mali_cs_log(uint32_t slot, uint32_t cs, const char *when)
+ 	gu_cs_log(when, s->ci[cs], s->co[cs], s->gi, s->gout);
+ }
+ 
++/* Panthor group_process_tiler_oom: heap start = end = the new chunk, acknowledge TILER_OOM, CS kernel doorbell */
++void
++wp210_mali_cs_heap_reply(uint32_t slot, uint32_t cs, uint64_t chunk)
++{
++	if (!gu_up || slot >= WP210_MALI_SLOTS || !(gu_slot_used & (1u << slot)) || cs >= gu_slots[slot].nq) {
++		return;
++	}
++	struct gu_slot *s = &gu_slots[slot];
++	uint32_t ci = s->ci[cs], co = s->co[cs];
++	*gu_m(ci + CS_TILER_HEAP_START_LO) = (uint32_t)chunk;
++	*gu_m(ci + CS_TILER_HEAP_START_HI) = (uint32_t)(chunk >> 32);
++	*gu_m(ci + CS_TILER_HEAP_END_LO) = (uint32_t)chunk;
++	*gu_m(ci + CS_TILER_HEAP_END_HI) = (uint32_t)(chunk >> 32);
++	gu_msync(co, 0x40);
++	uint32_t creq = *gu_m(ci + CS_REQ), cack = *gu_m(co + CS_ACK);
++	*gu_m(ci + CS_REQ) = (creq & ~CS_TILER_OOM) | (cack & CS_TILER_OOM);
++	gu_msync(ci, 0x40);
++	gu_msync(s->gout, 0x40);
++	uint32_t dbr = *gu_m(s->gi + CSG_DB_REQ), dba = *gu_m(s->gout + CSG_DB_ACK);
++	*gu_m(s->gi + CSG_DB_REQ) = (dbr & ~(1u << cs)) | ((dba ^ (1u << cs)) & (1u << cs));
++	gu_msync(s->gi, 0x40);
++	gu_csg_doorbell(slot);
++}
++
+ /* one group's events (kbase process_csg_interrupts / process_cs_interrupts) */
+ static void
+ gu_slot_events(uint32_t slot, struct wp210_mali_events *ev)
+@@ -1792,7 +1825,12 @@ gu_slot_events(uint32_t slot, struct wp210_mali_events *ev)
+ 				n = (n & ~CS_FAULT_BIT) | (cack & CS_FAULT_BIT);
+ 			}
+ 			if ((creq ^ cack) & CS_TILER_OOM) {
+-				printf("SWEET GPU: slot %u queue %u: TILER_OOM (not handled yet)\n", slot, q);
++				/* left unacknowledged: the service grows the heap, then wp210_mali_cs_heap_reply() */
++				ev->oom[slot] |= 1u << q;
++				ev->oom_info[slot][q].heap = (uint64_t)*gu_m(co + CS_HEAP_ADDRESS_HI) << 32 | *gu_m(co + CS_HEAP_ADDRESS_LO);
++				ev->oom_info[slot][q].vt_start = *gu_m(co + CS_HEAP_VT_START);
++				ev->oom_info[slot][q].vt_end = *gu_m(co + CS_HEAP_VT_END);
++				ev->oom_info[slot][q].frag_end = *gu_m(co + CS_HEAP_FRAG_END);
+ 			}
+ 			if (n != creq) {
+ 				*gu_m(ci + CS_REQ) = n;
+diff --git a/bsd/dev/wp210_gpu.h b/bsd/dev/wp210_gpu.h
+index fdbc3f3..2811c33 100644
+--- a/bsd/dev/wp210_gpu.h
++++ b/bsd/dev/wp210_gpu.h
+@@ -35,6 +35,11 @@ struct wp210_mali_events {
+ 	uint32_t as_fault;                              /* address spaces that faulted (now disabled) */
+ 	uint32_t sync_update;                           /* slots with SYNC_UPDATE / IDLE events */
+ 	uint32_t gpu_fault;
++	uint32_t oom[WP210_MALI_SLOTS];                 /* per slot: streams waiting for tiler heap memory */
++	struct {
++		uint64_t heap;                          /* CS_HEAP_ADDRESS: the heap context's GPU VA */
++		uint32_t vt_start, vt_end, frag_end;
++	} oom_info[WP210_MALI_SLOTS][WP210_MALI_STREAMS];
+ };
+ 
+ int wp210_mali_up(void);                                        /* 0 or errno */
+@@ -51,6 +56,9 @@ uint64_t wp210_mali_cs_extract(uint32_t slot, uint32_t cs);
+ void wp210_mali_process(struct wp210_mali_events *ev);
+ void wp210_mali_irq_wait(uint32_t ms);                          /* without the lock */
+ void wp210_mali_cs_log(uint32_t slot, uint32_t cs, const char *when);
++/* answer a TILER_OOM: a new heap chunk (GPU VA | size >> 12), or 0 (none: the firmware waits for fragment work or
++ * calls the stream's exception handler) */
++void wp210_mali_cs_heap_reply(uint32_t slot, uint32_t cs, uint64_t chunk);
+ void wp210_mali_sleep(void *event, uint32_t ms);                /* up to ms, or until wp210_mali_wakeup(event) */
+ void wp210_mali_wakeup(void *event);
+ int wp210_mali_thread(void (*fn)(void *arg, int wr), void *arg);
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 9215e17..57c8fc6 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -20,6 +20,12 @@
+  *  10 WAIT           in: group, queue, sequence number, timeout ms  out: completed sequence number, sync status
+  *  11 BO_SYNC        in: handle, offset, size, op (0 clean, 1 clean + invalidate: before reading GPU writes)
+  *  12 SEQNO          in: group, queue                              out: completed, submitted
++ *  13 HEAP_CREATE    in: vm, initial chunks, chunk size, max chunks, target in flight
++ *                    out: heap handle, heap context GPU VA, first chunk GPU VA (panthor TILER_HEAP_CREATE)
++ *  14 HEAP_DESTROY   in: heap handle
++ * Tiler heaps grow on the firmware's TILER_OOM (panthor_heap_grow) up to max chunks while fewer than "target in
++ * flight" render passes are pending; otherwise the reply is "no memory" and the firmware waits or calls the
++ * stream's exception handler (Mesa's incremental rendering).
+  *
+  * Memory: bos are wired, cached in the caller (a write-combined user mapping of managed pages freezes this pmap,
+  * see SweetGPU.cpp); a submit pushes out the CPU writes to every bo its VM maps (pages written since, by the
+@@ -177,6 +183,19 @@ struct sm_group {
+ 	struct sm_kbuf sync;
+ };
+ 
++/* Panthor tiler heaps (panthor_heap.c): a 32-byte context the firmware owns (zeroed) and chunks; each chunk
++ * starts with a 64-byte header whose first word links the next one: GPU VA | chunk size >> 12 */
++#define SM_MAX_HEAPS            16u
++#define SM_MAX_HEAP_CHUNKS      128u
++
++struct sm_heap {
++	SweetMaliUserClient *owner;     /* NULL: free */
++	uint32_t vm, chunk_size, max_chunks, target_in_flight, nchunks;
++	struct sm_kbuf ctx;
++	struct sm_kbuf chunks[SM_MAX_HEAP_CHUNKS];      /* [nchunks - 1] = the list head */
++};
++
++static struct sm_heap gHeaps[SM_MAX_HEAPS];
+ static IOLock *gLock;
+ static struct sm_vm gVms[WP210_MALI_AS];         /* index = address space; 0 unused (the MCU's) */
+ static struct sm_group gGroups[WP210_MALI_SLOTS];
+@@ -478,9 +497,10 @@ sm_vm_free(uint32_t id)
+ 	bzero(vm, sizeof(*vm));
+ }
+ 
+-/* kernel memory, mapped non-cacheable at the VM's next kernel address */
++/* kernel memory, mapped at the VM's next kernel address: non-cacheable for the GPU (rings, sync objects), or in
++ * its L2 (cached: tiler heaps) */
+ static int
+-sm_kbuf_new(uint32_t vmid, uint64_t size, struct sm_kbuf *k)
++sm_kbuf_new_attr(uint32_t vmid, uint64_t size, struct sm_kbuf *k, bool cached)
+ {
+ 	struct sm_vm *vm = &gVms[vmid];
+ 	size = round_page_64(size);
+@@ -493,22 +513,24 @@ sm_kbuf_new(uint32_t vmid, uint64_t size, struct sm_kbuf *k)
+ 		return ENOMEM;
+ 	}
+ 	uint32_t npages = (uint32_t)(size / page_size);
+-	uint64_t pa[16];
+-	if (npages > 16) {
++	uint64_t *pa = (uint64_t *)IOMallocData(npages * sizeof(uint64_t));
++	if (pa == NULL) {
+ 		md->release();
+-		return EINVAL;
++		return ENOMEM;
+ 	}
+ 	bzero(md->getBytesNoCopy(), size);
+ 	for (uint32_t p = 0; p < npages; p++) {
+ 		IOByteCount seg = 0;
+ 		pa[p] = md->getPhysicalSegment((IOByteCount)p * page_size, &seg, kIOMemoryMapperNone);
+ 		if (pa[p] == 0 || (pa[p] & PAGE_MASK) || seg < page_size) {
++			IOFreeData(pa, npages * sizeof(uint64_t));
+ 			md->release();
+ 			return EIO;
+ 		}
+ 		flush_dcache64((addr64_t)pa[p], (unsigned)page_size, TRUE);
+ 	}
+-	int error = sm_map_pages(vm, vm->kva_next, size, (5ull << 2) | PTE_RW | PTE_NX, pa, 0);
++	int error = sm_map_pages(vm, vm->kva_next, size, ((cached ? 0ull : 5ull) << 2) | PTE_RW | PTE_NX, pa, 0);
++	IOFreeData(pa, npages * sizeof(uint64_t));
+ 	if (error) {
+ 		sm_unmap_pages(vm, vm->kva_next, size);
+ 		md->release();
+@@ -519,6 +541,12 @@ sm_kbuf_new(uint32_t vmid, uint64_t size, struct sm_kbuf *k)
+ 	return 0;
+ }
+ 
++static int
++sm_kbuf_new(uint32_t vmid, uint64_t size, struct sm_kbuf *k)
++{
++	return sm_kbuf_new_attr(vmid, size, k, false);
++}
++
+ static void
+ sm_kbuf_free(uint32_t vmid, struct sm_kbuf *k)
+ {
+@@ -564,6 +592,66 @@ sm_group_free(uint32_t slot)
+ 	bzero(g, sizeof(*g));
+ }
+ 
++/* a chunk, prepended to the heap's list (initial: linked to the previous head; grown ones end the list) */
++static int
++sm_heap_chunk_new(struct sm_heap *h, bool initial)
++{
++	if (h->nchunks >= h->max_chunks || h->nchunks >= SM_MAX_HEAP_CHUNKS) {
++		return ENOSPC;
++	}
++	struct sm_kbuf *c = &h->chunks[h->nchunks];
++	int e = sm_kbuf_new_attr(h->vm, h->chunk_size, c, true);
++	if (e != 0) {
++		return e;
++	}
++	if (initial && h->nchunks > 0) {
++		uint64_t prev = h->chunks[h->nchunks - 1].gva;
++		*(volatile uint64_t *)c->kva = (prev & ~0xfffull) | (h->chunk_size >> 12);
++		flush_dcache64((addr64_t)(uintptr_t)c->kva, 64, FALSE);
++	}
++	h->nchunks++;
++	return 0;
++}
++
++static void
++sm_heap_free(uint32_t i)
++{
++	struct sm_heap *h = &gHeaps[i];
++	if (h->owner == NULL) {
++		return;
++	}
++	for (uint32_t c = 0; c < h->nchunks; c++) {
++		sm_kbuf_free(h->vm, &h->chunks[c]);
++	}
++	sm_kbuf_free(h->vm, &h->ctx);
++	if (gVms[h->vm].owner != NULL) {
++		(void)wp210_mali_as_flush(h->vm);
++	}
++	bzero(h, sizeof(*h));
++}
++
++/* Lock held: panthor_heap_grow for a TILER_OOM on (slot, queue) */
++static void
++sm_tiler_oom(uint32_t slot, uint32_t q, const struct wp210_mali_events *ev)
++{
++	uint64_t heap = ev->oom_info[slot][q].heap, chunk = 0;
++	uint32_t in_flight = ev->oom_info[slot][q].vt_start - ev->oom_info[slot][q].frag_end;
++	struct sm_heap *h = NULL;
++	for (uint32_t i = 0; i < SM_MAX_HEAPS && h == NULL; i++) {
++		if (gHeaps[i].owner != NULL && gHeaps[i].vm == gGroups[slot].vm && gHeaps[i].ctx.gva == heap) {
++			h = &gHeaps[i];
++		}
++	}
++	if (h != NULL && in_flight <= h->target_in_flight && sm_heap_chunk_new(h, false) == 0) {
++		chunk = (h->chunks[h->nchunks - 1].gva & ~0xfffull) | (h->chunk_size >> 12);
++	}
++	printf("SWEET GPU: slot %u queue %u: TILER_OOM heap %#llx (%u render passes in flight, VT %u/%u, frag %u): %s "
++	    "(%u chunks)\n", slot, q, (unsigned long long)heap, in_flight, ev->oom_info[slot][q].vt_start,
++	    ev->oom_info[slot][q].vt_end, ev->oom_info[slot][q].frag_end, chunk ? "new chunk" : "no memory",
++	    h ? h->nchunks : 0);
++	wp210_mali_cs_heap_reply(slot, q, chunk);
++}
++
+ /* Lock held: apply the GPU's events */
+ static void
+ sm_process_locked(void)
+@@ -584,6 +672,11 @@ sm_process_locked(void)
+ 			g->state |= SM_STATE_FATAL_FAULT;
+ 			g->fatal_queues |= (1u << g->nq) - 1u;
+ 		}
++		for (uint32_t q = 0; q < g->nq; q++) {
++			if (ev.oom[s] & (1u << q)) {
++				sm_tiler_oom(s, q, &ev);
++			}
++		}
+ 	}
+ }
+ 
+@@ -607,6 +700,7 @@ class SweetMaliUserClient : public IOUserClient {
+ 	IOReturn groupCreate(const struct sm_group_create *in, uint64_t *out);
+ 	IOReturn submit(const struct sm_group_submit *in, uint32_t len, uint64_t *out, uint32_t *nout);
+ 	IOReturn wait(const uint64_t *in, uint64_t *out);
++	IOReturn heapCreate(const uint64_t *in, uint64_t *out);
+ 	struct sm_group *group(uint64_t handle);
+ 	struct sm_vm *vm(uint64_t id);
+ 
+@@ -638,6 +732,11 @@ SweetMaliUserClient::clientClose(void)
+ 			sm_group_free(s);
+ 		}
+ 	}
++	for (uint32_t i = 0; i < SM_MAX_HEAPS; i++) {
++		if (gHeaps[i].owner == this) {
++			sm_heap_free(i);
++		}
++	}
+ 	for (uint32_t id = 1; id < WP210_MALI_AS; id++) {
+ 		if (gVms[id].owner == this) {
+ 			sm_vm_free(id);
+@@ -1052,6 +1151,44 @@ SweetMaliUserClient::wait(const uint64_t *in, uint64_t *out)
+ 	}
+ }
+ 
++/* in: vm id, initial chunks, chunk size, max chunks, target in flight; out: handle, context GPU VA, first chunk */
++IOReturn
++SweetMaliUserClient::heapCreate(const uint64_t *in, uint64_t *out)
++{
++	struct sm_vm *v = vm(in[0]);
++	uint64_t cs = in[2];
++	if (v == NULL || v->unusable || in[1] == 0 || in[1] > in[3] || in[3] > SM_MAX_HEAP_CHUNKS || cs < (128u << 10) ||
++	    cs > (8u << 20) || (cs & (page_size - 1))) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t i = 0;
++	while (i < SM_MAX_HEAPS && gHeaps[i].owner != NULL) {
++		i++;
++	}
++	if (i == SM_MAX_HEAPS) {
++		return kIOReturnNoResources;
++	}
++	struct sm_heap *h = &gHeaps[i];
++	bzero(h, sizeof(*h));
++	h->owner = this;
++	h->vm = (uint32_t)in[0];
++	h->chunk_size = (uint32_t)cs;
++	h->max_chunks = (uint32_t)in[3];
++	h->target_in_flight = (uint32_t)in[4];
++	int e = sm_kbuf_new_attr(h->vm, page_size, &h->ctx, true);
++	for (uint32_t c = 0; e == 0 && c < in[1]; c++) {
++		e = sm_heap_chunk_new(h, true);
++	}
++	if (e != 0) {
++		sm_heap_free(i);
++		return e == ENOSPC ? kIOReturnNoResources : kIOReturnNoMemory;
++	}
++	out[0] = i + 1;
++	out[1] = h->ctx.gva;
++	out[2] = h->chunks[h->nchunks - 1].gva;
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
+@@ -1060,7 +1197,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		uint8_t sin, sout;
+ 	} shape[] = {
+ 		{ 0, 0 }, { 1, 2 }, { 1, 0 }, { 6, 0 }, { 2, 3 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 0, 8 }, { 1, 2 },
+-		{ 4, 2 }, { 4, 0 }, { 2, 2 },
++		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 },
+ 	};
+ 	if (selector >= sizeof(shape) / sizeof(shape[0]) || a->scalarInputCount != shape[selector].sin ||
+ 	    a->scalarOutputCount < shape[selector].sout) {
+@@ -1146,6 +1283,13 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		}
+ 		break;
+ 	}
++	case 13:
++		r = heapCreate(in, out);
++		break;
++	case 14:
++		r = in[0] >= 1 && in[0] <= SM_MAX_HEAPS && gHeaps[in[0] - 1].owner == this ?
++		    (sm_heap_free((uint32_t)in[0] - 1), kIOReturnSuccess) : kIOReturnBadArgument;
++		break;
+ 	}
+ 	IOLockUnlock(gLock);
+ 	return r;
