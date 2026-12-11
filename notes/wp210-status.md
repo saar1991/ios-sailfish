@@ -2560,3 +2560,10 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - 64 drawn surfaces tracked per flush.
   - Install: `notes/scripts/ios-install-sweetgl-gpu-c2bfe0a.sh` (over ad79b67).
 - **CI:** the sweetgl-llvmpipe Deps no longer installs Homebrew flex: it compiled from source with libunistring, 5-8 min, on Intel. macOS's flex 2.6.4 is used instead (59e2ec0).
+- **c2bfe0a installed, GPU on, logging off (sweetlog-gl4):** the Control Center glyphs draw correctly; the user feels it a bit faster than with the debug logging.
+  - The three surfaces were LA08 (bpe 2, pipe format 318 = L8A8): panfrost does not sample L8A8 in place, so they are copied now.
+  - No GPU failure, no flush > 2 ms.
+  - Light animation runs at 60 fps (16.7 ms frames, ~2.2 ms CPU).
+  - Heavy frames are CPU-bound: about 50 ms wall with 46-62 ms CPU on CA's display thread, of which only 10-19 ms is in draw calls.
+  - Interaction windows: slow frames average 72-82 ms wall, 15-28 ms CPU, 44-64 ms "off".
+  - No like-for-like llvmpipe numbers yet: the old llvmpipe logs are idle. The PROF PC histogram is system-wide, not per process.
