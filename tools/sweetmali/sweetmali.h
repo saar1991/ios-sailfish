@@ -87,3 +87,8 @@ struct sm_group_submit {
 };
 
 #endif
+
+/* BO_CREATE flag (xnu 0330): write-combined for the CPU, no cache maintenance; the returned size has bit 63 set
+ * when the kernel did it */
+#define SM_BO_WC        (1u << 8)
+#define SM_BO_WC_DONE   (1ull << 63)

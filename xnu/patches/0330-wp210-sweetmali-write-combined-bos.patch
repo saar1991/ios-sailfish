@@ -1,0 +1,215 @@
+From ff9fc907a513fc1bda761530af0c00dfb3ded4b0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 01:42:47 +0200
+Subject: [PATCH] SweetMali: write-combined bos (SM_BO_WC) need no cache flush
+ at submit; submit flush statistics
+
+sweetprof of backboardd with CoreAnimation on the GPU (sweetlog-gl4, kernel
+symbols of run 48891398763): 73% of its interrupts landed in the kernel,
+36% in FlushPoC_DcacheRegion called from SweetMaliUserClient::submit (the
+CPU cache flush of every modified page of every bo the VM maps), plus
+pmap_clear_modify / arm_force_fast_fault (the modified-bit tracking, which
+also costs a fault at the next CPU write of each page).
+
+Linux panthor maps bos write-combined for the CPU unless user space asks for
+DRM_PANTHOR_BO_WB_MMAP, which gallium panfrost never does. BO_CREATE flag
+bit 8 (SM_BO_WC) does the same here: the buffer is allocated
+kIOMapWriteCombineCache (all its mappings non-cacheable, the zeroing flushed
+as before) and mapped so into the task. Submits skip such bos (a DSB makes
+the CPU's writes complete), BO_SYNC is a barrier only. BO_CREATE reports
+it with bit 63 of the returned size; without the flag, or if the
+write-combined buffer or mapping cannot be made, the bo is an ordinary one.
+
+Every 10 s the log says how many pages the submits flushed (imported
+surfaces / created bos) and how long it took.
+---
+ iokit/Kernel/arm/SweetMali.cpp | 93 ++++++++++++++++++++++++++++++----
+ 1 file changed, 83 insertions(+), 10 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index d317ecc..cdaf37b 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -12,6 +12,9 @@
+  *   3 VM_BIND        in: vm id, op flags (panthor: bit 0 read-only, bit 1 no-exec, bit 2 uncached; type in
+  *                    bits 28-31: 0 map, 1 unmap), bo handle, bo offset, va, size. Synchronous.
+  *   4 BO_CREATE      in: size, flags                              out: handle, size, user address
++ *                    flags bit 8 (SM_BO_WC, xnu 0330): the memory write-combined for the CPU (panthor's default
++ *                    without DRM_PANTHOR_BO_WB_MMAP): CPU writes go straight to memory, so submits need no cache
++ *                    flush for it and the CPU reads what the GPU wrote; out size then has bit 63 set
+  *   5 BO_CLOSE       in: handle (the memory stays while a VM maps it)
+  *   6 GROUP_CREATE   struct in: struct sm_group_create             out: group handle
+  *   7 GROUP_DESTROY  in: group handle
+@@ -120,6 +123,8 @@ struct sm_group_submit {
+ #define SM_BIND_NOEXEC          (1u << 1)
+ #define SM_BIND_UNCACHED        (1u << 2)
+ #define SM_BIND_TYPE(f)         ((f) >> 28)
++#define SM_BO_WC                (1u << 8)
++#define SM_BO_WC_DONE           (1ull << 63)    /* in BO_CREATE's out size */
+ 
+ /* ------------------------------------------------------------------------------------------- state */
+ 
+@@ -160,6 +165,7 @@ struct sm_bo {
+ 	IOMemoryDescriptor *imd;        /* imports: the surface's memory, prepared */
+ 	OSObject *surface;              /* imports: the SweetSurface, retained */
+ 	bool physical;                  /* imported unmanaged memory (the panel): no CPU writes to track */
++	bool wc;                        /* write-combined for the CPU (SM_BO_WC): no CPU cache to flush */
+ };
+ 
+ struct sm_map {
+@@ -430,21 +436,57 @@ sm_bo_unref(struct sm_bo *b)
+ }
+ 
+ /* CPU writes since the last submit to memory, so the GPU reads them (pages the user wrote: modified bit) */
+-static void
++static uint32_t
+ sm_bo_flush_written(struct sm_bo *b, uint64_t off, uint64_t size)
+ {
+-	if (b->physical) {
+-		return;
++	if (b->physical || b->wc) {
++		return 0;
+ 	}
++	uint32_t n = 0;
+ 	for (uint64_t p = off / page_size; p < b->npages && p * page_size < off + size; p++) {
+ 		ppnum_t pn = (ppnum_t)(b->pa[p] >> PAGE_SHIFT);
+ 		if (!pmap_valid_page(pn)) {
+ 			flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
++			n++;
+ 		} else if (pmap_is_modified(pn)) {
+ 			pmap_clear_modify(pn);
+ 			flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
++			n++;
+ 		}
+ 	}
++	return n;
++}
++
++/* Every 10 s: what the submits' CPU cache flushes cost (sweetprof: a third of backboardd's time in
++ * FlushPoC_DcacheRegion under submit, before 0330) */
++static struct {
++	uint64_t t0, abs;
++	uint32_t submits, pages_imported, pages_created, wc_bos;
++} gFlushStat;
++
++static void
++sm_flush_stat(uint64_t abs, uint32_t imported, uint32_t created)
++{
++	uint64_t now = mach_absolute_time(), ns = 0;
++	if (gFlushStat.t0 == 0) {
++		gFlushStat.t0 = now;
++	}
++	gFlushStat.abs += abs;
++	gFlushStat.submits++;
++	gFlushStat.pages_imported += imported;
++	gFlushStat.pages_created += created;
++	absolutetime_to_nanoseconds(now - gFlushStat.t0, &ns);
++	if (ns >= 10000000000ull) {
++		uint64_t fns = 0;
++		absolutetime_to_nanoseconds(gFlushStat.abs, &fns);
++		printf("SWEET GPU: submit flushes in %llu s: %u submits, %u pages of imported surfaces, %u pages of "
++		    "created bos, %llu us (%u write-combined bos created)\n", ns / 1000000000ull, gFlushStat.submits,
++		    gFlushStat.pages_imported, gFlushStat.pages_created, fns / 1000, gFlushStat.wc_bos);
++		uint32_t wc = gFlushStat.wc_bos;
++		bzero(&gFlushStat, sizeof(gFlushStat));
++		gFlushStat.t0 = now;
++		gFlushStat.wc_bos = wc;
++	}
+ }
+ 
+ /* ------------------------------------------------------------------------------------------- VMs */
+@@ -1003,7 +1045,7 @@ SweetMaliUserClient::boImport(uint32_t id, uint64_t *out)
+ }
+ 
+ IOReturn
+-SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *out)
++SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags, uint64_t *out)
+ {
+ 	size = round_page_64(size);
+ 	if (size == 0 || size > SM_MAX_BO_BYTES || fBoBytes + size > SM_CLIENT_BYTES) {
+@@ -1022,8 +1064,14 @@ SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *
+ 	b->refs = 1;
+ 	b->size = size;
+ 	b->owner = this;
+-	b->md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
+-	    size, page_size);
++	bool wc = (flags & SM_BO_WC) != 0;
++	b->md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
++	    (wc ? kIOMapWriteCombineCache : 0), size, page_size);
++	if (b->md == NULL && wc) {
++		wc = false;     /* no write-combined buffer: an ordinary one, flushed at submits */
++		b->md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut |
++		    kIOMemoryKernelUserShared, size, page_size);
++	}
+ 	b->npages = (uint32_t)(size / page_size);
+ 	b->pa = b->md ? (uint64_t *)IOMallocData(b->npages * sizeof(uint64_t)) : NULL;
+ 	bool ok = b->pa != NULL;
+@@ -1039,7 +1087,16 @@ SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *
+ 			flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
+ 		}
+ 	}
+-	b->umap = ok ? b->md->createMappingInTask(fTask, 0, kIOMapAnywhere) : NULL;
++	b->umap = ok ? b->md->createMappingInTask(fTask, 0, kIOMapAnywhere | (wc ? kIOMapWriteCombineCache : 0)) : NULL;
++	if (b->umap == NULL && ok && wc) {
++		static int logged;
++		if (logged++ < 3) {
++			printf("SWEET GPU: BO_CREATE %#llx: no write-combined user mapping, an ordinary one\n",
++			    (unsigned long long)size);
++		}
++		wc = false;
++		b->umap = b->md->createMappingInTask(fTask, 0, kIOMapAnywhere);
++	}
+ 	if (b->umap == NULL) {
+ 		if (b->pa == NULL) {
+ 			b->npages = 0;
+@@ -1049,9 +1106,11 @@ SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *
+ 	}
+ 	fBos[h] = b;
+ 	b->acct = size;
++	b->wc = wc;
++	gFlushStat.wc_bos += wc;
+ 	fBoBytes += size;
+ 	out[0] = h + 1;
+-	out[1] = size;
++	out[1] = size | (wc ? SM_BO_WC_DONE : 0);
+ 	out[2] = b->umap->getAddress();
+ 	return kIOReturnSuccess;
+ }
+@@ -1078,6 +1137,10 @@ SweetMaliUserClient::boSync(const uint64_t *in)
+ 	if (b == NULL || in[1] > b->size || in[2] > b->size - in[1]) {
+ 		return kIOReturnBadArgument;
+ 	}
++	if (b->wc) {
++		__builtin_arm_dsb(0xf);
++		return kIOReturnSuccess;        /* write-combined: the CPU has no lines of it to clean or drop */
++	}
+ 	/* by physical page: the lines of every alias go */
+ 	uint64_t end = in[1] + in[2];
+ 	for (uint64_t o = in[1] & ~63ull; o < end;) {
+@@ -1192,11 +1255,21 @@ SweetMaliUserClient::submit(const struct sm_group_submit *in, uint32_t len, uint
+ 			return kIOReturnBadArgument;
+ 		}
+ 	}
+-	/* the CPU's writes to anything this VM maps, out to memory */
++	/* the CPU's writes to anything this VM maps, out to memory (write-combined bos: their writes only need to
++	 * be complete, which the barrier does) */
++	__builtin_arm_dsb(0xf);
+ 	struct sm_vm *v = &gVms[g->vm];
++	uint64_t ft0 = mach_absolute_time();
++	uint32_t fimp = 0, fown = 0;
+ 	for (uint32_t m = 0; m < v->nmaps; m++) {
+-		sm_bo_flush_written(v->maps[m].bo, v->maps[m].bo_off, v->maps[m].size);
++		uint32_t n = sm_bo_flush_written(v->maps[m].bo, v->maps[m].bo_off, v->maps[m].size);
++		if (v->maps[m].bo->surface != NULL) {
++			fimp += n;
++		} else {
++			fown += n;
++		}
+ 	}
++	sm_flush_stat(mach_absolute_time() - ft0, fimp, fown);
+ 	struct wp210_mali_info info;
+ 	wp210_mali_info(&info);
+ 	uint32_t kicked = 0;
+-- 
+2.43.0
+
