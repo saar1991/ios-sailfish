@@ -26,6 +26,7 @@ enum {
 	SM_TILER_HEAP_DESTROY = 14,     /* in: heap handle (xnu 0323) */
 	SM_DEBUG_READ = 15,             /* in: vm id, GPU VA, size (<= 4096); struct out: the memory; out: bytes mapped
 	                                 * (xnu 0325) */
+	SM_BO_IMPORT = 16,              /* in: IOSurface id; out: handle, size (xnu 0327) */
 };
 
 #define SM_BIND_READONLY        (1u << 0)

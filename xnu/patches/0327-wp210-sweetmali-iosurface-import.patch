@@ -1,0 +1,228 @@
+From 4d606ed977a519a104a53d400f0adb60fb86484e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 14:24:14 +0200
+Subject: [PATCH] wp210 GPU: SweetMali BO_IMPORT (selector 16): an IOSurface's
+ memory as a bo
+
+For EAGL on Mesa panfrost (CoreAnimation in backboardd rendering on the
+GPU): the surface's memory descriptor is prepared (wired) for the bo's
+life, its pages mapped by VM_BIND like any bo. CPU writes in any process
+show in the pages' modified bits and are flushed at a submit; unmanaged
+memory (the panel) is not tracked. Imports do not count toward the
+client's bo budget.
+---
+ iokit/Kernel/arm/SweetMali.cpp | 111 ++++++++++++++++++++++++++++++---
+ 1 file changed, 102 insertions(+), 9 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index b81cfb1..e90a35c 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -24,6 +24,8 @@
+  *                    out: heap handle, heap context GPU VA, first chunk GPU VA (panthor TILER_HEAP_CREATE)
+  *  14 HEAP_DESTROY   in: heap handle
+  *  15 DEBUG_READ     in: vm, GPU VA, size (<= 4096)  struct out: the memory there  out: bytes mapped
++ *  16 BO_IMPORT      in: IOSurface id                  out: handle, size (the surface's memory, wired; the
++ *                    caller uses its own IOSurface mapping)
+  * Tiler heaps grow on the firmware's TILER_OOM (panthor_heap_grow) up to max chunks while fewer than "target in
+  * flight" render passes are pending; otherwise the reply is "no memory" and the firmware waits or calls the
+  * stream's exception handler (Mesa's incremental rendering).
+@@ -51,6 +53,7 @@
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+ #include "../../../bsd/dev/wp210_gpu.h"
++#include "SweetSurface.h"
+ 
+ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+@@ -147,8 +150,11 @@ struct sm_bo {
+ 	IOMemoryMap *umap;
+ 	uint64_t *pa;                   /* one per kernel page */
+ 	uint32_t npages, refs;          /* refs: the handle + each VM mapping */
+-	uint64_t size;
++	uint64_t size, acct;            /* acct: bytes counted in the owner's fBoBytes (0 for imports) */
+ 	SweetMaliUserClient *owner;
++	IOMemoryDescriptor *imd;        /* imports: the surface's memory, prepared */
++	OSObject *surface;              /* imports: the SweetSurface, retained */
++	bool physical;                  /* imported unmanaged memory (the panel): no CPU writes to track */
+ };
+ 
+ struct sm_map {
+@@ -410,6 +416,11 @@ sm_bo_unref(struct sm_bo *b)
+ 		IOFreeData(b->pa, b->npages * sizeof(uint64_t));
+ 	}
+ 	OSSafeReleaseNULL(b->md);
++	if (b->imd != NULL) {
++		b->imd->complete();
++		OSSafeReleaseNULL(b->imd);
++	}
++	OSSafeReleaseNULL(b->surface);
+ 	IOFreeType(b, struct sm_bo);
+ }
+ 
+@@ -417,6 +428,9 @@ sm_bo_unref(struct sm_bo *b)
+ static void
+ sm_bo_flush_written(struct sm_bo *b, uint64_t off, uint64_t size)
+ {
++	if (b->physical) {
++		return;
++	}
+ 	for (uint64_t p = off / page_size; p < b->npages && p * page_size < off + size; p++) {
+ 		ppnum_t pn = (ppnum_t)(b->pa[p] >> PAGE_SHIFT);
+ 		if (!pmap_valid_page(pn)) {
+@@ -707,6 +721,8 @@ class SweetMaliUserClient : public IOUserClient {
+ 	IOReturn vmBind(const uint64_t *in);
+ 	IOReturn boCreate(uint64_t size, uint64_t flags, uint64_t *out);
+ 	IOReturn boClose(uint64_t handle);
++	IOReturn boSlot(uint32_t *out);
++	IOReturn boImport(uint32_t id, uint64_t *out);
+ 	IOReturn boSync(const uint64_t *in);
+ 	IOReturn groupCreate(const struct sm_group_create *in, uint64_t *out);
+ 	IOReturn submit(const struct sm_group_submit *in, uint32_t len, uint64_t *out, uint32_t *nout);
+@@ -755,7 +771,7 @@ SweetMaliUserClient::clientClose(void)
+ 	}
+ 	for (uint32_t i = 0; i < fBoCap; i++) {
+ 		if (fBos[i] != NULL) {
+-			fBoBytes -= fBos[i]->size;
++			fBoBytes -= fBos[i]->acct;
+ 			OSSafeReleaseNULL(fBos[i]->umap);      /* the task's mapping goes with the handle */
+ 			sm_bo_unref(fBos[i]);
+ 			fBos[i] = NULL;
+@@ -889,13 +905,10 @@ SweetMaliUserClient::vmBind(const uint64_t *in)
+ }
+ 
+ /* out: handle, size, user address */
++/* a free handle slot (index), growing the table */
+ IOReturn
+-SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *out)
++SweetMaliUserClient::boSlot(uint32_t *out)
+ {
+-	size = round_page_64(size);
+-	if (size == 0 || size > SM_MAX_BO_BYTES || fBoBytes + size > SM_CLIENT_BYTES) {
+-		return kIOReturnNoMemory;
+-	}
+ 	uint32_t h = 0;
+ 	while (h < fBoCap && fBos[h] != NULL) {
+ 		h++;
+@@ -916,6 +929,82 @@ SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *
+ 		fBos = n;
+ 		fBoCap = cap;
+ 	}
++	*out = h;
++	return kIOReturnSuccess;
++}
++
++/* out: handle, size. The surface's memory (as SweetGPU's import): wired while the bo lives; CPU writes to it in
++ * any process are seen through the modified bits like a bo's (unmanaged memory, the panel, is not tracked) */
++IOReturn
++SweetMaliUserClient::boImport(uint32_t id, uint64_t *out)
++{
++	SweetSurface *s = sweet_surface_copy(id);
++	if (s == NULL || s->memory == NULL) {
++		OSSafeReleaseNULL(s);
++		return kIOReturnNotFound;
++	}
++	IOMemoryDescriptor *md = s->memory;
++	uint64_t size = md->getLength();
++	uint32_t h = 0;
++	IOReturn r = size == 0 || (size & (page_size - 1)) || size > SM_MAX_BO_BYTES ? kIOReturnBadArgument : boSlot(&h);
++	struct sm_bo *b = r == kIOReturnSuccess ? IOMallocType(struct sm_bo) : NULL;
++	if (b == NULL || md->prepare() != kIOReturnSuccess) {
++		if (b != NULL) {
++			IOFreeType(b, struct sm_bo);
++		}
++		s->release();
++		return r != kIOReturnSuccess ? r : b == NULL ? kIOReturnNoMemory : kIOReturnVMError;
++	}
++	bzero(b, sizeof(*b));
++	b->refs = 1;
++	b->size = size;
++	b->owner = this;
++	md->retain();
++	b->imd = md;
++	b->surface = s;                 /* the reference from sweet_surface_copy */
++	b->npages = (uint32_t)(size / page_size);
++	b->pa = (uint64_t *)IOMallocData(b->npages * sizeof(uint64_t));
++	bool ok = b->pa != NULL;
++	for (uint32_t p = 0; ok && p < b->npages; p++) {
++		IOByteCount seg = 0;
++		b->pa[p] = md->getPhysicalSegment((IOByteCount)p * page_size, &seg, kIOMemoryMapperNone);
++		ok = b->pa[p] != 0 && (b->pa[p] & PAGE_MASK) == 0 && seg >= page_size;
++		if (!ok) {
++			break;
++		}
++		ppnum_t pn = (ppnum_t)(b->pa[p] >> PAGE_SHIFT);
++		if (pmap_valid_page(pn)) {
++			pmap_clear_modify(pn);  /* written from here on: flushed at a submit */
++		} else {
++			b->physical = true;
++		}
++		flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
++	}
++	if (!ok) {
++		if (b->pa == NULL) {
++			b->npages = 0;
++		}
++		sm_bo_unref(b);
++		return kIOReturnVMError;
++	}
++	fBos[h] = b;
++	out[0] = h + 1;
++	out[1] = size;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *out)
++{
++	size = round_page_64(size);
++	if (size == 0 || size > SM_MAX_BO_BYTES || fBoBytes + size > SM_CLIENT_BYTES) {
++		return kIOReturnNoMemory;
++	}
++	uint32_t h = 0;
++	IOReturn sr = boSlot(&h);
++	if (sr != kIOReturnSuccess) {
++		return sr;
++	}
+ 	struct sm_bo *b = IOMallocType(struct sm_bo);
+ 	if (b == NULL) {
+ 		return kIOReturnNoMemory;
+@@ -950,6 +1039,7 @@ SweetMaliUserClient::boCreate(uint64_t size, uint64_t flags __unused, uint64_t *
+ 		return kIOReturnNoMemory;
+ 	}
+ 	fBos[h] = b;
++	b->acct = size;
+ 	fBoBytes += size;
+ 	out[0] = h + 1;
+ 	out[1] = size;
+@@ -965,7 +1055,7 @@ SweetMaliUserClient::boClose(uint64_t handle)
+ 	}
+ 	struct sm_bo *b = fBos[handle - 1];
+ 	fBos[handle - 1] = NULL;
+-	fBoBytes -= b->size;
++	fBoBytes -= b->acct;
+ 	OSSafeReleaseNULL(b->umap);
+ 	sm_bo_unref(b);
+ 	return kIOReturnSuccess;
+@@ -1210,7 +1300,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		uint8_t sin, sout;
+ 	} shape[] = {
+ 		{ 0, 0 }, { 1, 2 }, { 1, 0 }, { 6, 0 }, { 2, 3 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 0, 8 }, { 1, 2 },
+-		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 }, { 3, 1 },
++		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 }, { 3, 1 }, { 1, 2 },
+ 	};
+ 	if (selector >= sizeof(shape) / sizeof(shape[0]) || a->scalarInputCount != shape[selector].sin ||
+ 	    a->scalarOutputCount < shape[selector].sout) {
+@@ -1332,6 +1422,9 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		a->structureOutputSize = (uint32_t)size;
+ 		break;
+ 	}
++	case 16:
++		r = boImport((uint32_t)in[0], out);
++		break;
+ 	}
+ 	IOLockUnlock(gLock);
+ 	return r;
+-- 
+2.43.0
+

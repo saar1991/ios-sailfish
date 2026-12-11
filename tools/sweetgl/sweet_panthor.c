@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <mach/mach.h>
+#include <mach/vm_page_size.h>
 #include <IOKit/IOKitLib.h>
 
 #include "xf86drm.h"
@@ -187,14 +188,80 @@ sweet_panthor_bo_gpu_done(int fd, uint32_t handle)
 	}
 }
 
+/* A bo for an IOSurface's memory (xnu 0327 BO_IMPORT); map: the caller's mapping of the surface (its start page is
+ * the bo's CPU mapping). 0 or -errno. */
 int
 sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, uint64_t *size)
 {
-	(void)surface_id;
-	(void)map;
-	(void)handle;
-	(void)size;
-	return -ENOSYS;         /* needs a SweetMali IOSurface import */
+	if (conn == 0) {
+		return -ENODEV;
+	}
+	uint64_t in[1] = { surface_id }, out[2];
+	int r = sm_call(SM_BO_IMPORT, in, 1, out, 2);
+	DBG("sweetgl: pan BO_IMPORT surface %u (mapped at %#llx): %d: bo %u, %#llx bytes", surface_id,
+	    (unsigned long long)map, r, r == 0 ? (uint32_t)out[0] : 0, (unsigned long long)(r == 0 ? out[1] : 0));
+	if (r != 0) {
+		return r;
+	}
+	pthread_mutex_lock(&lock);
+	bo_set_locked((uint32_t)out[0], map & ~(uint64_t)vm_page_mask, out[1]);
+	pthread_mutex_unlock(&lock);
+	*handle = (uint32_t)out[0];
+	*size = out[1];
+	return 0;
+}
+
+/*
+ * dma-buf stand-ins: Mesa panfrost imports and exports bos through fds (drmPrimeFDToHandle, then the size by
+ * lseek: mesa-pan.patch asks sweet_panthor_fd_size instead). An fd here is a dup of /dev/null remembered with
+ * its bo; its owner closes it. A recycled fd number is simply re-registered.
+ */
+struct prime_fd {
+	int fd;
+	uint32_t handle;
+	uint64_t size;
+};
+static struct prime_fd primes[64];
+
+int sweet_panthor_handle_fd(uint32_t handle);
+int
+sweet_panthor_handle_fd(uint32_t handle)
+{
+	int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return -1;
+	}
+	pthread_mutex_lock(&lock);
+	int slot = -1;
+	for (int i = 0; i < 64; i++) {
+		if (primes[i].handle != 0 && primes[i].fd == fd) {
+			primes[i].handle = 0;   /* a closed fd's number, reused */
+		}
+		if (primes[i].handle == 0 && slot < 0) {
+			slot = i;
+		}
+	}
+	if (slot < 0) {
+		slot = fd % 64;                 /* full: evict */
+	}
+	primes[slot] = (struct prime_fd){ .fd = fd, .handle = handle, .size = handle < nbos ? bos[handle].size : 0 };
+	pthread_mutex_unlock(&lock);
+	return fd;
+}
+
+size_t sweet_panthor_fd_size(int fd);
+size_t
+sweet_panthor_fd_size(int fd)
+{
+	size_t size = 0;
+	pthread_mutex_lock(&lock);
+	for (uint32_t i = 0; i < 64; i++) {
+		if (primes[i].handle != 0 && primes[i].fd == fd) {
+			size = primes[i].size;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return size;
 }
 
 /* ---------------------------------------------------------------- fences */
@@ -592,8 +659,33 @@ int drmSyncobjHandleToFD(int fd, uint32_t h, int *o) { (void)fd; (void)h; (void)
 int drmSyncobjFDToHandle(int fd, int o, uint32_t *h) { (void)fd; (void)o; (void)h; return -ENOSYS; }
 int drmSyncobjImportSyncFile(int fd, uint32_t h, int s) { (void)fd; (void)h; (void)s; return -ENOSYS; }
 int drmSyncobjExportSyncFile(int fd, uint32_t h, int *s) { (void)fd; (void)h; (void)s; return -ENOSYS; }
-int drmPrimeHandleToFD(int fd, uint32_t h, uint32_t f, int *p) { (void)fd; (void)h; (void)f; (void)p; return -ENOSYS; }
-int drmPrimeFDToHandle(int fd, int p, uint32_t *h) { (void)fd; (void)p; (void)h; return -ENOSYS; }
+int
+drmPrimeHandleToFD(int fd, uint32_t h, uint32_t f, int *p)
+{
+	(void)fd;
+	(void)f;
+	*p = sweet_panthor_handle_fd(h);
+	return *p < 0 ? -errno : 0;
+}
+
+int
+drmPrimeFDToHandle(int fd, int p, uint32_t *h)
+{
+	(void)fd;
+	pthread_mutex_lock(&lock);
+	uint32_t handle = 0;
+	for (uint32_t i = 0; i < 64; i++) {
+		if (primes[i].handle != 0 && primes[i].fd == p) {
+			handle = primes[i].handle;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	if (handle == 0) {
+		return -EBADF;
+	}
+	*h = handle;
+	return 0;
+}
 
 /* ---------------------------------------------------------------- the ioctls */
 

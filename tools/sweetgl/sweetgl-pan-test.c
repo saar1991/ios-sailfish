@@ -8,15 +8,20 @@
  *   4. a triangle made from gl_VertexID, no vertex buffer (vertex shading, tiler, fragment shading)
  *   5. the same triangle from a vertex buffer the CPU filled
  *   6. sweetgl_selftest(): the 256x256 version of 5
+ *   7. IOSurfaces (as CoreAnimation uses them, xnu 0327): the GPU draws the triangle into a BGRA surface, read by
+ *      the CPU; a surface the CPU filled is drawn as a texture and read back
  *
  *   sweetgl-pan-test [PAN_MESA_DEBUG flags, e.g. "sync,trace", or "-"] [steps, e.g. "4" or "146"; default all]
  *   SWEET_PANTHOR_FLUSHALL=1 sweetgl-pan-test: every bo is pushed out of the CPU caches before each submit
  *   SWEET_PANTHOR_DUMP=1 sweetgl-pan-test: after each job, the tiler heap and geometry buffer as the GPU sees them
  */
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <GLES3/gl31.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
 
 #include "sweetgl.h"
 
@@ -261,6 +266,125 @@ triangle_test(int from_buffer)
 	return ok;
 }
 
+bool sgl_test_bind_iosurface(IOSurfaceRef s, GLenum target);
+
+static IOSurfaceRef
+new_surface(int w, int h)
+{
+	int bpe = 4, bpr = w * 4, fmt = 'BGRA';
+	const void *k[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow,
+		            kIOSurfacePixelFormat };
+	CFNumberRef v[5] = { CFNumberCreate(NULL, kCFNumberIntType, &w), CFNumberCreate(NULL, kCFNumberIntType, &h),
+		             CFNumberCreate(NULL, kCFNumberIntType, &bpe), CFNumberCreate(NULL, kCFNumberIntType, &bpr),
+		             CFNumberCreate(NULL, kCFNumberIntType, &fmt) };
+	CFDictionaryRef d = CFDictionaryCreate(NULL, k, (const void **)v, 5, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	IOSurfaceRef s = IOSurfaceCreate(d);
+	CFRelease(d);
+	for (int i = 0; i < 5; i++) {
+		CFRelease(v[i]);
+	}
+	return s;
+}
+
+static int
+surface_tests(void)
+{
+	static const char *vs_id =
+	    "#version 300 es\nvoid main() {\n"
+	    "  vec2 p = vec2(gl_VertexID == 1 ? 1.0 : -1.0, gl_VertexID == 2 ? 1.0 : -1.0);\n"
+	    "  gl_Position = vec4(p, 0.0, 1.0);\n}\n";
+	static const char *fs_red =
+	    "#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main() { c = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+	static const char *vs_quad =
+	    "#version 300 es\nout vec2 uv;\nvoid main() {\n"
+	    "  vec2 p = vec2((gl_VertexID & 1) != 0 ? 1.0 : -1.0, (gl_VertexID & 2) != 0 ? 1.0 : -1.0);\n"
+	    "  uv = p * 0.5 + 0.5;\n  gl_Position = vec4(p, 0.0, 1.0);\n}\n";
+	static const char *fs_tex =
+	    "#version 300 es\nprecision mediump float;\nin vec2 uv;\nuniform sampler2D t;\nout vec4 c;\n"
+	    "void main() { c = texture(t, uv); }\n";
+	int ok = 1;
+
+	/* 7a: the GPU renders into a surface; the CPU reads it */
+	IOSurfaceRef s = new_surface(64, 64);
+	if (s == NULL) {
+		fprintf(stderr, "sweetgl-pan-test: 7 IOSurfaceCreate failed -> WRONG\n");
+		return 0;
+	}
+	GLuint tex, fbo;
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	bool bound = sgl_test_bind_iosurface(s, GL_TEXTURE_2D);
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	GLenum fbs = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	glViewport(0, 0, 64, 64);
+	GLuint p = program(vs_id, fs_red, NULL);
+	glUseProgram(p);
+	glClearColor(0, 0, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glFinish();
+	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+	const uint8_t *m = IOSurfaceGetBaseAddress(s);
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+	int red = 0, blue = 0;
+	for (int y = 0; y < 64; y++) {
+		for (int x = 0; x < 64; x++) {
+			const uint8_t *q = m + y * bpr + x * 4;        /* B G R A */
+			red += q[0] == 0 && q[1] == 0 && q[2] == 255 && q[3] == 255;
+			blue += q[0] == 255 && q[1] == 0 && q[2] == 0 && q[3] == 255;
+		}
+	}
+	fprintf(stderr, "sweetgl-pan-test: 7a GPU draws into IOSurface %u (bound %d, fbo %#x, err %#x): row 0 starts "
+	    "%02x%02x%02x%02x, %d red, %d blue of 4096 -> %s\n", IOSurfaceGetID(s), bound, fbs, glGetError(), m[0], m[1],
+	    m[2], m[3], red, blue, red > 1900 && red < 2200 && red + blue == 4096 ? "OK" : "WRONG");
+	ok &= red > 1900 && red < 2200 && red + blue == 4096;
+	IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+	glUseProgram(0);
+	glDeleteProgram(p);
+	glDeleteFramebuffers(1, &fbo);
+	glDeleteTextures(1, &tex);
+	CFRelease(s);
+
+	/* 7b: the CPU fills a surface (green, a white top-left texel); the GPU samples it into a texture */
+	s = new_surface(64, 64);
+	IOSurfaceLock(s, 0, NULL);
+	uint8_t *w = IOSurfaceGetBaseAddress(s);
+	bpr = IOSurfaceGetBytesPerRow(s);
+	for (int y = 0; y < 64; y++) {
+		for (int x = 0; x < 64; x++) {
+			uint8_t *q = w + y * bpr + x * 4;
+			q[0] = 0, q[1] = 255, q[2] = 0, q[3] = 255;
+		}
+	}
+	IOSurfaceUnlock(s, 0, NULL);
+	GLuint src;
+	glGenTextures(1, &src);
+	glBindTexture(GL_TEXTURE_2D, src);
+	bound = sgl_test_bind_iosurface(s, GL_TEXTURE_2D);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	color_fbo(0);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, src);
+	p = program(vs_quad, fs_tex, NULL);
+	glUseProgram(p);
+	glUniform1i(glGetUniformLocation(p, "t"), 0);
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	read_back();
+	ok &= check("7b CPU-filled IOSurface sampled by the GPU (green)", 0, 255, 0, 255, glGetError());
+	fprintf(stderr, "sweetgl-pan-test: 7b surface %u bound %d\n", IOSurfaceGetID(s), bound);
+	glUseProgram(0);
+	glDeleteProgram(p);
+	glDeleteTextures(1, &src);
+	CFRelease(s);
+	return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -269,7 +393,7 @@ main(int argc, char **argv)
 	if (argc > 1 && strcmp(argv[1], "-") != 0) {
 		setenv("PAN_MESA_DEBUG", argv[1], 1);
 	}
-	const char *steps = argc > 2 ? argv[2] : "123456";
+	const char *steps = argc > 2 ? argv[2] : "1234567";
 	if (!sweetgl_init()) {
 		fprintf(stderr, "sweetgl-pan-test: no GPU screen (SweetMali service, firmware?)\n");
 		return 1;
@@ -283,12 +407,13 @@ main(int argc, char **argv)
 	int r2 = strchr(steps, '2') || strchr(steps, '3') ? compute_tests() : 1;
 	int r4 = strchr(steps, '4') ? triangle_test(0) : 1;
 	int r5 = strchr(steps, '5') ? triangle_test(1) : 1;
+	int r7 = strchr(steps, '7') ? surface_tests() : 1;
 	sweetgl_make_current(NULL);
 	sweetgl_destroy(c);
 	int ok = strchr(steps, '6') ? sweetgl_selftest() : r1 && r2 && r4 && r5;
 	fprintf(stderr, "sweetgl-pan-test: clears %s, compute %s, triangle from gl_VertexID %s, from a buffer %s, "
-	    "selftest %s\n", r1 ? "OK" : "WRONG", r2 ? "OK" : "WRONG", r4 ? "OK" : "WRONG", r5 ? "OK" : "WRONG",
-	    ok ? "OK" : "WRONG");
+	    "selftest %s, IOSurfaces %s\n", r1 ? "OK" : "WRONG", r2 ? "OK" : "WRONG", r4 ? "OK" : "WRONG",
+	    r5 ? "OK" : "WRONG", ok ? "OK" : "WRONG", r7 ? "OK" : "WRONG");
 	printf("%s\n", ok ? "SELFTEST OK" : "SELFTEST FAILED");
 	return ok ? 0 : 2;
 }

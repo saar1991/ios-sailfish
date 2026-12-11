@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/vm_page_size.h>
 #include <mach/mach_time.h>
@@ -1673,9 +1674,19 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 			.array_size = 1,
 			.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHARED,
 		};
+#ifdef SWEETGL_PANFROST
+		/* panfrost imports fds only: sweet_panthor's stand-in for a dma-buf of the bo (Mesa takes the
+		 * handle; the fd is ours to close) */
+		int prime_fd = sweet_panthor_handle_fd(handle);
+#endif
 		struct winsys_handle wh = {
+#ifdef SWEETGL_PANFROST
+			.type = WINSYS_HANDLE_TYPE_FD,
+			.handle = (unsigned)prime_fd,
+#else
 			.type = WINSYS_HANDLE_TYPE_KMS,
 			.handle = handle,
+#endif
 			.stride = (unsigned)pitch,
 			/* client-memory surfaces start inside their first page (kernel 0157) */
 			.offset = (unsigned)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, plane) & vm_page_mask),
@@ -1685,6 +1696,11 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		/* takes over the handle: closed with the resource, or now on failure */
 		step = "mesa layout";
 		img.res = screen->resource_from_handle(screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+#ifdef SWEETGL_PANFROST
+		if (prime_fd >= 0) {
+			close(prime_fd);
+		}
+#endif
 		surf_res_put(&key, img.res);
 	}
 	if (img.res == NULL) {
@@ -1713,6 +1729,14 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		    IOSurfaceGetID(s), w, h, pitch, e);
 	}
 	return e == GL_NO_ERROR;
+}
+
+/* sweetgl-pan-test: an IOSurface as the storage of the texture bound to target, the way attachImage does it */
+bool sgl_test_bind_iosurface(IOSurfaceRef s, GLenum target);
+bool
+sgl_test_bind_iosurface(IOSurfaceRef s, GLenum target)
+{
+	return bind_surface(s, target, 0, 0, 0, "test");
 }
 
 /* ---- EAGLContext ---- */

@@ -75,6 +75,24 @@ index 25bdb43..9b2e99e 100644
     /* Snapshot the last rendering out fence. We'd rather have another
      * syncobj instead of a sync file, but this is all we get.
      * (HandleToFD/FDToHandle just gives you another syncobj ID for the
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index eac10b2..77b3a4b 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -169,7 +169,13 @@ pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+ 
+       p_atomic_inc(&bo->refcnt);
+    } else {
++#ifdef __APPLE__
++      /* iOS (tools/sweetgl/sweet_panthor.c): no dma-bufs, the fd stands for a bo */
++      extern size_t sweet_panthor_fd_size(int fd);
++      size_t size = sweet_panthor_fd_size(fd);
++#else
+       size_t size = lseek(fd, 0, SEEK_END);
++#endif
+       if (size == 0 || size == (size_t)-1) {
+          mesa_loge("invalid dmabuf size");
+          goto err_close_handle;
 diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
 index 4a9043e..d2d00b6 100644
 --- a/src/panfrost/lib/kmod/pan_kmod.h
@@ -97,7 +115,7 @@ index 4a9043e..d2d00b6 100644
        mesa_loge("mmap(..., size=%" PRIu64 ", prot=%d, flags=0x%x) failed: %s",
                  bo->size, prot, flags, strerror(errno));
 diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
-index 30c7fc6..fbf698e 100644
+index 30c7fc6..2fe2287 100644
 --- a/src/panfrost/lib/kmod/panthor_kmod.c
 +++ b/src/panfrost/lib/kmod/panthor_kmod.c
 @@ -260,8 +260,14 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
@@ -115,7 +133,7 @@ index 30c7fc6..fbf698e 100644
     if (panthor_dev->flush_id == MAP_FAILED) {
        mesa_loge("failed to mmap the LATEST_FLUSH_ID register (err=%d)", errno);
        goto err_free_dev;
-@@ -307,7 +313,9 @@ panthor_kmod_dev_destroy(struct pan_kmod_dev *dev)
+@@ -307,11 +313,21 @@ panthor_kmod_dev_destroy(struct pan_kmod_dev *dev)
     struct panthor_kmod_dev *panthor_dev =
        container_of(dev, struct panthor_kmod_dev, base);
  
@@ -125,6 +143,64 @@ index 30c7fc6..fbf698e 100644
     pan_kmod_dev_cleanup(dev);
     pan_kmod_free(dev->allocator, panthor_dev);
  }
+ 
++#ifdef __APPLE__
++/* iOS (tools/sweetgl/sweet_panthor.c): no dma-buf implicit sync; imported and exported bos (IOSurfaces) are
++ * synchronized like private ones, through their own timeline syncobj */
++#define PANTHOR_BO_SHARED(flags) false
++#else
++#define PANTHOR_BO_SHARED(flags) ((flags) & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED))
++#endif
++
+ static struct pan_kmod_va_range
+ panthor_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
+ {
+@@ -482,12 +498,17 @@ panthor_kmod_bo_export(struct pan_kmod_bo *bo, int dmabuf_fd)
+       container_of(bo, struct panthor_kmod_bo, base);
+ 
+    bool shared =
+-      bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
++      PANTHOR_BO_SHARED(bo->flags);
+ 
+    /* If the BO wasn't already shared, we migrate our internal sync points to
+     * the dmabuf itself, so implicit sync can work correctly after this point.
++    * (iOS: no dma-bufs; the bo keeps its own sync points.)
+     */
++#ifdef __APPLE__
++   if (false) {
++#else
+    if (!shared) {
++#endif
+       if (panthor_bo->sync.read_point || panthor_bo->sync.write_point) {
+          struct dma_buf_import_sync_file isync = {
+             .flags = DMA_BUF_SYNC_RW,
+@@ -547,7 +568,7 @@ panthor_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns,
+    struct panthor_kmod_bo *panthor_bo =
+       container_of(bo, struct panthor_kmod_bo, base);
+    bool shared =
+-      bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
++      PANTHOR_BO_SHARED(bo->flags);
+ 
+    if (shared) {
+       /* If the object is shared, we have to do this export sync-file dance
+@@ -652,7 +673,7 @@ panthor_kmod_bo_attach_sync_point(struct pan_kmod_bo *bo, uint32_t sync_handle,
+          ? container_of(bo->exclusive_vm, struct panthor_kmod_vm, base)
+          : NULL;
+    bool shared =
+-      bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
++      PANTHOR_BO_SHARED(bo->flags);
+ 
+    if (shared) {
+       /* Reconciling explicit/implicit sync again: we need to import the
+@@ -724,7 +745,7 @@ panthor_kmod_bo_get_sync_point(struct pan_kmod_bo *bo, uint32_t *sync_handle,
+    struct panthor_kmod_bo *panthor_bo =
+       container_of(bo, struct panthor_kmod_bo, base);
+    bool shared =
+-      bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
++      PANTHOR_BO_SHARED(bo->flags);
+ 
+    if (shared) {
+       /* Explicit/implicit sync reconciliation point. We need to export
 diff --git a/src/panfrost/libpan/meson.build b/src/panfrost/libpan/meson.build
 index dfe40ff..34892a4 100644
 --- a/src/panfrost/libpan/meson.build
