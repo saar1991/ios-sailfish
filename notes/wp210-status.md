@@ -2384,3 +2384,14 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - A failed group start now terminates the group.
   - After a good first kick, gpu 9 sends a second one: MOVE48 d8 = result + 0x40, MOVE32 r10 = 1, then SYNC_ADD32 (opcode 37: data register bits 32-39, address pair 40-47, scope 1-2 = 0 system, wait mask 16-31, signal slot 48-51), then WAIT 0xff. The 32-bit sync object at result + 0x40 must become 1.
   - Same test as 0320 (boot image gpu10).
+- **0321 test (2026-12-11 07:18, sweetlog-gpu10.bin): THE GPU RUNS OUR COMMAND STREAMS (stage 2 complete).**
+  - **`gpu 6` / `gpu 8`:** as before. Boot took 58 us, the configuration ack 41 us, the ping 16 us.
+  - **`gpu 9`, setup:** the AS1 UPDATE sets MMU_IRQ_RAWSTAT 0x20000 (command completed, as expected). **Group 0 START was acknowledged after 44 us**: CSG_ACK 0x11, CS_ACK 1, CS_ACTIVE 1, JOB_IRQ_RAWSTAT 0x1 (the CSG 0 interrupt).
+  - **First kick:** the result page read **0xcafe1234 0x600df00d 42 us after doorbell 1**. EXTRACT 40, and CSG_ACK became 0x20000011: the firmware toggled bit 29 (CSG IDLE event).
+  - **Second kick: the SYNC_ADD32 sync object became 1 after 29 us.** EXTRACT 72, and CSG_ACK became 0x30000011 (bit 28, SYNC_UPDATE event).
+  - **Clean shutdown:** TERMINATE was acknowledged after 58 us (CS_ACK 0, ACTIVE 0). No MMU, GPU or CS fault anywhere. `gpu 0` then powered down cleanly.
+  - Mesa source: github.com/mirror/mesa works from this session (sparse clone, 26.2.0-devel at e24dc5b, the same commit sweetgl-sw uses). It has src/panfrost (genxml v10.xml, lib/kmod/panthor_kmod.c, vulkan/csf) and gallium/drivers/panfrost (pan_csf.c).
+- **Stage 3 plan (sent to the user 07:2x):**
+  - **Kernel GPU service:** an IOKit service with the Panthor uAPI semantics, as SweetGPU / sweet_drm.c did for msm on the Pixel. It provides DEV_QUERY, per-client VM on AS1-7 with VM_BIND, BO create/map, GROUP_CREATE / SUBMIT with Panthor's call wrapper (FLUSH_CACHE2, CALL, SYNC_ADD64, ERROR_BARRIER), and later a tiler heap.
+  - **Interrupts:** GPU/MMU/JOB = SPI 0x200/0x201/0x202 = INTIDs 544/545/546 (level), through sweet_spi_attach (pe_fiq.c). No WP210 driver uses interrupts yet.
+  - **User space:** a test tool, then sweet_drm for Panthor (DRM ioctls + syncobjs) and Mesa panfrost gallium (v10 CSF) built through tools/sweetgl.
