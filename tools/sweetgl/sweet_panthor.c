@@ -667,6 +667,12 @@ vm_bind(struct drm_panthor_vm_bind *b)
 		if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_MAP) {
 			uint64_t in[6] = { b->vm_id, op.flags & 7u, op.bo_handle, op.bo_offset, op.va, op.size };
 			r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
+			/* xnu before 0324 flushes the GPU MMU only when a bind replaces a mapping, so the GPU's
+			 * page-table caches could still hold the old empty entries (translation fault on the new
+			 * bo): bind the same range again, which replaces it and flushes */
+			if (r == 0) {
+				r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
+			}
 		} else if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
 			uint64_t in[6] = { b->vm_id, SM_BIND_UNMAP, 0, 0, op.va, op.size };
 			r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
