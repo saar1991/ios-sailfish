@@ -39,6 +39,13 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
 static struct sm_query query;
 
+/* SWEET_PANTHOR_DEBUG=1: every kernel object, submit and wait in the sweetgl log */
+static int dbg = -1;
+#define DBG(...) do { if (dbg) sweet_drm_log(__VA_ARGS__); } while (0)
+/* SWEET_PANTHOR_FLUSHALL=1: before each submit, push every bo out of the CPU caches (not only the pages the
+ * kernel saw written) */
+static int flushall;
+
 /* ---------------------------------------------------------------- kernel calls */
 
 static int
@@ -84,6 +91,13 @@ sweet_drm_open(void)
 	pthread_mutex_unlock(&lock);
 	if (!ok) {
 		return -1;
+	}
+	const char *e = getenv("SWEET_PANTHOR_DEBUG");
+	dbg = e != NULL && e[0] == '1';
+	e = getenv("SWEET_PANTHOR_FLUSHALL");
+	flushall = e != NULL && e[0] == '1';
+	if (flushall) {
+		sweet_drm_log("sweetgl: SWEET_PANTHOR_FLUSHALL: every bo is flushed before each submit");
 	}
 	sweet_drm_log("sweetgl: SweetMali: GPU %#x, %u cores, %u CS registers", query.gpu.gpu_id,
 	    __builtin_popcountll(query.gpu.shader_present), query.csif.cs_reg_count);
@@ -147,7 +161,8 @@ sweet_panthor_bo_gpu_done(int fd, uint32_t handle)
 	pthread_mutex_unlock(&lock);
 	if (size != 0) {
 		uint64_t in[4] = { handle, 0, size, 1 };
-		(void)sm_call(SM_BO_SYNC, in, 4, NULL, 0);
+		int r = sm_call(SM_BO_SYNC, in, 4, NULL, 0);
+		DBG("sweetgl: pan bo %u gpu done: invalidate %#llx bytes: %d", handle, (unsigned long long)size, r);
 	}
 }
 
@@ -502,12 +517,31 @@ wait_common(uint32_t *handles, uint64_t *points, unsigned n, int64_t abs_ns, uns
 	}
 }
 
+static int
+wait_dbg(uint32_t *handles, uint64_t *points, unsigned n, int64_t abs_ns, unsigned flags, uint32_t *first)
+{
+	if (!dbg) {
+		return wait_common(handles, points, n, abs_ns, flags, first);
+	}
+	struct fence f[4];
+	pthread_mutex_lock(&lock);
+	uint32_t nf = n ? wait_fences_locked(handles[0], points ? points[0] : 0, f, 4) : 0;
+	pthread_mutex_unlock(&lock);
+	int64_t t0 = now_ns();
+	int r = wait_common(handles, points, n, abs_ns, flags, first);
+	DBG("sweetgl: pan wait %u objs (first %u point %llu: %u fences, last g%u q%u #%llu)%s: %d after %lld us", n,
+	    n ? handles[0] : 0, (unsigned long long)(n && points ? points[0] : 0), nf, nf ? f[nf - 1].group : 0,
+	    nf ? f[nf - 1].queue : 0, (unsigned long long)(nf ? f[nf - 1].seqno : 0),
+	    abs_ns <= t0 ? " (poll)" : "", r, (long long)((now_ns() - t0) / 1000));
+	return r;
+}
+
 int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_nsec, unsigned flags,
     uint32_t *first_signaled)
 {
 	(void)fd;
-	return wait_common(handles, NULL, num_handles, timeout_nsec, flags, first_signaled);
+	return wait_dbg(handles, NULL, num_handles, timeout_nsec, flags, first_signaled);
 }
 
 int
@@ -515,7 +549,7 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned num
     unsigned flags, uint32_t *first_signaled)
 {
 	(void)fd;
-	return wait_common(handles, points, num_handles, timeout_nsec, flags, first_signaled);
+	return wait_dbg(handles, points, num_handles, timeout_nsec, flags, first_signaled);
 }
 
 int drmSyncobjHandleToFD(int fd, uint32_t h, int *o) { (void)fd; (void)h; (void)o; return -ENOSYS; }
@@ -637,6 +671,9 @@ vm_bind(struct drm_panthor_vm_bind *b)
 			uint64_t in[6] = { b->vm_id, SM_BIND_UNMAP, 0, 0, op.va, op.size };
 			r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
 		}
+		DBG("sweetgl: pan VM_BIND vm %u type %#x flags %#x bo %u+%#llx at %#llx size %#llx: %d", b->vm_id, type,
+		    op.flags & 0xffffu, op.bo_handle, (unsigned long long)op.bo_offset, (unsigned long long)op.va,
+		    (unsigned long long)op.size, r);
 		if (r != 0) {
 			sweet_drm_log("sweetgl: VM_BIND op %u type %#x va %#llx size %#llx: %d", i, type,
 			    (unsigned long long)op.va, (unsigned long long)op.size, r);
@@ -674,12 +711,38 @@ group_create(struct drm_panthor_group_create *g)
 		return kr == kIOReturnNoResources ? -ENOSPC : -EINVAL;
 	}
 	g->group_handle = (uint32_t)h;
+	DBG("sweetgl: pan GROUP_CREATE vm %u: %u queues (ring %u), prio %u, cores %#llx/%#llx/%#llx max %u/%u/%u: group %u",
+	    g->vm_id, g->queues.count, c.queues[0].ringbuf_size, g->priority, (unsigned long long)g->compute_core_mask,
+	    (unsigned long long)g->fragment_core_mask, (unsigned long long)g->tiler_core_mask, g->max_compute_cores,
+	    g->max_fragment_cores, g->max_tiler_cores, g->group_handle);
 	return 0;
+}
+
+static void
+flush_all_bos(void)
+{
+	uint64_t bytes = 0;
+	uint32_t n = 0;
+	pthread_mutex_lock(&lock);
+	for (uint32_t h = 0; h < nbos; h++) {
+		if (bos[h].map != 0 && bos[h].size != 0) {
+			uint64_t in[4] = { h, 0, bos[h].size, 0 };
+			if (sm_call(SM_BO_SYNC, in, 4, NULL, 0) == 0) {
+				bytes += bos[h].size;
+				n++;
+			}
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	DBG("sweetgl: pan flushed all %u bos (%llu KiB)", n, (unsigned long long)(bytes >> 10));
 }
 
 static int
 group_submit(struct drm_panthor_group_submit *g)
 {
+	if (flushall) {
+		flush_all_bos();
+	}
 	for (uint32_t i = 0; i < g->queue_submits.count; i++) {
 		struct drm_panthor_queue_submit qs;
 		obj_elem(&g->queue_submits, i, &qs, sizeof(qs));
@@ -696,6 +759,9 @@ group_submit(struct drm_panthor_group_submit *g)
 			return kr == kIOReturnIOError ? -EIO : -EINVAL;
 		}
 		struct fence f = { .group = g->group_handle, .queue = qs.queue_index, .seqno = out[0] };
+		DBG("sweetgl: pan SUBMIT group %u queue %u: %u bytes at %#llx, flush id %u, %u syncs: job #%llu",
+		    g->group_handle, qs.queue_index, qs.stream_size, (unsigned long long)qs.stream_addr, qs.latest_flush,
+		    qs.syncs.count, (unsigned long long)out[0]);
 		do_signals(&qs.syncs, f);
 	}
 	return 0;
@@ -722,6 +788,8 @@ drmIoctl(int fd, unsigned long request, void *arg)
 			v->id = (uint32_t)out[0];
 			v->user_va_range = out[1];
 		}
+		DBG("sweetgl: pan VM_CREATE: %d: vm %u, user range %#llx", r, r == 0 ? v->id : 0,
+		    (unsigned long long)v->user_va_range);
 		break;
 	}
 	case DRM_IOCTL_PANTHOR_VM_DESTROY: {
@@ -747,6 +815,8 @@ drmIoctl(int fd, unsigned long request, void *arg)
 			bo_set_locked(b->handle, out[2], out[1]);
 			pthread_mutex_unlock(&lock);
 		}
+		DBG("sweetgl: pan BO_CREATE %#llx flags %#x: %d: bo %u at %#llx", (unsigned long long)b->size, b->flags, r,
+		    r == 0 ? b->handle : 0, (unsigned long long)(r == 0 ? out[2] : 0));
 		break;
 	}
 	case DRM_IOCTL_PANTHOR_BO_MMAP_OFFSET: {
@@ -799,6 +869,9 @@ drmIoctl(int fd, unsigned long request, void *arg)
 			t->handle = (uint32_t)out[0];
 			t->tiler_heap_ctx_gpu_va = out[1];
 			t->first_heap_chunk_gpu_va = out[2];
+			DBG("sweetgl: pan TILER_HEAP_CREATE vm %u: %u x %#x bytes (max %u, %u in flight): heap %u, context %#llx, "
+			    "first chunk %#llx", t->vm_id, t->initial_chunk_count, t->chunk_size, t->max_chunks,
+			    t->target_in_flight, t->handle, (unsigned long long)out[1], (unsigned long long)out[2]);
 		} else {
 			sweet_drm_log("sweetgl: TILER_HEAP_CREATE (%u x %u bytes, max %u): %d", t->initial_chunk_count,
 			    t->chunk_size, t->max_chunks, r);
