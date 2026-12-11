@@ -1,0 +1,178 @@
+From 8a8b45aa1627dc91420bc89222996bc000c4e23b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 20:47:38 +0200
+Subject: [PATCH] wp210 GPU: a queue without progress times its group out;
+ SweetMali QUEUE_STATE (selector 17)
+
+The firmware's PROGRESS_TIMER_EVENT (a stream ran without progress for
+GLB_PROGRESS_TIMER) was acknowledged with the other CSG events and nothing
+else, so a stuck job left its waiters waiting forever. Now it is logged
+with every queue's state and times the group out (TIMEDOUT | FATAL_FAULT,
+every queue fatal), as panthor's csg_slot_process_progress_timer_event_locked
+does; the waits end.
+
+Selector 17 QUEUE_STATE {group, queue} returns (and logs) a stream's
+CMD_PTR, STATUS_WAIT, BLOCKED_REASON, WAIT_SYNC pointer and value,
+SCOREBOARDS, REQ_RESOURCE, EXTRACT, INSERT, ACTIVE and the CSG state, for
+the user-space shim to report a wait that does not end. The stream log
+shows the SYNC_WAIT pointer and value when the stream waits on one.
+---
+ bsd/dev/wp210_gpu.c            | 45 ++++++++++++++++++++++++++++++++++
+ bsd/dev/wp210_gpu.h            |  5 ++++
+ iokit/Kernel/arm/SweetMali.cpp | 19 +++++++++++++-
+ 3 files changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+index 9e91a65..150bd67 100644
+--- a/bsd/dev/wp210_gpu.c
++++ b/bsd/dev/wp210_gpu.c
+@@ -913,6 +913,10 @@ static vm_offset_t gu_db[1 + WP210_MALI_SLOTS];  /* 0 kernel, slot + 1 for each
+ #define CS_STATUS_REQ_RESOURCE 0x4cu
+ #define CS_STATUS_SCOREBOARDS 0x5cu
+ #define CS_STATUS_BLOCKED_REASON 0x60u
++#define CS_STATUS_WAIT_SYNC_POINTER_LO 0x50u
++#define CS_STATUS_WAIT_SYNC_POINTER_HI 0x54u
++#define CS_STATUS_WAIT_SYNC_VALUE 0x58u
++#define CS_STATUS_WAIT_SYNC_VALUE_HI 0x64u
+ #define CS_FAULT             0x80u
+ #define CS_FATAL             0x84u
+ #define CS_FAULT_INFO_LO     0x88u
+@@ -1141,6 +1145,11 @@ gu_cs_log(const char *when, uint32_t ci, uint32_t co, uint32_t gi, uint32_t gout
+ 	    *gu_m(co + CS_ACK), *gu_m(ci + CS_REQ), *gu_m(co + CS_STATUS_CMD_PTR_HI), *gu_m(co + CS_STATUS_CMD_PTR_LO),
+ 	    *gu_m(co + CS_STATUS_WAIT), *gu_m(co + CS_STATUS_REQ_RESOURCE), *gu_m(co + CS_STATUS_SCOREBOARDS),
+ 	    *gu_m(co + CS_STATUS_BLOCKED_REASON), uo[CS_EXTRACT_LO / 4], uo[CS_ACTIVE / 4]);
++	if (*gu_m(co + CS_STATUS_WAIT) & (1u << 31)) {
++		printf("SWEET GPU: %s: SYNC_WAIT on %#x%08x for %#x%08x\n", when, *gu_m(co + CS_STATUS_WAIT_SYNC_POINTER_HI),
++		    *gu_m(co + CS_STATUS_WAIT_SYNC_POINTER_LO), *gu_m(co + CS_STATUS_WAIT_SYNC_VALUE_HI),
++		    *gu_m(co + CS_STATUS_WAIT_SYNC_VALUE));
++	}
+ 	uint32_t fault = *gu_m(co + CS_FAULT), fatal = *gu_m(co + CS_FATAL);
+ 	if (fault || fatal) {
+ 		printf("SWEET GPU: %s: CS_FAULT %#x (info %#x%08x), CS_FATAL %#x (info %#x%08x)\n", when, fault,
+@@ -1757,6 +1766,31 @@ wp210_mali_cs_log(uint32_t slot, uint32_t cs, const char *when)
+ 	gu_cs_log(when, s->ci[cs], s->co[cs], s->gi, s->gout);
+ }
+ 
++int
++wp210_mali_cs_state(uint32_t slot, uint32_t cs, uint64_t out[8])
++{
++	bzero(out, 8 * sizeof(out[0]));
++	if (!gu_up || slot >= WP210_MALI_SLOTS || !(gu_slot_used & (1u << slot)) || cs >= gu_slots[slot].nq) {
++		return 0;
++	}
++	struct gu_slot *s = &gu_slots[slot];
++	uint32_t co = s->co[cs];
++	char when[40];
++	snprintf(when, sizeof(when), "slot %u queue %u on request", slot, cs);
++	gu_cs_log(when, s->ci[cs], co, s->gi, s->gout);     /* also syncs the output pages */
++	volatile uint32_t *ui = (volatile uint32_t *)gu_uio(slot, cs), *uo = ui + 0x1000 / 4;
++	flush_dcache64((addr64_t)(uintptr_t)ui, 0x40, FALSE);
++	out[0] = (uint64_t)*gu_m(co + CS_STATUS_CMD_PTR_HI) << 32 | *gu_m(co + CS_STATUS_CMD_PTR_LO);
++	out[1] = *gu_m(co + CS_STATUS_WAIT) | (uint64_t)*gu_m(co + CS_STATUS_BLOCKED_REASON) << 32;
++	out[2] = (uint64_t)*gu_m(co + CS_STATUS_WAIT_SYNC_POINTER_HI) << 32 | *gu_m(co + CS_STATUS_WAIT_SYNC_POINTER_LO);
++	out[3] = (uint64_t)*gu_m(co + CS_STATUS_WAIT_SYNC_VALUE_HI) << 32 | *gu_m(co + CS_STATUS_WAIT_SYNC_VALUE);
++	out[4] = *gu_m(co + CS_STATUS_SCOREBOARDS) | (uint64_t)*gu_m(co + CS_STATUS_REQ_RESOURCE) << 32;
++	out[5] = (uint64_t)uo[CS_EXTRACT_HI / 4] << 32 | uo[CS_EXTRACT_LO / 4];
++	out[6] = (uint64_t)ui[CS_INSERT_HI / 4] << 32 | ui[CS_INSERT_LO / 4];
++	out[7] = uo[CS_ACTIVE / 4] | (uint64_t)(*gu_m(s->gout + CSG_STATUS_STATE)) << 32;
++	return 1;
++}
++
+ /* Panthor group_process_tiler_oom: heap start = end = the new chunk, acknowledge TILER_OOM, CS kernel doorbell */
+ void
+ wp210_mali_cs_heap_reply(uint32_t slot, uint32_t cs, uint64_t chunk)
+@@ -1794,6 +1828,17 @@ gu_slot_events(uint32_t slot, struct wp210_mali_events *ev)
+ 		if ((req ^ ack) & ((1u << 28) | (1u << 29))) {
+ 			ev->sync_update |= 1u << slot;
+ 		}
++		if ((req ^ ack) & (1u << 31)) {
++			/* PROGRESS_TIMER_EVENT: a stream ran without progress for GLB_PROGRESS_TIMER (panthor:
++			 * csg_slot_process_progress_timer_event_locked, the group times out) */
++			ev->timeout |= 1u << slot;
++			printf("SWEET GPU: slot %u: PROGRESS_TIMER_EVENT: a queue made no progress\n", slot);
++			for (uint32_t q = 0; q < s->nq; q++) {
++				char when[48];
++				snprintf(when, sizeof(when), "slot %u queue %u at the progress timeout", slot, q);
++				gu_cs_log(when, s->ci[q], s->co[q], s->gi, s->gout);
++			}
++		}
+ 		*gu_m(s->gi + CSG_REQ) = (req & ~CSG_EVENTS) | (ack & CSG_EVENTS);
+ 		ring = 1;
+ 	}
+diff --git a/bsd/dev/wp210_gpu.h b/bsd/dev/wp210_gpu.h
+index 2811c33..94e435d 100644
+--- a/bsd/dev/wp210_gpu.h
++++ b/bsd/dev/wp210_gpu.h
+@@ -34,6 +34,7 @@ struct wp210_mali_events {
+ 	uint32_t fatal_code[WP210_MALI_SLOTS][WP210_MALI_STREAMS];
+ 	uint32_t as_fault;                              /* address spaces that faulted (now disabled) */
+ 	uint32_t sync_update;                           /* slots with SYNC_UPDATE / IDLE events */
++	uint32_t timeout;                               /* slots whose PROGRESS_TIMER_EVENT fired (a stuck queue) */
+ 	uint32_t gpu_fault;
+ 	uint32_t oom[WP210_MALI_SLOTS];                 /* per slot: streams waiting for tiler heap memory */
+ 	struct {
+@@ -56,6 +57,10 @@ uint64_t wp210_mali_cs_extract(uint32_t slot, uint32_t cs);
+ void wp210_mali_process(struct wp210_mali_events *ev);
+ void wp210_mali_irq_wait(uint32_t ms);                          /* without the lock */
+ void wp210_mali_cs_log(uint32_t slot, uint32_t cs, const char *when);
++/* a stream's state for debugging (also logged): [0] CMD_PTR, [1] STATUS_WAIT | BLOCKED_REASON << 32,
++ * [2] WAIT_SYNC_POINTER, [3] WAIT_SYNC_VALUE (64 bits), [4] SCOREBOARDS | REQ_RESOURCE << 32, [5] CS_EXTRACT,
++ * [6] CS_INSERT, [7] CS_ACTIVE | CSG STATUS_STATE << 32; 0 if the slot or stream is not in use */
++int wp210_mali_cs_state(uint32_t slot, uint32_t cs, uint64_t out[8]);
+ /* answer a TILER_OOM: a new heap chunk (GPU VA | size >> 12), or 0 (none: the firmware waits for fragment work or
+  * calls the stream's exception handler) */
+ void wp210_mali_cs_heap_reply(uint32_t slot, uint32_t cs, uint64_t chunk);
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index e90a35c..d317ecc 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -26,6 +26,11 @@
+  *  15 DEBUG_READ     in: vm, GPU VA, size (<= 4096)  struct out: the memory there  out: bytes mapped
+  *  16 BO_IMPORT      in: IOSurface id                  out: handle, size (the surface's memory, wired; the
+  *                    caller uses its own IOSurface mapping)
++ *  17 QUEUE_STATE    in: group, queue                  out: CMD_PTR, STATUS_WAIT | BLOCKED_REASON << 32,
++ *                    WAIT_SYNC_POINTER, WAIT_SYNC_VALUE, SCOREBOARDS | REQ_RESOURCE << 32, EXTRACT, INSERT,
++ *                    ACTIVE | CSG state << 32 (debugging a queue that does not finish; also logged)
++ * A PROGRESS_TIMER_EVENT (a queue without progress for the firmware's progress timer) times the group out:
++ * state TIMEDOUT | FATAL_FAULT, every queue fatal, so that waits end (panthor: the group is killed).
+  * Tiler heaps grow on the firmware's TILER_OOM (panthor_heap_grow) up to max chunks while fewer than "target in
+  * flight" render passes are pending; otherwise the reply is "no memory" and the firmware waits or calls the
+  * stream's exception handler (Mesa's incremental rendering).
+@@ -692,6 +697,10 @@ sm_process_locked(void)
+ 			g->fatal_queues |= ev.cs_fatal[s];
+ 			g->state |= SM_STATE_FATAL_FAULT;
+ 		}
++		if (ev.timeout & (1u << s)) {
++			g->state |= SM_STATE_TIMEDOUT | SM_STATE_FATAL_FAULT;
++			g->fatal_queues |= (1u << g->nq) - 1u;
++		}
+ 		if (ev.as_fault & (1u << g->vm)) {
+ 			gVms[g->vm].unusable = true;
+ 			g->state |= SM_STATE_FATAL_FAULT;
+@@ -1300,7 +1309,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		uint8_t sin, sout;
+ 	} shape[] = {
+ 		{ 0, 0 }, { 1, 2 }, { 1, 0 }, { 6, 0 }, { 2, 3 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 0, 8 }, { 1, 2 },
+-		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 }, { 3, 1 }, { 1, 2 },
++		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 }, { 3, 1 }, { 1, 2 }, { 2, 8 },
+ 	};
+ 	if (selector >= sizeof(shape) / sizeof(shape[0]) || a->scalarInputCount != shape[selector].sin ||
+ 	    a->scalarOutputCount < shape[selector].sout) {
+@@ -1425,6 +1434,14 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case 16:
+ 		r = boImport((uint32_t)in[0], out);
+ 		break;
++	case 17: {
++		struct sm_group *g = group(in[0]);
++		r = g == NULL || in[1] >= g->nq ? kIOReturnBadArgument : kIOReturnSuccess;
++		if (r == kIOReturnSuccess && !wp210_mali_cs_state((uint32_t)(g - gGroups), (uint32_t)in[1], out)) {
++			r = kIOReturnNotReady;
++		}
++		break;
++	}
+ 	}
+ 	IOLockUnlock(gLock);
+ 	return r;
+-- 
+2.43.0
+
