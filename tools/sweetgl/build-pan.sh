@@ -62,7 +62,9 @@ t = json.loads(subprocess.check_output(["meson", "introspect", sys.argv[1], "--t
 for x in t:
     if x["type"] == "static library":
         for f in x["filename"]:
-            print(f)
+            # not the glsl/glcpp "standalone" libraries (the offline compiler stubs of Mesa functions)
+            if "standalone" not in f.split("/")[-1]:
+                print(f)
 ' "$B" > "$O/static-libs.txt"
 echo "$(wc -l < "$O/static-libs.txt") static libraries"
 REL=$(python3 -I -c 'import os,sys; b=sys.argv[1]; print(" ".join(os.path.relpath(l.strip(), b) for l in open(sys.argv[2])))' "$B" "$O/static-libs.txt")
