@@ -201,10 +201,25 @@ sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, 
 
 struct fence {
 	uint32_t group, queue;          /* group 0: signalled */
+	uint32_t gen;                   /* group_gen[group] when submitted */
 	uint64_t seqno;
 };
 
 static uint64_t done_seq[WP210_GROUPS_MAX + 1][8];   /* completed sequence numbers seen, per group/queue */
+/* Bumped when a group handle is destroyed: the kernel reuses handles, and a new group's sequence numbers start
+ * again at 1, so fences of the old group (now gone, so done) must not be read against the new one */
+static uint32_t group_gen[WP210_GROUPS_MAX + 1];
+
+static void
+group_gone(uint32_t h)
+{
+	if (h >= 1 && h <= WP210_GROUPS_MAX) {
+		pthread_mutex_lock(&lock);
+		group_gen[h]++;
+		memset(done_seq[h], 0, sizeof(done_seq[h]));
+		pthread_mutex_unlock(&lock);
+	}
+}
 
 static int64_t
 now_ns(void)
@@ -218,7 +233,7 @@ now_ns(void)
 static int
 fence_done(const struct fence *f)
 {
-	if (f->group == 0 || f->group > WP210_GROUPS_MAX || f->queue >= 8) {
+	if (f->group == 0 || f->group > WP210_GROUPS_MAX || f->queue >= 8 || f->gen != group_gen[f->group]) {
 		return 1;
 	}
 	if (done_seq[f->group][f->queue] >= f->seqno) {
@@ -688,12 +703,6 @@ vm_bind(struct drm_panthor_vm_bind *b)
 		if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_MAP) {
 			uint64_t in[6] = { b->vm_id, op.flags & 7u, op.bo_handle, op.bo_offset, op.va, op.size };
 			r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
-			/* xnu before 0324 flushes the GPU MMU only when a bind replaces a mapping, so the GPU's
-			 * page-table caches could still hold the old empty entries (translation fault on the new
-			 * bo): bind the same range again, which replaces it and flushes */
-			if (r == 0) {
-				r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
-			}
 			pthread_mutex_lock(&lock);
 			if (r == 0 && dumpmode && op.bo_handle < nbos && (bos[op.bo_handle].flags & DRM_PANTHOR_BO_NO_MMAP) &&
 			    ndranges < 8) {
@@ -744,6 +753,7 @@ group_create(struct drm_panthor_group_create *g)
 		return kr == kIOReturnNoResources ? -ENOSPC : -EINVAL;
 	}
 	g->group_handle = (uint32_t)h;
+	group_gone(g->group_handle);    /* a new group on this handle: start its sequence numbers afresh */
 	DBG("sweetgl: pan GROUP_CREATE vm %u: %u queues (ring %u), prio %u, cores %#llx/%#llx/%#llx max %u/%u/%u: group %u",
 	    g->vm_id, g->queues.count, c.queues[0].ringbuf_size, g->priority, (unsigned long long)g->compute_core_mask,
 	    (unsigned long long)g->fragment_core_mask, (unsigned long long)g->tiler_core_mask, g->max_compute_cores,
@@ -847,6 +857,9 @@ group_submit(struct drm_panthor_group_submit *g)
 			return kr == kIOReturnIOError ? -EIO : -EINVAL;
 		}
 		struct fence f = { .group = g->group_handle, .queue = qs.queue_index, .seqno = out[0] };
+		pthread_mutex_lock(&lock);
+		f.gen = group_gen[f.group <= WP210_GROUPS_MAX ? f.group : 0];
+		pthread_mutex_unlock(&lock);
 		DBG("sweetgl: pan SUBMIT group %u queue %u: %u bytes at %#llx, flush id %u, %u syncs: job #%llu",
 		    g->group_handle, qs.queue_index, qs.stream_size, (unsigned long long)qs.stream_addr, qs.latest_flush,
 		    qs.syncs.count, (unsigned long long)out[0]);
@@ -937,6 +950,7 @@ drmIoctl(int fd, unsigned long request, void *arg)
 	case DRM_IOCTL_PANTHOR_GROUP_DESTROY: {
 		uint64_t in[1] = { ((struct drm_panthor_group_destroy *)arg)->group_handle };
 		r = sm_call(SM_GROUP_DESTROY, in, 1, NULL, 0);
+		group_gone((uint32_t)in[0]);
 		break;
 	}
 	case DRM_IOCTL_PANTHOR_GROUP_SUBMIT:
