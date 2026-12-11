@@ -2395,7 +2395,7 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - **Kernel GPU service:** an IOKit service with the Panthor uAPI semantics, as SweetGPU / sweet_drm.c did for msm on the Pixel. It provides DEV_QUERY, per-client VM on AS1-7 with VM_BIND, BO create/map, GROUP_CREATE / SUBMIT with Panthor's call wrapper (FLUSH_CACHE2, CALL, SYNC_ADD64, ERROR_BARRIER), and later a tiler heap.
   - **Interrupts:** GPU/MMU/JOB = SPI 0x200/0x201/0x202 = INTIDs 544/545/546 (level), through sweet_spi_attach (pe_fiq.c). No WP210 driver uses interrupts yet.
   - **User space:** a test tool, then sweet_drm for Panthor (DRM ioctls + syncobjs) and Mesa panfrost gallium (v10 CSF) built through tools/sweetgl.
-- **Stage 3a = xnu 0322 (kwt f6ccb2f, xnu run 48721903580) + tools/sweetmali (sweetmali workflow run 48721905064, sweetmali-test sha256 5915d57e…): the SweetMali service.**
+- **Stage 3a = xnu 0322 (kwt f6ccb2f, xnu run 48724906913; 48721903580 failed: MIN/MAX are not defined for IOKit C++) + tools/sweetmali (sweetmali workflow run 48721905064, sweetmali-test sha256 5915d57e…): the SweetMali service.**
   - **Core (wp210_gpu.c + wp210_gpu.h):**
     - wp210_mali_up: map, halt a leftover MCU, boot, global init, interrupts. Done on a client's first call, with the user's process context for the firmware read.
     - Queue user I/O pages for 8 slots x 8 queues at MCU 0x4100000 + (slot*8+q)*0x2000, mapped before the MCU starts. Suspend buffers 0x4200000 + slot*0x20000.
@@ -2421,3 +2421,8 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     - 1000 submit+wait jobs, timed;
     - SYNC_ADD32 +5;
     - with `fault`, a store to an unmapped 0x7000000, which must fault, not hang.
+  - CI note: on some macOS runner images brew has no bottles for gum/bash, and Deps builds Go and bash from source (22 min in run 48724906913). Bottles on others take about 50 s. The build itself takes about 23 min.
+  - **Test (boot image gpu11):**
+    1. Flash, reboot.
+    2. Copy sweetmali-test to /var/mobile (rm first) and run it; then run `sweetmali-test fault`.
+    3. Collect the sweetlog.
