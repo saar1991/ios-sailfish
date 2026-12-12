@@ -1,5 +1,6 @@
 /* SweetMetal: the principal class Metal.framework instantiates, and the device. */
 #import "sweetmtl.h"
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
 #include <string.h>
