@@ -1,0 +1,209 @@
+From 73ff19ed2ca9df101471fc73e6ebcc2abe09ea4f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 10:10:35 +0200
+Subject: [PATCH] SweetMali: imported surfaces flushed only after CPU writes
+ (their seed); GPU-drawn surfaces invalidated by their readers
+
+sweetlog-a (CoreAnimation on the GPU, write-combined bos, auto test):
+backboardd still spent 66% of its interrupts in the kernel, 53% in
+FlushPoC_DcacheRegion: 36% under submit, 17.5% under BO_SYNC.
+
+Submit: the modified bit of an IOSurface's pages can never be cleared,
+because the pages are also mapped in the kernel and arm_force_fast_fault
+leaves kernel mappings alone, so every page of every imported surface was
+flushed at every submit (up to 4000 pages, 63 MB, each). The CPU writes an
+IOSurface between IOSurfaceLock and Unlock, and every unlock that was not
+read-only bumps the surface's seed (sweet_surface_write_seed). An import is
+now flushed, all of it, only when its seed moved since its last flush (read
+before the flush, so an unlock during it is seen next time). Import no
+longer clears modified bits, which cost fast faults.
+
+BO_SYNC: the shim invalidated every surface CoreAnimation drew into after
+every frame, for the panel copy and other CPU readers. Op 2 now only marks
+the surface gpuWritten; the readers drop their own lines when they read:
+IOSurfaceLock (the whole surface) and the panel copy (the rows it copies).
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  6 +++++
+ iokit/Kernel/arm/SweetMali.cpp        | 38 ++++++++++++++++++++++++---
+ iokit/Kernel/arm/SweetSurface.cpp     | 16 +++++++++++
+ iokit/Kernel/arm/SweetSurface.h       |  8 ++++++
+ 4 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8df6761..7428bd5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -38,6 +38,8 @@
+  */
+ #include "SweetSurface.h"
+ 
++extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
++
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ #if defined(SWEET)
+@@ -1605,6 +1607,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
++		if (src != 0 && !fGpu && s->gpuWritten) {
++			/* drawn by the GPU: the copy below reads memory, not the CPU's stale lines (0331) */
++			flush_dcache64((addr64_t)(src + s->offset), (unsigned)((uint64_t)(sy + h) * s->bytesPerRow), FALSE);
++		}
+ 		if (src != 0 && bpe == 4 && fGpu) {
+ 			static uint32_t marks;
+ 			uint64_t t0 = mach_absolute_time();
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index cdaf37b..2dea615 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -21,7 +21,9 @@
+  *   8 GROUP_SUBMIT   struct in: struct sm_group_submit             out: per entry, the job's sequence number
+  *   9 GROUP_STATE    in: group handle                              out: panthor group state flags, fatal queues
+  *  10 WAIT           in: group, queue, sequence number, timeout ms  out: completed sequence number, sync status
+- *  11 BO_SYNC        in: handle, offset, size, op (0 clean, 1 clean + invalidate: before reading GPU writes)
++ *  11 BO_SYNC        in: handle, offset, size, op (0 clean, 1 clean + invalidate: before reading GPU writes,
++ *                    2 (imports, xnu 0331): the GPU drew into this IOSurface; nothing is flushed now, CPU readers
++ *                    drop their lines when they lock it or the panel copies it)
+  *  12 SEQNO          in: group, queue                              out: completed, submitted
+  *  13 HEAP_CREATE    in: vm, initial chunks, chunk size, max chunks, target in flight
+  *                    out: heap handle, heap context GPU VA, first chunk GPU VA (panthor TILER_HEAP_CREATE)
+@@ -166,6 +168,8 @@ struct sm_bo {
+ 	OSObject *surface;              /* imports: the SweetSurface, retained */
+ 	bool physical;                  /* imported unmanaged memory (the panel): no CPU writes to track */
+ 	bool wc;                        /* write-combined for the CPU (SM_BO_WC): no CPU cache to flush */
++	bool seeded;                    /* imports: seed = the surface's write seed when last flushed */
++	uint32_t seed;
+ };
+ 
+ struct sm_map {
+@@ -442,6 +446,25 @@ sm_bo_flush_written(struct sm_bo *b, uint64_t off, uint64_t size)
+ 	if (b->physical || b->wc) {
+ 		return 0;
+ 	}
++	if (b->surface != NULL) {
++		/*
++		 * An IOSurface is written by the CPU between IOSurfaceLock and Unlock, which bumps its seed: flush it
++		 * (all of it) only when the seed moved since the last flush. Its pages are mapped in the kernel, so the
++		 * modified bit below could never be cleared for them (arm_force_fast_fault leaves kernel mappings alone):
++		 * until 0331 every page of every imported surface was flushed at every submit (sweetlog-a: up to 4000
++		 * pages, 63 MB, a submit). The seed is read before the flush: a writer's unlock during it bumps it again.
++		 */
++		uint32_t seed = sweet_surface_write_seed((SweetSurface *)b->surface);
++		if (b->seeded && seed == b->seed) {
++			return 0;
++		}
++		b->seed = seed;
++		b->seeded = true;
++		for (uint32_t p = 0; p < b->npages; p++) {
++			flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
++		}
++		return b->npages;
++	}
+ 	uint32_t n = 0;
+ 	for (uint64_t p = off / page_size; p < b->npages && p * page_size < off + size; p++) {
+ 		ppnum_t pn = (ppnum_t)(b->pa[p] >> PAGE_SHIFT);
+@@ -1015,6 +1038,8 @@ SweetMaliUserClient::boImport(uint32_t id, uint64_t *out)
+ 	b->surface = s;                 /* the reference from sweet_surface_copy */
+ 	b->npages = (uint32_t)(size / page_size);
+ 	b->pa = (uint64_t *)IOMallocData(b->npages * sizeof(uint64_t));
++	b->seed = sweet_surface_write_seed(s);  /* before the flush below (see sm_bo_flush_written) */
++	b->seeded = true;
+ 	bool ok = b->pa != NULL;
+ 	for (uint32_t p = 0; ok && p < b->npages; p++) {
+ 		IOByteCount seg = 0;
+@@ -1024,9 +1049,7 @@ SweetMaliUserClient::boImport(uint32_t id, uint64_t *out)
+ 			break;
+ 		}
+ 		ppnum_t pn = (ppnum_t)(b->pa[p] >> PAGE_SHIFT);
+-		if (pmap_valid_page(pn)) {
+-			pmap_clear_modify(pn);  /* written from here on: flushed at a submit */
+-		} else {
++		if (!pmap_valid_page(pn)) {
+ 			b->physical = true;
+ 		}
+ 		flush_dcache64((addr64_t)b->pa[p], (unsigned)page_size, TRUE);
+@@ -1137,6 +1160,13 @@ SweetMaliUserClient::boSync(const uint64_t *in)
+ 	if (b == NULL || in[1] > b->size || in[2] > b->size - in[1]) {
+ 		return kIOReturnBadArgument;
+ 	}
++	if (in[3] == 2) {
++		if (b->surface == NULL) {
++			return kIOReturnBadArgument;
++		}
++		((SweetSurface *)b->surface)->gpuWritten = true;
++		return kIOReturnSuccess;
++	}
+ 	if (b->wc) {
+ 		__builtin_arm_dsb(0xf);
+ 		return kIOReturnSuccess;        /* write-combined: the CPU has no lines of it to clean or drop */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index fc9fa63..91ada2f 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -44,6 +44,8 @@ extern "C" void sweet_user_backtrace(const char *tag);   /* osfmk/kern/exception
+ #include <pexpert/pexpert.h>
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSDictionary.h>
++
++extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
+@@ -123,6 +125,12 @@ sweet_surface_seed(SweetSurface *s)
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+ }
+ 
++uint32_t
++sweet_surface_write_seed(SweetSurface *s)
++{
++	return s->state != NULL ? *(volatile uint32_t *)sweet_surface_seed(s) : 0;
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.
+@@ -982,6 +990,14 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (s->gpuWritten && s->memory != NULL) {
++		/* the GPU may have drawn into it since the CPU last looked: drop the CPU's (clean) lines, so the reader
++		 * sees memory (before 0331 the shim invalidated every drawn surface after every frame) */
++		uintptr_t k = s->kernelAddress();
++		if (k != 0) {
++			flush_dcache64((addr64_t)k, (unsigned)s->memory->getLength(), FALSE);
++		}
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index dc03891..2d53da8 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -41,6 +41,8 @@ public:
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+ 	bool                      clientMemory; /* the creator's pages (IOSurfaceAddress), prepared */
+ 	bool                      readOnly;     /* ...from a read-only mapping: mapped read-only */
++	volatile bool             gpuWritten;   /* the GPU draws into it (SweetMali BO_SYNC op 2): CPU readers (lock, the
++	                                         * panel copy) drop its cache lines first (xnu 0331) */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -52,6 +54,12 @@ public:
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
+ 
++/*
++ * The surface's seed: bumped at every unlock that was not read-only, i.e. after the CPU may have written it
++ * (IOSurfaceLock/Unlock). SweetMali flushes an imported surface's CPU cache lines only when it changed.
++ */
++uint32_t sweet_surface_write_seed(SweetSurface *s);
++
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
+  * retained surface that stays in the id table until released by the caller
+-- 
+2.43.0
+
