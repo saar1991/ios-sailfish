@@ -2606,3 +2606,21 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - BO_SYNC op 2 marks a surface gpuWritten. IOSurfaceLock invalidates the whole surface; the panel copy (SweetFramebuffer, the CPU paths) invalidates the rows it copies.
   - The shim's rt_written uses op 2, falling back to op 1 when it fails.
   - Risk: a CPU writer that does not lock its IOSurface would be seen stale by the GPU.
+- **Run D (gpu18auto = xnu 0331 + auto test, shim 978eec4, GPU on), 2026-12-12 10:52:**
+
+  | rounds | A (GPU, WC) | B (GPU, cached) | C (CPU) | D (GPU, 0331) |
+  |---|---|---|---|---|
+  | warm 2-3: frames | 610 | 403 | 869 | **1240** |
+  | warm 2-3: first frame, mean | 312 ms | 410 ms | 310 ms | **277 ms** |
+  | cold 1: frames | 396 | 273 | 203 | **558** |
+  | cold 1: first frame, mean | 255 ms | 277 ms | 798 ms | **247 ms** |
+
+  - The GPU now beats llvmpipe: +43% frames warm, 2.7× cold. Spotlight 83 frames vs 24-37, Control Center 62 vs 29-42.
+  - Submit flushes: 0 pages of imports and of created bos, 1-42 ms per 10 s. Submits per 10 s rose to 6000-8700 in the busy windows (A: up to 2847).
+  - Watch for stale content: imports are now flushed only after a CPU write seen through the seed.
+  - sweetprof D (kernel symbols of run 48950828429): backboardd 62% kernel, by function:
+    - wp210_mali_info 20.6% (externalMethod → submit reads ~80 GPU registers over MMIO each submit, just for cs_regs and scoreboards);
+    - IPC message signing (ccsha256, ccdigest) ~10%: one Mach message per IOConnect call;
+    - ml_set_interrupts_enabled 6%: wake-ups;
+    - FlushPoC 0.6%.
+  - Next: cache cs_regs/scoreboards (no register reads per submit); fewer IOConnect calls from the shim (e.g. map each group's sync objects read-only so fence checks read memory).
