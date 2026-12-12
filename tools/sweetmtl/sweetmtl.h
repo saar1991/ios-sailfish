@@ -55,7 +55,16 @@ uint32_t sweetmtl_format_bytes(MTLPixelFormat f, uint32_t *block_w, uint32_t *bl
 - (instancetype)initWithPort:(io_service_t)port;
 @end
 
-@interface SweetMTLPrincipal : NSObject
+/*
+ * Metal's plugin loader only takes a class for which [class isSubclassOfClass:_MTLDevice] (Metal's
+ * device base class, exported by Metal; linked with -U, looked up at load time). The principal is
+ * never initialized as an _MTLDevice: its -initWithAcceleratorPort: returns a SweetMTLDevice (an
+ * NSObject) and keeps the principal object alive for good, so _MTLDevice's -dealloc never runs on it.
+ */
+@interface _MTLDevice : NSObject
+@end
+
+@interface SweetMTLPrincipal : _MTLDevice
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
 

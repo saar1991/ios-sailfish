@@ -19,7 +19,12 @@ codesign -f -s - out/sweetmtl-dump
 SRC=(base.m device.m resources.m library.m commands.m)
 mkdir -p out/SweetMetal.bundle
 cp Info.plist out/SweetMetal.bundle/Info.plist
-"$CC" "${FLAGS[@]}" -bundle -o out/SweetMetal.bundle/SweetMetal "${SRC[@]}" "${FW[@]}" 2>&1 | tee out/bundle-build.log
+# _MTLDevice (the principal's superclass) is Metal's; -U lets dyld find it in Metal at load time
+"$CC" "${FLAGS[@]}" -bundle -o out/SweetMetal.bundle/SweetMetal "${SRC[@]}" "${FW[@]}" \
+	'-Wl,-U,_OBJC_CLASS_$__MTLDevice' '-Wl,-U,_OBJC_METACLASS_$__MTLDevice' 2>&1 | tee out/bundle-build.log
+test -f out/SweetMetal.bundle/SweetMetal
+grep -c '_MTLDevice' "$SDK/System/Library/Frameworks/Metal.framework/Metal.tbd" || echo "(_MTLDevice is not in the SDK's Metal.tbd)"
+nm -m out/SweetMetal.bundle/SweetMetal | grep -i '_MTLDevice' || true
 codesign -f -s - out/SweetMetal.bundle
 # the test tool gets the device through Metal like any app (Metal loads the bundle)
 "$CC" "${FLAGS[@]}" -o out/sweetmtl-test test.m "${FW[@]}"

@@ -28,6 +28,14 @@ allowed(const char *name)
 @implementation SweetMTLPrincipal
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
+	/* never released (see sweetmtl.h): one small object per process */
+	static NSMutableArray *keep;
+	@synchronized(SweetMTLPrincipal.class) {
+		if (keep == nil) {
+			keep = [NSMutableArray array];
+		}
+		[keep addObject:self];
+	}
 	const char *name = getprogname();
 	if (!allowed(name)) {
 		sweetmtl_log("sweetmtl: %s (pid %d) not on the allow list: no Metal device", name, getpid());
