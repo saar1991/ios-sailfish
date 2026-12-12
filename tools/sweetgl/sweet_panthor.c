@@ -155,6 +155,7 @@ struct sbo {
 	uint32_t flags;         /* DRM_PANTHOR_BO_* */
 	uint32_t sid;           /* imports: the IOSurface id */
 	bool wc;                /* write-combined for the CPU (xnu 0330): no cache maintenance */
+	uint64_t va;            /* where Mesa bound it in its VM (VM_BIND), minus the bo offset */
 };
 
 
@@ -190,6 +191,17 @@ sweet_panthor_bo_map(int fd, uint64_t offset)
 	void *p = h < nbos && bos[h].map ? (void *)(uintptr_t)bos[h].map : MAP_FAILED;
 	pthread_mutex_unlock(&lock);
 	return p;
+}
+
+/* the GPU address of a bo (SweetMetal: shaders reach Metal buffers by address); 0 if not bound */
+uint64_t sweet_panthor_bo_va(uint32_t handle);
+uint64_t
+sweet_panthor_bo_va(uint32_t handle)
+{
+	pthread_mutex_lock(&lock);
+	uint64_t va = handle < nbos ? bos[handle].va : 0;
+	pthread_mutex_unlock(&lock);
+	return va;
 }
 
 /* the GPU wrote the bo and we waited for it: drop the CPU's (stale) lines before reading */
@@ -931,6 +943,9 @@ vm_bind(struct drm_panthor_vm_bind *b)
 			uint64_t in[6] = { b->vm_id, op.flags & 7u, op.bo_handle, op.bo_offset, op.va, op.size };
 			r = sm_call(SM_VM_BIND, in, 6, NULL, 0);
 			pthread_mutex_lock(&lock);
+			if (r == 0 && op.bo_handle < nbos) {
+				bos[op.bo_handle].va = op.va - op.bo_offset;
+			}
 			if (r == 0 && dumpmode && op.bo_handle < nbos && (bos[op.bo_handle].flags & DRM_PANTHOR_BO_NO_MMAP) &&
 			    ndranges < 8) {
 				dranges[ndranges++] = (struct dump_range){ .vm = b->vm_id, .va = op.va, .size = op.size };

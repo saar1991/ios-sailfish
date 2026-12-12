@@ -315,3 +315,13 @@ jobs:
             tools/sweetgl/out-lp/sweetgl-pan-test
             tools/sweetgl/out-lp/build-errors.txt
           if-no-files-found: warn
+
+      # SweetMetal (tools/sweetmtl), the Metal driver, on its own: the bundle goes to /var/mobile/gpu
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sweetmtl
+          path: |
+            tools/sweetgl/out-lp/SweetMetal.bundle
+            tools/sweetgl/out-lp/sweetmtl-test
+          if-no-files-found: warn

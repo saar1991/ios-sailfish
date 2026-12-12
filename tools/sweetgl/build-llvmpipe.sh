@@ -183,3 +183,45 @@ codesign -f -s - "$O/sweetgl.dylib"
 ls -l "$O/sweetgl.dylib"
 ls -l "$O/sweetgl-pan-test"
 shasum -a 256 "$O/sweetgl.dylib" "$O/sweetgl-pan-test"
+
+# SweetMetal (tools/sweetmtl): the Metal driver for the Mali-G610 on the same Mesa (panfrost, LLVM for the
+# AIR -> NIR translation), loaded by Metal.framework into apps from /var/mobile/gpu/SweetMetal.bundle; and
+# sweetmtl-test (frames checked pixel by pixel, every VectorKit function translated and compiled)
+S=$H/../sweetmtl
+SO=$O/sweetmtl
+mkdir -p "$SO"
+for f in sweetmtl_air sweetmtl_pipe; do
+	$CC -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -I"$B/src/compiler/nir" -I"$M/src/compiler/nir" \
+		-I"$B/src/compiler" -I"$M/src/compiler" -I"$L/include" -I"$S" -c "$S/$f.c" -o "$SO/$f.o"
+done
+OBJC=(-O1 -g -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fvisibility=hidden
+	-Wno-protocol -Wno-objc-protocol-property-synthesis -Wno-deprecated-declarations -Wno-mismatched-parameter-types
+	-Wno-mismatched-return-types -Wno-incompatible-pointer-types -Wno-objc-property-implementation
+	-Wno-objc-protocol-method-implementation -Wno-property-attribute-mismatch -Wno-missing-field-initializers)
+for f in base device resources library commands; do
+	$CC "${OBJC[@]}" -I"$S" -c "$S/$f.m" -o "$SO/$f.o"
+done
+rm -rf "$O/SweetMetal.bundle"
+mkdir -p "$O/SweetMetal.bundle"
+cp "$S/Info.plist" "$O/SweetMetal.bundle/Info.plist"
+# _MTLDevice (the principal's superclass) is Metal's; -U lets dyld find it in Metal at load time
+xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 -bundle -dead_strip -fobjc-arc \
+	-o "$O/SweetMetal.bundle/SweetMetal" "$SO"/base.o "$SO"/device.o "$SO"/resources.o "$SO"/library.o "$SO"/commands.o \
+	"$SO"/sweetmtl_air.o "$SO"/sweetmtl_pipe.o "$O/sweet_panthor.o" \
+	$(for l in $LIBS; do echo "$B/$l"; done) \
+	"$L"/lib/libLLVM*.a \
+	-framework Foundation -framework Metal -framework QuartzCore -framework IOSurface -framework IOKit \
+	-framework CoreFoundation -lobjc -lc++ -lz \
+	'-Wl,-U,_OBJC_CLASS_$__MTLDevice' '-Wl,-U,_OBJC_METACLASS_$__MTLDevice' \
+	> "$O/sweetmtl-link.log" 2>&1 || { cat "$O/sweetmtl-link.log"; exit 1; }
+grep -v "static initializer\|was built for newer" "$O/sweetmtl-link.log" || true
+if grep -q "duplicate symbol" "$O/sweetmtl-link.log"; then
+	echo "duplicate symbols in the SweetMetal link"
+	exit 1
+fi
+xcrun -sdk iphoneos strip -x "$O/SweetMetal.bundle/SweetMetal"
+codesign -f -s - "$O/SweetMetal.bundle"
+$CC "${OBJC[@]}" -o "$O/sweetmtl-test" "$S/test.m" -framework Foundation -framework Metal -framework IOKit -framework IOSurface
+codesign -f -s - "$O/sweetmtl-test"
+ls -l "$O/SweetMetal.bundle/SweetMetal" "$O/sweetmtl-test"
+shasum -a 256 "$O/SweetMetal.bundle/SweetMetal" "$O/sweetmtl-test"
