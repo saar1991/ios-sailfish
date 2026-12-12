@@ -1323,6 +1323,22 @@ var(struct tr *t, nir_variable_mode mode, const struct glsl_type *type, const ch
 	return v;
 }
 
+/* [[color(rt)]]: one variable for the output and for framebuffer fetch reads of it */
+static nir_variable *
+color_var(struct tr *t, int64_t rt, bool isint)
+{
+	nir_foreach_variable_with_modes(v, t->s, nir_var_shader_out) {
+		if (v->data.location == FRAG_RESULT_DATA0 + (int)rt) {
+			return v;
+		}
+	}
+	char nm[16];
+	snprintf(nm, sizeof(nm), "color%lld", (long long)rt);
+	t->info->color_outputs |= 1u << rt;
+	return var(t, nir_var_shader_out, glsl_vector_type(isint ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT, 4), nm,
+		   FRAG_RESULT_DATA0 + (int)rt);
+}
+
 static int
 varying_slot_by_name(struct tr *t, const char *name)
 {
@@ -1432,6 +1448,19 @@ arguments(struct tr *t, LLVMValueRef infos)
 				nir_def *d = nir_load_var(b, iv);
 				v = defval(t, is_fp(ty) ? nir_f2fN(b, d, scalar_bits(t, ty)) : nir_u2uN(b, d, scalar_bits(t, ty)));
 			}
+		} else if (!strcmp(k, "air.render_target") && t->stage == MESA_SHADER_FRAGMENT) {
+			/* framebuffer fetch: the color attachment's current value (Metal: coherent per pixel) */
+			int64_t rt = 0;
+			md_int(md_op(in, (unsigned)ki + 1), &rt);
+			if (rt < 0 || rt > 7) {
+				fail(t, "framebuffer fetch of color %lld", (long long)rt);
+			}
+			nir_variable *cv = color_var(t, rt, !is_fp(ty));
+			cv->data.fb_fetch_output = true;
+			cv->data.access |= ACCESS_COHERENT;
+			t->s->info.fs.uses_fbfetch_output = true;
+			nir_def *d = nir_trim_vector(b, nir_load_var(b, cv), type_comps(ty));
+			v = defval(t, is_fp(ty) ? nir_f2fN(b, d, scalar_bits(t, ty)) : nir_u2uN(b, d, scalar_bits(t, ty)));
 		} else if (!strcmp(k, "air.thread_position_in_grid")) {
 			v = defval(t, nir_u2uN(b, nir_trim_vector(b, nir_load_global_invocation_id(b, 32), type_comps(ty)), scalar_bits(t, ty)));
 		} else if (!strcmp(k, "air.thread_position_in_threadgroup")) {
@@ -1508,11 +1537,7 @@ outputs(struct tr *t, LLVMValueRef infos)
 			md_int(md_op(o, (unsigned)ki + 1), &rt);
 			out->what = 4;
 			out->comps = 4;
-			char nm[16];
-			snprintf(nm, sizeof(nm), "color%lld", (long long)rt);
-			out->var = var(t, nir_var_shader_out, glsl_vector_type(isint ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT, 4), nm,
-				       FRAG_RESULT_DATA0 + (int)rt);
-			t->info->color_outputs |= 1u << rt;
+			out->var = color_var(t, rt, isint);
 		} else if (!strcmp(k, "air.depth")) {
 			out->what = 5;
 			out->var = var(t, nir_var_shader_out, glsl_float_type(), "depth", FRAG_RESULT_DEPTH);
