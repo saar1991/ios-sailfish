@@ -2630,3 +2630,9 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Selector 18 GROUP_SYNC_MAP maps a group's sync objects read-only and uncached into the task (the sync kbuf is allocated kIOMemoryKernelUserShared). fence_done reads them instead of calling SEQNO and GROUP_STATE.
   - A broken group's objects are poisoned (status ~0, seqno = submitted), like panthor's group_term_post_processing, so the shim reports the failure from the status.
   - Destroyed groups' mappings stay until client close (32 kept).
+- **Run E (gpu19auto = xnu 0332, shim 24b6de5), 2026-12-12 11:45:**
+  - Warm: 1271 frames, first frame 283 ms. Cold: 590 frames, first frame 250 ms. Run D was 1240/277 warm and 558/247 cold.
+  - Control Center: 85 frames (D: 62, CPU: 29-42).
+  - backboardd's sampled CPU fell 37%: 29000 interrupts vs 45758 in D. Its kernel share went from 62% to 42%: wp210_mali_info is gone, IPC signing is down to ~3%, and the rest is mostly wake-ups (ml_set_interrupts_enabled 9.5%).
+  - Light frames: 15.8 ms wall, 4.2 ms CPU (60 fps).
+  - Many steps now sit near the same frame counts (swipes ~95, home ~100 per step), so frame counts measure the display path and the animations more than the renderer.
