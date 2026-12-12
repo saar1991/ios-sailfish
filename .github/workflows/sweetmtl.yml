@@ -1,0 +1,23 @@
+name: sweetmtl
+
+# wp210: sweetmtl-dump, what iOS 16 Metal expects from a GPU driver (ObjC runtime dump).
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/sweetmtl/**"
+      - ".github/workflows/sweetmtl.yml"
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: bash tools/sweetmtl/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweetmtl-dump
+          path: tools/sweetmtl/out/sweetmtl-dump
+          if-no-files-found: error
