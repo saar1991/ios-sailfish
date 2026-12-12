@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#import <IOKit/IOKitLib.h>
 #include <stdio.h>
 
 @interface NSObject (SweetMTLPrincipal)
@@ -20,6 +21,30 @@ main(int argc, char **argv)
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 		printf("device: %s (%s)\n", dev ? dev.name.UTF8String : "none", dev ? object_getClassName(dev) : "-");
 		if (dev == nil) {
+			/* retrace Metal's MTLRegisterDevices step by step, to see where it stops */
+			io_iterator_t it = 0;
+			kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAcceleratorES"), &it);
+			printf("IOAcceleratorES lookup: kr %#x\n", kr);
+			for (io_service_t s; kr == KERN_SUCCESS && (s = IOIteratorNext(it)) != 0; IOObjectRelease(s)) {
+				io_name_t cls = "", nm = "";
+				IOObjectGetClass(s, cls);
+				IORegistryEntryGetName(s, nm);
+				CFTypeRef pn = IORegistryEntryCreateCFProperty(s, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
+				CFTypeRef pc = IORegistryEntryCreateCFProperty(s, CFSTR("MetalPluginClassName"), kCFAllocatorDefault, 0);
+				printf("  service %#x class %s name %s: MetalPluginName %s, MetalPluginClassName %s\n", s, cls, nm,
+				       pn ? [[(__bridge id)pn description] UTF8String] : "(none)", pc ? [[(__bridge id)pc description] UTF8String] : "(none)");
+				if (pn != NULL && CFGetTypeID(pn) == CFStringGetTypeID()) {
+					NSString *path = [[@"/System/Library/Extensions" stringByAppendingPathComponent:(__bridge NSString *)pn]
+					    stringByAppendingString:@".bundle"];
+					NSBundle *b = [NSBundle bundleWithPath:path];
+					Class c = pc ? [b classNamed:(__bridge NSString *)pc] : Nil;
+					printf("  bundle %s: %s; class %s; NSObject subclass %d; loaded %d\n", path.UTF8String, b ? "found" : "NOT found",
+					       c ? class_getName(c) : "NOT found", c ? [c isSubclassOfClass:NSObject.class] : 0, b.isLoaded);
+				}
+				if (pn) CFRelease(pn);
+				if (pc) CFRelease(pc);
+			}
+			if (it) IOObjectRelease(it);
 			/* without kernel 0333 Metal knows no plugin: load the bundle the way Metal would */
 			NSBundle *b = [NSBundle bundleWithPath:@"/System/Library/Extensions/../../../private/var/mobile/gpu/SweetMetal.bundle"];
 			Class c = [b classNamed:@"SweetMTLPrincipal"];
