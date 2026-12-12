@@ -10,7 +10,13 @@
  *    passes must reach the GPU in order); a command list ends with a flush and a fence the completion thread
  *    waits for before it reports the list scheduled and completed;
  *  - drawables: IOSurfaces imported in place (xnu 0327 BO_IMPORT); if that is refused, rendered into a
- *    texture of our own and copied into the surface at completion.
+ *    texture of our own and copied into the surface at completion;
+ *  - one pipe_context (one GPU group) per process, shared under a lock by the queue thread and the app's
+ *    threads (texture uploads and reads, buffer maps): Maps' first test (sweetlog-g2) had a second context's
+ *    group stop with the GPU firmware no longer answering, for every process;
+ *  - no AFBC (PAN_MESA_DEBUG=noafbc): textures are u-interleaved or linear, so uploads and reads are CPU work
+ *    with no GPU blits (an AFBC texture upload is a staging blit per level);
+ *  - after a GPU failure: /private/var/tmp/sweetmtl-off, and the process aborts; the next start records only.
  */
 #include <errno.h>
 #include <pthread.h>
@@ -91,12 +97,22 @@ sweet_drm_log(const char *fmt, ...)
 	smtl_log("%s", buf);
 }
 
+#define SWEETMTL_OFF_FILE "/private/var/tmp/sweetmtl-off"
+
 void sweetgl_gpu_failed(const char *why);
 void
 sweetgl_gpu_failed(const char *why)
 {
-	/* a GPU job that never finished: in an app, say so and carry on (the app's frames stop) */
-	smtl_log("GPU FAILURE: %s", why);
+	/* a GPU job that never finished: this process cannot draw any more; the next start records only */
+	int fd = open(SWEETMTL_OFF_FILE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+	if (fd >= 0) {
+		(void)write(fd, why, strlen(why));
+		(void)write(fd, "\n", 1);
+		close(fd);
+	}
+	smtl_log("GPU FAILURE in %s: %s; %s %s, abort (delete it to use the GPU again)", getprogname(), why, SWEETMTL_OFF_FILE,
+		 fd >= 0 ? "written" : "NOT writable");
+	abort();
 }
 
 /* panfrost links these from renderonly.c; without a KMS device they are never called */
@@ -234,8 +250,8 @@ struct smtl_cmds {
 
 struct smtl_dev {
 	struct pipe_screen *screen;
-	struct pipe_context *ctx;	/* the queue thread's */
-	struct pipe_context *aux;	/* app threads, under aux_lock */
+	struct pipe_context *ctx;	/* the only context: the queue thread's and the app threads', under aux_lock */
+	struct pipe_context *aux;	/* = ctx */
 	pthread_mutex_t aux_lock;
 	pthread_mutex_t qlock;
 	pthread_cond_t qcond, dcond;
@@ -485,13 +501,17 @@ static void *done_thread(void *arg);
 struct smtl_dev *
 smtl_dev_create(char *err, size_t errsize)
 {
+	if (access(SWEETMTL_OFF_FILE, F_OK) == 0) {
+		snprintf(err, errsize, "an earlier GPU failure, %s (delete it to retry)", SWEETMTL_OFF_FILE);
+		return NULL;
+	}
 	int fd = sweet_panthor_open();
 	if (fd < 0) {
 		snprintf(err, errsize, "no SweetMali GPU service (kernel 0327+, firmware in /var/mobile/gpu?)");
 		return NULL;
 	}
-	/* as backboardd's sweetgl: no fp16 for "mediump" */
-	setenv("PAN_MESA_DEBUG", "nofp16", 0);
+	/* as backboardd's sweetgl: no fp16 for "mediump"; no AFBC (top of the file) */
+	setenv("PAN_MESA_DEBUG", "nofp16,noafbc", 0);
 	driParseOptionInfo(&opt_info, sweetmtl_driconf, ARRAY_SIZE(sweetmtl_driconf));
 	struct pipe_screen_config cfg = {.options = &opts, .options_info = &opt_info};
 	struct pipe_screen *screen = panfrost_drm_screen_create(fd, &cfg);
@@ -503,8 +523,8 @@ smtl_dev_create(char *err, size_t errsize)
 	struct smtl_dev *d = calloc(1, sizeof(*d));
 	d->screen = screen;
 	d->ctx = screen->context_create(screen, NULL, 0);
-	d->aux = screen->context_create(screen, NULL, 0);
-	if (d->ctx == NULL || d->aux == NULL) {
+	d->aux = d->ctx;
+	if (d->ctx == NULL) {
 		snprintf(err, errsize, "panfrost context creation failed");
 		free(d);
 		return NULL;
@@ -788,15 +808,11 @@ smtl_texture_write(struct smtl_dev *d, struct smtl_res *t, unsigned level, unsig
 	struct pipe_box box;
 	unsigned layer = t->res->target == PIPE_TEXTURE_3D ? z : slice;
 	u_box_3d((int)x, (int)y, (int)layer, (int)w, (int)h, (int)MAX2(depth, 1), &box);
+	/* the one context orders it before every later command list (panfrost waits for earlier readers) */
 	pthread_mutex_lock(&d->aux_lock);
 	d->aux->texture_subdata(d->aux, t->res, level, PIPE_MAP_WRITE, &box, data, (unsigned)bpr, (unsigned)(bpi ? bpi : bpr * h));
-	struct pipe_fence_handle *f = NULL;
-	d->aux->flush(d->aux, &f, 0);
+	d->aux->flush(d->aux, NULL, 0);
 	pthread_mutex_unlock(&d->aux_lock);
-	if (f) {
-		d->screen->fence_finish(d->screen, NULL, f, OS_TIMEOUT_INFINITE);
-		d->screen->fence_reference(d->screen, &f, NULL);
-	}
 }
 
 void
@@ -1824,11 +1840,19 @@ draw_state(struct replay *r)
 	return true;
 }
 
+/* the CSOs bound to the context: unknown after copies and mipmaps (panfrost's blitter binds its own) */
+static void
+forget_bound(struct replay *r)
+{
+	r->bound_vs = r->bound_fs = r->bound_blend = r->bound_ve = r->bound_dsa = r->bound_rs = NULL;
+}
+
 static void
 replay(struct replay *r, struct smtl_cmds *c)
 {
 	struct pipe_context *ctx = r->ctx;
 	static unsigned logged_bad;
+	forget_bound(r);
 	for (size_t off = 0; off < c->len;) {
 		struct cmd *h = (struct cmd *)(c->data + off);
 		off += h->size;
@@ -1952,6 +1976,7 @@ replay(struct replay *r, struct smtl_cmds *c)
 			break;
 		}
 		case C_COPY_BUFFER: {
+			forget_bound(r);
 			struct c_copy *x = (struct c_copy *)h;
 			struct pipe_box box;
 			u_box_1d((int)x->soff, (int)x->size, &box);
@@ -1959,6 +1984,7 @@ replay(struct replay *r, struct smtl_cmds *c)
 			break;
 		}
 		case C_COPY_BUFFER_TEXTURE: {
+			forget_bound(r);
 			struct c_copy *x = (struct c_copy *)h;
 			struct pipe_box box;
 			unsigned layer = x->dst->res->target == PIPE_TEXTURE_3D ? x->dz : x->dslice;
@@ -1968,6 +1994,7 @@ replay(struct replay *r, struct smtl_cmds *c)
 			break;
 		}
 		case C_COPY_TEXTURE: {
+			forget_bound(r);
 			struct c_copy *x = (struct c_copy *)h;
 			struct pipe_box box;
 			unsigned sl = x->src->res->target == PIPE_TEXTURE_3D ? x->sz : x->sslice;
@@ -1977,11 +2004,13 @@ replay(struct replay *r, struct smtl_cmds *c)
 			break;
 		}
 		case C_FILL_BUFFER: {
+			forget_bound(r);
 			struct c_copy *x = (struct c_copy *)h;
 			ctx->clear_buffer(ctx, x->dst->res, (unsigned)x->doff, (unsigned)x->size, &x->value, 1);
 			break;
 		}
 		case C_MIPMAPS: {
+			forget_bound(r);
 			struct c_copy *x = (struct c_copy *)h;
 			util_gen_mipmap(ctx, x->dst->res, x->dst->res->format, 0, x->dst->res->last_level, 0,
 					util_max_layer(x->dst->res, 0), PIPE_TEX_FILTER_LINEAR);
@@ -2018,8 +2047,10 @@ queue_thread(void *arg)
 		}
 		c->next = NULL;
 		pthread_mutex_unlock(&d->qlock);
+		pthread_mutex_lock(&d->aux_lock);
 		garbage(&R);
 		replay(&R, c);
+		pthread_mutex_unlock(&d->aux_lock);
 		/* the bindings refer to this list's resources: forget them */
 		memset(R.buf, 0, sizeof(R.buf));
 		memset(R.tex, 0, sizeof(R.tex));

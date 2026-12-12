@@ -244,6 +244,117 @@ encode_triangle(id<MTLRenderCommandEncoder> enc, id<MTLRenderPipelineState> ps, 
 	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
 
+/*
+ * Textures uploaded the way Maps starts (sweetlog-g2: two R8 128x128 with 8 levels, level by level; also
+ * B5G6R5 256x256, RG8 256x352, RGBA32F 64x1), then the second R8 one sampled with Alloy's TextureRect shaders
+ * over a 64x64 target: the texture's top left quadrant is 255, so the target's top left quadrant must be red,
+ * the rest black.
+ */
+static int
+texture_frame(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib, id<MTLTexture> target)
+{
+	double t0 = now_ms();
+	id<MTLTexture> r8[2];
+	unsigned uploads = 0;
+	for (int k = 0; k < 2; k++) {
+		MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:128
+											     height:128
+											  mipmapped:YES];
+		rd.usage = MTLTextureUsageShaderRead;
+		r8[k] = [dev newTextureWithDescriptor:rd];
+		for (NSUInteger l = 0; l < r8[k].mipmapLevelCount; l++) {
+			NSUInteger n = MAX(128u >> l, 1u);
+			uint8_t *p = malloc(n * n);
+			for (NSUInteger y = 0; y < n; y++) {
+				for (NSUInteger x = 0; x < n; x++) {
+					p[y * n + x] = (x < n / 2 && y < n / 2) ? 255 : 0;
+				}
+			}
+			[r8[k] replaceRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:l slice:0 withBytes:p bytesPerRow:n bytesPerImage:n * n];
+			free(p);
+			uploads++;
+		}
+	}
+	struct {
+		MTLPixelFormat f;
+		unsigned w, h, bpp;
+	} more[] = {{MTLPixelFormatB5G6R5Unorm, 256, 256, 2}, {MTLPixelFormatRG8Unorm, 256, 352, 2}, {MTLPixelFormatRGBA32Float, 64, 1, 16}};
+	for (size_t i = 0; i < sizeof(more) / sizeof(more[0]); i++) {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:more[i].f width:more[i].w
+											    height:more[i].h
+											 mipmapped:NO];
+		d.usage = MTLTextureUsageShaderRead;
+		id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+		size_t n = (size_t)more[i].w * more[i].h * more[i].bpp;
+		uint8_t *p = malloc(n);
+		for (size_t j = 0; j < n; j++) {
+			p[j] = (uint8_t)(j * 7);
+		}
+		[t replaceRegion:MTLRegionMake2D(0, 0, more[i].w, more[i].h) mipmapLevel:0 withBytes:p bytesPerRow:more[i].w * more[i].bpp];
+		/* read back: uploads and reads are CPU work here, they must agree */
+		uint8_t *back = calloc(1, n);
+		[t getBytes:back bytesPerRow:more[i].w * more[i].bpp fromRegion:MTLRegionMake2D(0, 0, more[i].w, more[i].h) mipmapLevel:0];
+		printf("frame 4: %ux%u format %lu uploaded and read back: %s\n", more[i].w, more[i].h, (unsigned long)more[i].f,
+		       memcmp(p, back, n) ? "DIFFERENT" : "same");
+		free(p);
+		free(back);
+		uploads++;
+	}
+	printf("frame 4: %u texture uploads in %.1f ms\n", uploads, now_ms() - t0);
+
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"TextureRect::textureRect_vertex"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"TextureRect::textureRect_fragment"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+	vd.attributes[0].format = MTLVertexFormatFloat2;
+	vd.attributes[0].offset = 0;
+	vd.attributes[0].bufferIndex = 0;
+	vd.attributes[1].format = MTLVertexFormatFloat2;
+	vd.attributes[1].offset = 8;
+	vd.attributes[1].bufferIndex = 0;
+	vd.layouts[0].stride = 16;
+	pd.vertexDescriptor = vd;
+	NSError *e = nil;
+	id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+	/* a quad over the target, texture v = 0 at the top */
+	static const float quad[16] = {-1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0};
+	static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = target;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+	[enc setRenderPipelineState:ps];
+	[enc setVertexBytes:quad length:sizeof(quad) atIndex:0];
+	[enc setVertexBytes:identity length:sizeof(identity) atIndex:1];
+	[enc setFragmentTexture:r8[1] atIndex:0];
+	[enc setFragmentSamplerState:smp atIndex:0];
+	[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	[enc endEncoding];
+	t0 = now_ms();
+	[cb commit];
+	[cb waitUntilCompleted];
+	static uint32_t img[64 * 64];
+	[target getBytes:img bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	unsigned red = 0, black = 0, other = 0;
+	for (unsigned i = 0; i < 64 * 64; i++) {
+		red += img[i] == 0xffff0000;
+		black += img[i] == 0xff000000;
+		other += img[i] != 0xffff0000 && img[i] != 0xff000000;
+	}
+	int good = ps != nil && img[16 * 64 + 16] == 0xffff0000 && img[16 * 64 + 48] == 0xff000000 && img[48 * 64 + 16] == 0xff000000 &&
+		   red == 1024 && black == 3072;
+	printf("frame 4 (R8 texture sampled, %.1f ms): (16,16) %08x (want ffff0000), (48,16) %08x, (16,48) %08x (want ff000000); "
+	       "%u red, %u black, %u other: %s\n",
+	       now_ms() - t0, img[16 * 64 + 16], img[16 * 64 + 48], img[48 * 64 + 16], red, black, other, good ? "GOOD" : "WRONG");
+	return good;
+}
+
 static int
 frames(id<MTLDevice> dev)
 {
@@ -375,7 +486,10 @@ frames(id<MTLDevice> dev)
 		CFRelease(surf);
 	}
 
-	/* 4: speed: 60 frames of frame 1, two in flight */
+	checks++;
+	good += texture_frame(dev, q, lib, tex);
+
+	/* 5: speed: 60 frames of frame 1, two in flight */
 	t0 = now_ms();
 	id<MTLCommandBuffer> prev = nil;
 	for (int i = 0; i < 60; i++) {
@@ -404,6 +518,7 @@ main(int argc, char **argv)
 {
 	@autoreleasepool {
 		/* sweetmtl-test's own log lines on stderr too (SweetMetal does that for this program) */
+	setvbuf(stdout, NULL, _IOLBF, 0);
 		id<MTLDevice> dev = get_device();
 		if (dev == nil) {
 			return 1;
