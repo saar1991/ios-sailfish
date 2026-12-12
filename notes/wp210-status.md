@@ -2586,3 +2586,23 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - Install: `ios-install-sweetgl-gpu-4763c9d.sh`.
   - The sweetgl-llvmpipe Deps took 18 s with Apple's flex.
 - **Comparison plan (auto test, `build-boot.sh gpu17auto auto`):** GPU with WC bos, GPU with SWEET_PANTHOR_CACHED=1, CPU (llvmpipe), on the same kernel and shim.
+- **Auto test A/B/C (gpu17auto = xnu 0330 + `wp210auto=90`, shim 4763c9d; 2026-12-12 09:45-10:05).** Rounds 2-3, steps without idle; "frames" counts framebuffer swaps in the step window:
+
+  | run | frames | first frame, mean (median) |
+  |---|---|---|
+  | A: GPU, write-combined bos | 610 | 312 ms (219) |
+  | B: GPU, cached bos (`SWEET_PANTHOR_CACHED=1`, as before 0330) | 403 | 410 ms (272) |
+  | C: CPU, llvmpipe | 869 | 310 ms (220) |
+
+  - Write-combined bos: +51% frames on the GPU.
+  - Round 1 (cold): the GPU is far ahead. llvmpipe had single-frame steps with first frames of 0.9-2.9 s (spotlight, home, cc_up); the GPU had 216-481 ms.
+  - Submit flush statistics:
+    - B flushed ~5-6 M pages of created bos and ~2-3.6 M of imported surfaces per 10 s, about 4 s of CPU per 10 s.
+    - A flushed no created bos, but still 1.2-6 M pages of imported surfaces (up to 3.3 s per 10 s). That is every page of every imported surface at every submit, up to 4000 pages (63 MB) each.
+  - sweetprof A (kernel symbols of run 48900124715): backboardd 66% kernel. FlushPoC_DcacheRegion 53%: under submit 36%, under boSync (rt_written invalidating every drawn surface after each frame) 17.5%. pmap_clear_modify and fast faults ~4%.
+  - Why the imports: an IOSurface's pages are also mapped in the kernel, and arm_force_fast_fault leaves kernel mappings alone. So pmap_clear_modify never clears the modified bit, and the pmap-based tracking flushed everything every time (created bos too, before WC).
+- **xnu 0331 (kwt 11821ce, run 48950828429) + shim 978eec4 (run 48950833848):**
+  - An import is flushed (all of it) only when its surface's write seed moved since its last flush. Every non-read-only IOSurfaceUnlock bumps the seed; it is read before the flush. Import no longer clears modified bits.
+  - BO_SYNC op 2 marks a surface gpuWritten. IOSurfaceLock invalidates the whole surface; the panel copy (SweetFramebuffer, the CPU paths) invalidates the rows it copies.
+  - The shim's rt_written uses op 2, falling back to op 1 when it fails.
+  - Risk: a CPU writer that does not lock its IOSurface would be seen stale by the GPU.
