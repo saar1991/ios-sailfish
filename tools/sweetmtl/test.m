@@ -3,6 +3,10 @@
  *   sweetmtl-test              frames with VectorKit's own Clear shaders (Alloy library): a triangle over a
  *                              cleared texture, read back and checked pixel by pixel; then the same through
  *                              4x MSAA + resolve + depth (Maps' setup) and into an IOSurface (a drawable)
+ *   sweetmtl-test stress render|alloc [frames]
+ *                              Maps-like frames into a 750x1334 IOSurface (4x MSAA resolve, D32F_S8 depth/stencil,
+ *                              200 draws, three frames in flight); "alloc" also makes new buffers every frame and
+ *                              new render targets every 20 frames while earlier frames still run
  *   sweetmtl-test translate [lib.metallib ...]
  *                              every function of the libraries (default: VectorKit's two) translated and
  *                              compiled for the Mali; SWEETMTL_NOCOMPILE=1 translates only,
@@ -513,6 +517,124 @@ frames(id<MTLDevice> dev)
 	return good == checks ? 0 : 2;
 }
 
+static _Atomic int done;
+
+/* Maps' frame shape, with or without GPU memory being allocated and freed while frames run */
+static int
+stress(id<MTLDevice> dev, BOOL alloc, int nframes)
+{
+	NSError *e = nil;
+	id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@ALLOY] error:&e];
+	id<MTLRenderPipelineState> ps = lib ? clear_pipeline(dev, lib, 4, YES) : nil;
+	if (ps == nil) {
+		printf("stress: no pipeline (%s)\n", e.description.UTF8String);
+		return 1;
+	}
+	/* the pipeline was made for BGRA8Unorm; the drawable and the MSAA target are that too */
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	dd.depthCompareFunction = MTLCompareFunctionLessEqual;
+	dd.depthWriteEnabled = YES;
+	MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+	sd.stencilCompareFunction = MTLCompareFunctionAlways;
+	sd.depthStencilPassOperation = MTLStencilOperationIncrementClamp;
+	dd.frontFaceStencil = sd;
+	dd.backFaceStencil = sd;
+	id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dd];
+	id<MTLCommandQueue> q = [dev newCommandQueue];
+	unsigned W = 750, H = 1334;
+	NSDictionary *props = @{
+		(id)kIOSurfaceWidth : @(W),
+		(id)kIOSurfaceHeight : @(H),
+		(id)kIOSurfaceBytesPerElement : @4,
+		(id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
+	};
+	id<MTLTexture> drawables[3];
+	for (int i = 0; i < 3; i++) {
+		IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W
+											     height:H
+											  mipmapped:NO];
+		td.usage = MTLTextureUsageRenderTarget;
+		drawables[i] = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+		CFRelease(surf);
+	}
+	MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H
+										mipmapped:NO];
+	md.textureType = MTLTextureType2DMultisample;
+	md.sampleCount = 4;
+	md.usage = MTLTextureUsageRenderTarget;
+	md.storageMode = MTLStorageModeMemoryless;
+	MTLTextureDescriptor *zd = [md copy];
+	zd.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	id<MTLTexture> msaa = [dev newTextureWithDescriptor:md], depth = [dev newTextureWithDescriptor:zd];
+	static const float tri[6] = {-1, -1, 1, -1, -1, 1};
+	id<MTLBuffer> verts = [dev newBufferWithBytes:tri length:sizeof(tri) options:MTLResourceStorageModeShared];
+	dispatch_semaphore_t inflight = dispatch_semaphore_create(3);
+	double t0 = now_ms(), tlast = t0;
+	unsigned allocs = 0, targets = 0;
+	for (int f = 0; f < nframes; f++) {
+		@autoreleasepool {
+			dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
+			if (alloc && f % 20 == 19) {
+				/* new render targets while the last frames still use the old ones */
+				msaa = [dev newTextureWithDescriptor:md];
+				depth = [dev newTextureWithDescriptor:zd];
+				targets++;
+			}
+			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+			rp.colorAttachments[0].texture = msaa;
+			rp.colorAttachments[0].resolveTexture = drawables[f % 3];
+			rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+			rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 1, 1, 1);
+			rp.depthAttachment.texture = depth;
+			rp.depthAttachment.loadAction = MTLLoadActionClear;
+			rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+			rp.depthAttachment.clearDepth = 1;
+			rp.stencilAttachment.texture = depth;
+			rp.stencilAttachment.loadAction = MTLLoadActionClear;
+			rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+			id<MTLCommandBuffer> cb = [q commandBuffer];
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+			[enc setRenderPipelineState:ps];
+			[enc setDepthStencilState:dss];
+			[enc setVertexBuffer:verts offset:0 atIndex:0];
+			for (int d = 0; d < 200; d++) {
+				struct clear_constants k = {{(d % 7) / 7.0f, (d % 5) / 5.0f, (d % 3) / 3.0f, 1}, 1.0f - d / 200.0f, {0}};
+				if (alloc && d % 25 == 0) {
+					/* a new buffer of its own (a new bo), freed once this frame has finished */
+					id<MTLBuffer> b = [dev newBufferWithLength:4096u << (d % 4) options:MTLResourceStorageModeShared];
+					memcpy(b.contents, &k, sizeof(k));
+					[enc setVertexBuffer:b offset:0 atIndex:1];
+					[enc setFragmentBuffer:b offset:0 atIndex:0];
+					allocs++;
+				} else {
+					[enc setVertexBytes:&k length:sizeof(k) atIndex:1];
+					[enc setFragmentBytes:&k length:sizeof(k) atIndex:0];
+				}
+				[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			}
+			[enc endEncoding];
+			[cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+				done++;
+				dispatch_semaphore_signal(inflight);
+			}];
+			[cb commit];
+			if (f % 50 == 49) {
+				double t = now_ms();
+				printf("stress %s: frame %d, %d finished, %.1f ms per frame lately, %u new buffers, %u new target pairs\n",
+				       alloc ? "alloc" : "render", f + 1, (int)done, (t - tlast) / 50, allocs, targets);
+				tlast = t;
+			}
+		}
+	}
+	for (int i = 0; i < 3; i++) {
+		dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
+	}
+	printf("stress %s: %d frames in %.0f ms: DONE\n", alloc ? "alloc" : "render", nframes, now_ms() - t0);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -527,6 +649,9 @@ main(int argc, char **argv)
 		       [dev supportsFamily:MTLGPUFamilyApple5], (unsigned long)dev.maxThreadsPerThreadgroup.width);
 		if (argc > 1 && strcmp(argv[1], "translate") == 0) {
 			return translate_all(dev, argc, argv);
+		}
+		if (argc > 2 && strcmp(argv[1], "stress") == 0) {
+			return stress(dev, strcmp(argv[2], "alloc") == 0, argc > 3 ? atoi(argv[3]) : 600);
 		}
 		int r = frames(dev);
 		/* a method SweetMetal lacks: must be logged as MISSING and answer nil, not crash */
