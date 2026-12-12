@@ -52,7 +52,7 @@ metal_internals(void)
 	for (size_t i = 0; i < sizeof(stubs) / sizeof(stubs[0]); i++) {
 		printf("  stub %#lx: %s\n", (unsigned long)stubs[i], stub_sel(stubs[i] + slide));
 	}
-	Class cr = *(Class __unsafe_unretained *)(0x1dcdc0f70 + slide);
+	Class cr = (__bridge Class)(*(void **)(0x1dcdc0f70 + slide));
 	printf("  the loader's check: [class %s %s]\n", stub_sel(0x181bca9a0 + slide), cr ? class_getName(cr) : "nil");
 	void *arr = *(void **)(0x1e1d86730 + slide);
 	printf("  device array %p (%s), once token %ld\n", arr, arr ? [[(__bridge id)arr description] UTF8String] : "-",
