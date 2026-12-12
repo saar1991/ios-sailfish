@@ -388,7 +388,7 @@ add_global(struct tr *t, LLVMValueRef gv)
 			unsigned n = k == LLVMVectorTypeKind ? LLVMGetVectorSize(e.ty) : agg_count(e.ty);
 			for (unsigned i = 0; i < n && sp < 255; i++) {
 				LLVMTypeRef et = k == LLVMVectorTypeKind ? LLVMGetElementType(e.ty) : agg_elem(e.ty, i);
-				LLVMValueRef ec = LLVMIsAConstantDataSequential(e.c) ? LLVMGetElementAsConstant(e.c, i) : LLVMGetOperand(e.c, i);
+				LLVMValueRef ec = LLVMGetAggregateElement(e.c, i);
 				unsigned eo = k == LLVMVectorTypeKind ? i * (unsigned)LLVMABISizeOfType(t->td, et)
 								      : (unsigned)agg_offset(t, e.ty, i);
 				stack[sp++] = (typeof(stack[0])){ec, et, e.off + eo};
@@ -473,7 +473,7 @@ constant(struct tr *t, LLVMValueRef c)
 			if (LLVMIsAConstantAggregateZero(c) || LLVMIsUndef(c) || LLVMIsPoison(c)) {
 				v->e[i] = constant(t, LLVMIsUndef(c) || LLVMIsPoison(c) ? LLVMGetUndef(et) : LLVMConstNull(et));
 			} else {
-				v->e[i] = constant(t, LLVMIsAConstantDataSequential(c) ? LLVMGetElementAsConstant(c, i) : LLVMGetOperand(c, i));
+				v->e[i] = constant(t, LLVMGetAggregateElement(c, i));
 			}
 		}
 		return v;
@@ -489,7 +489,7 @@ constant(struct tr *t, LLVMValueRef c)
 			} else if (LLVMIsUndef(c) || LLVMIsPoison(c)) {
 				ec = NULL;
 			} else if (LLVMIsAConstantDataSequential(c)) {
-				ec = LLVMGetElementAsConstant(c, i);
+				ec = LLVMGetAggregateElement(c, i);
 			} else {
 				ec = LLVMGetOperand(c, i);
 			}

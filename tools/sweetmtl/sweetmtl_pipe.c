@@ -904,6 +904,18 @@ smtl_dsa_free(struct smtl_dsa *s)
 
 /* ------------------------------------------------------------------------------------------------ pipelines */
 
+/*
+ * IO lowered the way GL's linker hands shaders to gallium drivers (gl_nir_linker: nir_lower_io_passes with VS
+ * inputs renumbered): IO bases sorted by location without holes, so vertex element i feeds the i-th
+ * [[attribute]] in attribute order.
+ */
+static void
+lower_io(nir_shader *s)
+{
+	nir_lower_io_passes(s, true);
+	nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+}
+
 static struct nir_shader *
 translate(struct smtl_dev *d, const struct smtl_function *f, int stage, const struct sweetmtl_shader_info *vs,
 	  struct smtl_stage *out, char *err, size_t errsize)
@@ -921,6 +933,7 @@ translate(struct smtl_dev *d, const struct smtl_function *f, int stage, const st
 		ralloc_free(s);
 		return NULL;
 	}
+	lower_io(s);
 	if (out->info.constdata_size) {
 		out->constdata = smtl_buffer_new(d, out->info.constdata_size);
 		if (out->constdata) {
@@ -977,7 +990,8 @@ smtl_pso_new(struct smtl_dev *d, const struct smtl_pso_desc *desc, char *err, si
 	p->blend.independent_blend_enable = ncol > 1;
 	p->blend.max_rt = ncol ? ncol - 1 : 0;
 	p->blend.alpha_to_coverage = desc->alpha_to_coverage;
-	/* vertex layout: Metal buffer indices to gallium slots */
+	/* vertex layout: element i is the i-th [[attribute]] in attribute order (lower_io); Metal buffer indices
+	 * become gallium vertex buffer slots */
 	int slot_of[31];
 	memset(slot_of, -1, sizeof(slot_of));
 	for (unsigned a = 0; a < 31; a++) {
@@ -987,8 +1001,14 @@ smtl_pso_new(struct smtl_dev *d, const struct smtl_pso_desc *desc, char *err, si
 		enum pipe_format vf = vf_of(desc->attr[a].format);
 		unsigned b = desc->attr[a].buffer;
 		if (vf == PIPE_FORMAT_NONE || b >= 31) {
-			snprintf(err, errsize, "vertex attribute %u: format %u / buffer %u", a, desc->attr[a].format, b);
-			continue;
+			snprintf(err, errsize, "%s reads [[attribute(%u)]]: the vertex descriptor gives format %u, buffer %u",
+				 desc->vertex.name, a, desc->attr[a].format, b);
+			ralloc_free(p->vs.nir);
+			if (p->fs.nir) {
+				ralloc_free(p->fs.nir);
+			}
+			free(p);
+			return NULL;
 		}
 		if (slot_of[b] < 0) {
 			slot_of[b] = (int)p->nvb;
@@ -998,32 +1018,21 @@ smtl_pso_new(struct smtl_dev *d, const struct smtl_pso_desc *desc, char *err, si
 		ve->src_offset = (uint16_t)desc->attr[a].offset;
 		ve->vertex_buffer_index = (uint8_t)slot_of[b];
 		ve->src_format = vf;
-		ve->src_stride = desc->layout[b].stride;
-		/* MTLVertexStepFunction: constant 0, per vertex 1, per instance 2 */
-		ve->instance_divisor = desc->layout[b].step_function == 2 ? MAX2(desc->layout[b].step_rate, 1)
-				       : desc->layout[b].step_function == 0 ? UINT32_MAX : 0;
-		if (desc->layout[b].step_function == 0) {
+		/* MTLVertexStepFunction: constant 0 (one value for all), per vertex 1, per instance 2 */
+		switch (desc->layout[b].step_function) {
+		case 0:
 			ve->src_stride = 0;
 			ve->instance_divisor = 0;
+			break;
+		case 2:
+			ve->src_stride = desc->layout[b].stride;
+			ve->instance_divisor = MAX2(desc->layout[b].step_rate, 1);
+			break;
+		default:
+			ve->src_stride = desc->layout[b].stride;
+			ve->instance_divisor = 0;
+			break;
 		}
-	}
-	/* panfrost wants vertex elements in attribute order: VERT_ATTRIB_GENERIC0 + n is element n */
-	if (p->nve > 0) {
-		struct pipe_vertex_element sorted[32];
-		unsigned k = 0;
-		unsigned idx = 0;
-		for (unsigned a = 0; a < 31; a++) {
-			if (p->vs.info.vertex_inputs & (1u << a)) {
-				if (idx < p->nve) {
-					sorted[a] = p->ve[idx++];
-				}
-				k = a + 1;
-			} else {
-				sorted[a] = (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R32_FLOAT};
-			}
-		}
-		memcpy(p->ve, sorted, sizeof(sorted[0]) * k);
-		p->nve = k;
 	}
 	smtl_log("pipeline %s / %s: %u varyings, %u vertex attributes in %u buffers, constant data %u + %u bytes",
 		 desc->vertex.name, desc->fragment.name ? desc->fragment.name : "-", p->vs.info.nvaryings, util_bitcount(p->vs.info.vertex_inputs),
@@ -1047,6 +1056,9 @@ smtl_translate_test(struct smtl_dev *d, const struct smtl_function *f, bool comp
 		return -1;
 	}
 	free(info.constdata);
+	if (s->info.stage == MESA_SHADER_VERTEX || s->info.stage == MESA_SHADER_FRAGMENT) {
+		lower_io(s);
+	}
 	if (nir_dir) {
 		char path[512];
 		snprintf(path, sizeof(path), "%s/%s.nir", nir_dir, f->name);
