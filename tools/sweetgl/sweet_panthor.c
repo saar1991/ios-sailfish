@@ -72,6 +72,10 @@ static int hang_s = 5;
 /* SWEET_PANTHOR_CACHED=1: bos as before 0330 (cached, flushed at submits and invalidated after GPU writes) */
 static int bo_cached;
 static uint32_t group_vm[WP210_GROUPS_MAX + 1];
+/* xnu 0332 GROUP_SYNC_MAP: each group's sync objects (per queue: u64 completed, u32 status), mapped read-only
+ * and uncached: fence checks read them instead of two calls (SEQNO, GROUP_STATE). NULL: ask the kernel. */
+static volatile uint8_t *group_sync[WP210_GROUPS_MAX + 1];
+static uint32_t group_sync_stride[WP210_GROUPS_MAX + 1];
 static uint32_t group_reported[WP210_GROUPS_MAX + 1];  /* generation + 1 already reported */
 static void dump_gva(uint32_t vm, uint64_t va, uint64_t size, const char *what, uint32_t max);
 
@@ -412,6 +416,21 @@ fence_done(const struct fence *f)
 		return 1;
 	}
 	if (done_seq[f->group][f->queue] >= f->seqno) {
+		return 1;
+	}
+	volatile uint8_t *sp = group_sync[f->group];
+	if (sp != NULL) {
+		sp += f->queue * group_sync_stride[f->group];
+		uint64_t seq = *(volatile uint64_t *)sp;
+		if (seq < f->seqno) {
+			return 0;       /* a broken group's objects are set past every job (0332): no state check */
+		}
+		if (seq > done_seq[f->group][f->queue]) {
+			done_seq[f->group][f->queue] = seq;
+		}
+		if (*(volatile uint32_t *)(sp + 8) != 0) {
+			gpu_failure(f, 0, "the GPU reported the group broken");
+		}
 		return 1;
 	}
 	uint64_t in[2] = { f->group, f->queue }, out[2];
@@ -964,6 +983,14 @@ group_create(struct drm_panthor_group_create *g)
 	group_gone(g->group_handle);    /* a new group on this handle: start its sequence numbers afresh */
 	if (g->group_handle <= WP210_GROUPS_MAX) {
 		group_vm[g->group_handle] = g->vm_id;
+		uint64_t sin[1] = { g->group_handle }, sout[2] = { 0 };
+		static int sync_map_logged;
+		if (sm_call(SM_GROUP_SYNC_MAP, sin, 1, sout, 2) == 0 && sout[0] != 0 && sout[1] >= 12) {
+			group_sync_stride[g->group_handle] = (uint32_t)sout[1];
+			group_sync[g->group_handle] = (volatile uint8_t *)(uintptr_t)sout[0];
+		} else if (!sync_map_logged++) {
+			sweet_drm_log("sweetgl: GROUP_SYNC_MAP not available (a kernel before 0332): fence checks by call");
+		}
 	}
 	DBG("sweetgl: pan GROUP_CREATE vm %u: %u queues (ring %u), prio %u, cores %#llx/%#llx/%#llx max %u/%u/%u: group %u",
 	    g->vm_id, g->queues.count, c.queues[0].ringbuf_size, g->priority, (unsigned long long)g->compute_core_mask,
@@ -1165,6 +1192,9 @@ drmIoctl(int fd, unsigned long request, void *arg)
 		break;
 	case DRM_IOCTL_PANTHOR_GROUP_DESTROY: {
 		uint64_t in[1] = { ((struct drm_panthor_group_destroy *)arg)->group_handle };
+		if (in[0] <= WP210_GROUPS_MAX) {
+			group_sync[in[0]] = NULL;       /* the kernel keeps the old mapping readable until close */
+		}
 		r = sm_call(SM_GROUP_DESTROY, in, 1, NULL, 0);
 		group_gone((uint32_t)in[0]);
 		break;
