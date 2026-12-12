@@ -1,0 +1,238 @@
+From 673d5feb0692ace2f4dc073bac87536b519408a6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 11:17:42 +0200
+Subject: [PATCH] SweetMali: command stream parameters read once, not per
+ submit; group sync objects mapped for user space (GROUP_SYNC_MAP)
+
+sweetprof of run D (the GPU path after 0331): backboardd 62% in the kernel,
+21% in wp210_mali_info under submit, which read ~80 GPU registers over MMIO
+on every submit for two constants (cs_regs, scoreboards); now read once.
+Another ~10% was the signing of the IPC message of each IOConnect call,
+most of them fence checks (SEQNO, then GROUP_STATE when not done).
+
+Selector 18 GROUP_SYNC_MAP {group} -> user address, bytes per queue: the
+group's sync objects (allocated kIOMemoryKernelUserShared) mapped read-only
+and uncached into the task, so the shim reads the completed sequence
+numbers itself. A broken group (fatal, AS fault, progress timeout) gets its
+objects poisoned as panthor's group_term_post_processing does: status ~0,
+sequence number = the last submitted, so waits on it end and the reader sees
+the error. A destroyed group's mapping is kept (with its memory) until the
+client closes, for fence checks that race the destroy (32 kept, oldest
+dropped).
+---
+ iokit/Kernel/arm/SweetMali.cpp | 100 ++++++++++++++++++++++++++++++---
+ 1 file changed, 93 insertions(+), 7 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 2dea615..d8d35fd 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -34,6 +34,11 @@
+  *  17 QUEUE_STATE    in: group, queue                  out: CMD_PTR, STATUS_WAIT | BLOCKED_REASON << 32,
+  *                    WAIT_SYNC_POINTER, WAIT_SYNC_VALUE, SCOREBOARDS | REQ_RESOURCE << 32, EXTRACT, INSERT,
+  *                    ACTIVE | CSG state << 32 (debugging a queue that does not finish; also logged)
++ *  18 GROUP_SYNC_MAP in: group handle                  out: user address, bytes per queue (xnu 0332): the
++ *                    group's sync objects (per queue: u64 completed sequence number, u32 status, u32 pad),
++ *                    mapped read-only and uncached into the task, so fence checks need no call. A broken group's
++ *                    objects get status ~0 and the queue's last submitted number (panthor does the same). The
++ *                    mapping lives until the client closes (a destroyed group's stays readable, stale).
+  * A PROGRESS_TIMER_EVENT (a queue without progress for the firmware's progress timer) times the group out:
+  * state TIMEDOUT | FATAL_FAULT, every queue fatal, so that waits end (panthor: the group is killed).
+  * Tiler heaps grow on the firmware's TILER_OOM (panthor_heap_grow) up to max chunks while fewer than "target in
+@@ -210,8 +215,13 @@ struct sm_group {
+ 	uint32_t vm, nq, fatal_queues, state;
+ 	struct sm_queue q[WP210_MALI_STREAMS];
+ 	struct sm_kbuf sync;
++	IOMemoryMap *syncmap;           /* GROUP_SYNC_MAP: the task's read-only mapping of sync */
++	bool poisoned;                  /* broken: its sync objects say so */
+ };
+ 
++/* the GPU's command stream parameters, constant once it is up (0332: not read from its registers per submit) */
++static uint32_t gCsRegs, gScoreboards;
++
+ /* Panthor tiler heaps (panthor_heap.c): a 32-byte context the firmware owns (zeroed) and chunks; each chunk
+  * starts with a 64-byte header whose first word links the next one: GPU VA | chunk size >> 12 */
+ #define SM_MAX_HEAPS            16u
+@@ -592,14 +602,14 @@ sm_vm_free(uint32_t id)
+ /* kernel memory, mapped at the VM's next kernel address: non-cacheable for the GPU (rings, sync objects), or in
+  * its L2 (cached: tiler heaps) */
+ static int
+-sm_kbuf_new_attr(uint32_t vmid, uint64_t size, struct sm_kbuf *k, bool cached)
++sm_kbuf_new_attr(uint32_t vmid, uint64_t size, struct sm_kbuf *k, bool cached, IOOptionBits extra = 0)
+ {
+ 	struct sm_vm *vm = &gVms[vmid];
+ 	size = round_page_64(size);
+ 	if (vm->kva_next + size > vm->user_va + SM_KVA_SIZE) {
+ 		return ENOSPC;
+ 	}
+-	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | extra,
+ 	    size, page_size);
+ 	if (md == NULL) {
+ 		return ENOMEM;
+@@ -668,6 +678,27 @@ sm_sync_seqno(struct sm_group *g, uint32_t q, uint32_t *status)
+ 	return *(volatile uint64_t *)p;
+ }
+ 
++static void sm_keep_syncmap(SweetMaliUserClient *c, IOMemoryMap *m);
++
++/* a broken group: its fences signal with an error (panthor group_term_post_processing) */
++static void
++sm_group_poison(struct sm_group *g)
++{
++	if (g->poisoned || g->sync.kva == NULL) {
++		return;
++	}
++	g->poisoned = true;
++	for (uint32_t q = 0; q < g->nq; q++) {
++		uint8_t *p = g->sync.kva + q * SM_SYNC_BYTES;
++		volatile uint64_t *seq = (volatile uint64_t *)p;
++		if (*seq < g->q[q].submitted) {
++			*seq = g->q[q].submitted;
++		}
++		*(volatile uint32_t *)(p + 8) = ~0u;
++		flush_dcache64((addr64_t)(uintptr_t)p, SM_SYNC_BYTES, FALSE);
++	}
++}
++
+ static void
+ sm_group_free(uint32_t slot)
+ {
+@@ -680,6 +711,12 @@ sm_group_free(uint32_t slot)
+ 	for (uint32_t q = 0; q < g->nq; q++) {
+ 		sm_kbuf_free(g->vm, &g->q[q].ring);
+ 	}
++	if (g->syncmap != NULL) {
++		/* the task may still read it (a fence check racing the destroy): kept, with its memory, until the
++		 * client closes */
++		sm_keep_syncmap(g->owner, g->syncmap);
++		g->syncmap = NULL;
++	}
+ 	sm_kbuf_free(g->vm, &g->sync);
+ 	if (gVms[g->vm].owner != NULL) {
+ 		(void)wp210_mali_as_flush(g->vm);
+@@ -776,6 +813,9 @@ sm_process_locked(void)
+ 				sm_tiler_oom(s, q, &ev);
+ 			}
+ 		}
++		if (g->state & SM_STATE_FATAL_FAULT) {
++			sm_group_poison(g);
++		}
+ 	}
+ }
+ 
+@@ -788,6 +828,10 @@ class SweetMaliUserClient : public IOUserClient {
+ 	struct sm_bo **fBos;
+ 	uint32_t fBoCap;
+ 	uint64_t fBoBytes;
++	IOMemoryMap *fOldSyncMaps[32];  /* destroyed groups' sync mappings (GROUP_SYNC_MAP), until close */
++	uint32_t fNOldSyncMaps;
++
++	friend void sm_keep_syncmap(SweetMaliUserClient *c, IOMemoryMap *m);
+ 
+ 	IOReturn up(void);
+ 	IOReturn query(struct sm_query *out);
+@@ -814,6 +858,23 @@ public:
+ 
+ OSDefineMetaClassAndStructors(SweetMaliUserClient, IOUserClient);
+ 
++static void
++sm_keep_syncmap(SweetMaliUserClient *c, IOMemoryMap *m)
++{
++	if (c == NULL) {
++		m->release();
++		return;
++	}
++	if (c->fNOldSyncMaps == sizeof(c->fOldSyncMaps) / sizeof(c->fOldSyncMaps[0])) {
++		c->fOldSyncMaps[0]->release();  /* the oldest goes */
++		for (uint32_t i = 1; i < c->fNOldSyncMaps; i++) {
++			c->fOldSyncMaps[i - 1] = c->fOldSyncMaps[i];
++		}
++		c->fNOldSyncMaps--;
++	}
++	c->fOldSyncMaps[c->fNOldSyncMaps++] = m;
++}
++
+ bool
+ SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+@@ -856,6 +917,10 @@ SweetMaliUserClient::clientClose(void)
+ 		fBos = NULL;
+ 		fBoCap = 0;
+ 	}
++	for (uint32_t i = 0; i < fNOldSyncMaps; i++) {
++		OSSafeReleaseNULL(fOldSyncMaps[i]);
++	}
++	fNOldSyncMaps = 0;
+ 	IOLockUnlock(gLock);
+ 	terminate();
+ 	return kIOReturnSuccess;
+@@ -1209,7 +1274,7 @@ SweetMaliUserClient::groupCreate(const struct sm_group_create *in, uint64_t *out
+ 	g->vm = in->vm_id;
+ 	g->nq = in->queue_count;
+ 	struct wp210_cs_cfg cs[WP210_MALI_STREAMS];
+-	int e = sm_kbuf_new(g->vm, page_size, &g->sync);
++	int e = sm_kbuf_new_attr(g->vm, page_size, &g->sync, false, kIOMemoryKernelUserShared);
+ 	for (uint32_t q = 0; e == 0 && q < g->nq; q++) {
+ 		uint32_t rs = in->queues[q].ringbuf_size;
+ 		if (rs < 0x1000u || rs > 0x40000u || (rs & (rs - 1u)) || in->queues[q].priority > 15) {
+@@ -1300,8 +1365,13 @@ SweetMaliUserClient::submit(const struct sm_group_submit *in, uint32_t len, uint
+ 		}
+ 	}
+ 	sm_flush_stat(mach_absolute_time() - ft0, fimp, fown);
+-	struct wp210_mali_info info;
+-	wp210_mali_info(&info);
++	if (gCsRegs == 0) {
++		/* ~80 GPU register reads over MMIO: once (sweetprof: 21% of backboardd's time when it ran per submit) */
++		struct wp210_mali_info info;
++		wp210_mali_info(&info);
++		gCsRegs = info.cs_regs;
++		gScoreboards = info.scoreboards;
++	}
+ 	uint32_t kicked = 0;
+ 	for (uint32_t i = 0; i < in->count; i++) {
+ 		const struct sm_submit_entry *e = &in->e[i];
+@@ -1321,7 +1391,7 @@ SweetMaliUserClient::submit(const struct sm_group_submit *in, uint32_t len, uint
+ 			}
+ 		}
+ 		uint64_t *ins = (uint64_t *)(q->ring.kva + (q->insert % rs));
+-		sm_job(ins, info.cs_regs, info.scoreboards, e, g->sync.gva + e->queue_index * SM_SYNC_BYTES);
++		sm_job(ins, gCsRegs, gScoreboards, e, g->sync.gva + e->queue_index * SM_SYNC_BYTES);
+ 		flush_dcache64((addr64_t)(uintptr_t)ins, SM_JOB_BYTES, FALSE);
+ 		q->insert += SM_JOB_BYTES;
+ 		out[i] = ++q->submitted;
+@@ -1412,7 +1482,7 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		uint8_t sin, sout;
+ 	} shape[] = {
+ 		{ 0, 0 }, { 1, 2 }, { 1, 0 }, { 6, 0 }, { 2, 3 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 0, 8 }, { 1, 2 },
+-		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 }, { 3, 1 }, { 1, 2 }, { 2, 8 },
++		{ 4, 2 }, { 4, 0 }, { 2, 2 }, { 5, 3 }, { 1, 0 }, { 3, 1 }, { 1, 2 }, { 2, 8 }, { 1, 2 },
+ 	};
+ 	if (selector >= sizeof(shape) / sizeof(shape[0]) || a->scalarInputCount != shape[selector].sin ||
+ 	    a->scalarOutputCount < shape[selector].sout) {
+@@ -1537,6 +1607,22 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case 16:
+ 		r = boImport((uint32_t)in[0], out);
+ 		break;
++	case 18: {
++		struct sm_group *g = group(in[0]);
++		r = g == NULL ? kIOReturnBadArgument : kIOReturnSuccess;
++		if (r == kIOReturnSuccess && g->syncmap == NULL) {
++			g->syncmap = g->sync.md->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly |
++			    kIOMapInhibitCache);
++		}
++		if (r == kIOReturnSuccess && g->syncmap == NULL) {
++			r = kIOReturnNoMemory;
++		}
++		if (r == kIOReturnSuccess) {
++			out[0] = g->syncmap->getAddress();
++			out[1] = SM_SYNC_BYTES;
++		}
++		break;
++	}
+ 	case 17: {
+ 		struct sm_group *g = group(in[0]);
+ 		r = g == NULL || in[1] >= g->nq ? kIOReturnBadArgument : kIOReturnSuccess;
+-- 
+2.43.0
+
