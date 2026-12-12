@@ -16,6 +16,17 @@ main(int argc, char **argv)
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 		printf("device: %s (%s)\n", dev ? dev.name.UTF8String : "none", dev ? object_getClassName(dev) : "-");
 		if (dev == nil) {
+			/* without kernel 0333 Metal knows no plugin: load the bundle the way Metal would */
+			NSBundle *b = [NSBundle bundleWithPath:@"/System/Library/Extensions/../../../private/var/mobile/gpu/SweetMetal.bundle"];
+			Class c = [b classNamed:@"SweetMTLPrincipal"];
+			printf("Metal found no device; bundle %s, class %s: loading it directly (is kernel 0333 running?)\n",
+			       b ? "found" : "NOT found", c ? "found" : "NOT found");
+			if (c != Nil) {
+				dev = [(id)[c alloc] initWithAcceleratorPort:0];
+				printf("device: %s (%s)\n", dev ? dev.name.UTF8String : "none", dev ? object_getClassName(dev) : "-");
+			}
+		}
+		if (dev == nil) {
 			return 1;
 		}
 		printf("registryID %#llx, Apple4 %d, Apple5 %d, maxThreads %lu\n", dev.registryID, [dev supportsFamily:MTLGPUFamilyApple4],
