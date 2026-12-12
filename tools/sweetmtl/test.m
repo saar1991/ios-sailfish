@@ -9,6 +9,10 @@
 #import <objc/runtime.h>
 #include <stdio.h>
 
+@interface NSObject (SweetMTLPrincipal)
+- (id)initWithAcceleratorPort:(unsigned int)port;
+@end
+
 int
 main(int argc, char **argv)
 {
