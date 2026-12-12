@@ -247,10 +247,25 @@ sweet_panthor_surface_written(uint32_t surface_id)
 		}
 	}
 	pthread_mutex_unlock(&lock);
-	if (h != 0) {
-		uint64_t in[4] = { h, 0, size, 1 };
-		(void)sm_call(SM_BO_SYNC, in, 4, NULL, 0);
+	if (h == 0) {
+		return;
 	}
+	/*
+	 * xnu 0331: op 2 only marks the surface GPU-drawn; its CPU readers (a lock, the panel copy) drop their cache
+	 * lines when they read. Before, every drawn surface was invalidated after every frame (op 1): 17% of
+	 * backboardd's time in sweetlog-a. On an older kernel op 2 fails: op 1 from then on.
+	 */
+	static int mark_ok = 1;
+	if (mark_ok && !bo_cached) {
+		uint64_t in[4] = { h, 0, size, 2 };
+		if (sm_call(SM_BO_SYNC, in, 4, NULL, 0) == 0) {
+			return;
+		}
+		mark_ok = 0;
+		sweet_drm_log("sweetgl: BO_SYNC op 2 (mark GPU-drawn) not supported: invalidating drawn surfaces");
+	}
+	uint64_t in[4] = { h, 0, size, 1 };
+	(void)sm_call(SM_BO_SYNC, in, 4, NULL, 0);
 }
 
 /*
