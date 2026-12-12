@@ -14,6 +14,60 @@
 - (id)initWithAcceleratorPort:(unsigned int)port;
 @end
 
+/*
+ * Look inside Metal.framework (iOS 16.7.x, build 20H392, this phone's dyld cache): addresses are the
+ * unslid ones from the cache (Metal's __TEXT at 0x181a14000), the slide comes from where Metal is
+ * loaded now. MTLRegisterDevices 0x181b144c8, its plugin loader 0x181a3c7c8 (returns the plugin class
+ * or nil), the check the loader makes: [class <stub 0x181bca9a0>: [<classref 0x1dcdc0f70> class]].
+ */
+#include <dlfcn.h>
+static const char *
+stub_sel(uintptr_t stub)
+{
+	/* objc stub: adrp x1, selref@PAGE; ldr x1, [x1, selref@PAGEOFF]; ... */
+	uint32_t a = ((uint32_t *)stub)[0], l = ((uint32_t *)stub)[1];
+	if ((a & 0x9f00001f) != 0x90000001 || (l & 0xffc003ff) != 0xf9400021) {
+		return "(not an objc stub)";
+	}
+	int64_t imm = ((a >> 29) & 3) | (((a >> 5) & 0x7ffff) << 2);
+	if (imm & (1 << 20)) {
+		imm -= 1 << 21;
+	}
+	uintptr_t selref = (stub & ~(uintptr_t)0xfff) + (imm << 12) + ((l >> 10) & 0xfff) * 8;
+	return sel_getName(*(SEL *)selref);
+}
+
+static void
+metal_internals(void)
+{
+	Dl_info di = {0};
+	if (!dladdr((const void *)MTLCreateSystemDefaultDevice, &di) || di.dli_fbase == NULL) {
+		printf("Metal: dladdr failed\n");
+		return;
+	}
+	intptr_t slide = (intptr_t)di.dli_fbase - 0x181a14000;
+	printf("Metal at %p (slide %#lx), %s\n", di.dli_fbase, (long)slide, di.dli_fname);
+	uintptr_t stubs[] = {0x181bca9a0, 0x181bc92e0, 0x181bd15c0, 0x181bd15e0, 0x181bc47e0, 0x181bc48e0, 0x181bcd6a0, 0x181bc4fa0,
+			     0x181bc9200, 0x181bc9180, 0x181bc3e00};
+	for (size_t i = 0; i < sizeof(stubs) / sizeof(stubs[0]); i++) {
+		printf("  stub %#lx: %s\n", (unsigned long)stubs[i], stub_sel(stubs[i] + slide));
+	}
+	Class cr = *(Class __unsafe_unretained *)(0x1dcdc0f70 + slide);
+	printf("  the loader's check: [class %s %s]\n", stub_sel(0x181bca9a0 + slide), cr ? class_getName(cr) : "nil");
+	void *arr = *(void **)(0x1e1d86730 + slide);
+	printf("  device array %p (%s), once token %ld\n", arr, arr ? [[(__bridge id)arr description] UTF8String] : "-",
+	       *(long *)(0x1e1d86738 + slide));
+	Class (*loader)(io_service_t) = (Class(*)(io_service_t))(0x181a3c7c8 + slide);
+	io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAcceleratorES"));
+	Class c = s ? loader(s) : Nil;
+	printf("  plugin loader(service %#x) -> %s\n", s, c ? class_getName(c) : "nil");
+	if (s) IOObjectRelease(s);
+	void (*reg)(void) = (void (*)(void))(0x181b144c8 + slide);
+	reg();
+	arr = *(void **)(0x1e1d86730 + slide);
+	printf("  after calling MTLRegisterDevices again: device array %s\n", arr ? [[(__bridge id)arr description] UTF8String] : "-");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -45,6 +99,7 @@ main(int argc, char **argv)
 				if (pc) CFRelease(pc);
 			}
 			if (it) IOObjectRelease(it);
+			metal_internals();
 			/* without kernel 0333 Metal knows no plugin: load the bundle the way Metal would */
 			NSBundle *b = [NSBundle bundleWithPath:@"/System/Library/Extensions/../../../private/var/mobile/gpu/SweetMetal.bundle"];
 			Class c = [b classNamed:@"SweetMTLPrincipal"];
