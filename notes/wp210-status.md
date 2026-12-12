@@ -2624,3 +2624,9 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
     - ml_set_interrupts_enabled 6%: wake-ups;
     - FlushPoC 0.6%.
   - Next: cache cs_regs/scoreboards (no register reads per submit); fewer IOConnect calls from the shim (e.g. map each group's sync objects read-only so fence checks read memory).
+- **The user saw no stale content with 0331** (wallpaper, icons, clock, notifications all update).
+- **xnu 0332 (kwt a45cc87, run 48956879977) + shim 24b6de5 (run 48956884826):**
+  - submit no longer calls wp210_mali_info: cs_regs and scoreboards are read once (gCsRegs, gScoreboards).
+  - Selector 18 GROUP_SYNC_MAP maps a group's sync objects read-only and uncached into the task (the sync kbuf is allocated kIOMemoryKernelUserShared). fence_done reads them instead of calling SEQNO and GROUP_STATE.
+  - A broken group's objects are poisoned (status ~0, seqno = submitted), like panthor's group_term_post_processing, so the shim reports the failure from the status.
+  - Destroyed groups' mappings stay until client close (32 kept).
