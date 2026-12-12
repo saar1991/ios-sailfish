@@ -119,6 +119,7 @@ fname(id<MTLFunction> f)
 
 @interface SweetMTLRenderEncoder : SweetMTLEncoder <MTLRenderCommandEncoder>
 @property (nonatomic) unsigned draws;
+@property (nonatomic) unsigned *drawCounter; /* the command buffer's */
 @end
 
 @implementation SweetMTLRenderEncoder
@@ -232,11 +233,17 @@ fname(id<MTLFunction> f)
 {
 	SWEET_TRACE();
 	_draws++;
+	if (_drawCounter) {
+		(*_drawCounter)++;
+	}
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i
 {
 	SWEET_TRACE();
 	_draws++;
+	if (_drawCounter) {
+		(*_drawCounter)++;
+	}
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t
 	   vertexStart:(NSUInteger)s
@@ -246,6 +253,9 @@ fname(id<MTLFunction> f)
 {
 	SWEET_TRACE();
 	_draws++;
+	if (_drawCounter) {
+		(*_drawCounter)++;
+	}
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t
 		   indexCount:(NSUInteger)n
@@ -255,6 +265,9 @@ fname(id<MTLFunction> f)
 {
 	SWEET_TRACE();
 	_draws++;
+	if (_drawCounter) {
+		(*_drawCounter)++;
+	}
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t
 		   indexCount:(NSUInteger)n
@@ -265,6 +278,9 @@ fname(id<MTLFunction> f)
 {
 	SWEET_TRACE();
 	_draws++;
+	if (_drawCounter) {
+		(*_drawCounter)++;
+	}
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t
 		   indexCount:(NSUInteger)n
@@ -277,11 +293,17 @@ fname(id<MTLFunction> f)
 {
 	SWEET_TRACE();
 	_draws++;
+	if (_drawCounter) {
+		(*_drawCounter)++;
+	}
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o
 {
 	SWEET_TRACE();
 	_draws++;
+	if (_drawCounter) {
+		(*_drawCounter)++;
+	}
 }
 @end
 
@@ -587,13 +609,17 @@ fname(id<MTLFunction> f)
 	SWEET_TRACE();
 	_encoders++;
 	MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[0];
+	SWEET_LOGN(6, "sweetmtl: render pass resolve %s %s", c.resolveTexture ? sweetmtl_format_name(c.resolveTexture.pixelFormat) : "-",
+		   c.resolveTexture.iosurface ? "(IOSurface)" : "");
 	SWEET_LOGN(30, "sweetmtl: render pass color0 %s %lux%lu load %lu store %lu clear %.2f,%.2f,%.2f,%.2f depth %s load %lu store %lu",
 		   c.texture ? sweetmtl_format_name(c.texture.pixelFormat) : "-", (unsigned long)c.texture.width,
 		   (unsigned long)c.texture.height, (unsigned long)c.loadAction, (unsigned long)c.storeAction, c.clearColor.red,
 		   c.clearColor.green, c.clearColor.blue, c.clearColor.alpha,
 		   d.depthAttachment.texture ? sweetmtl_format_name(d.depthAttachment.texture.pixelFormat) : "-",
 		   (unsigned long)d.depthAttachment.loadAction, (unsigned long)d.depthAttachment.storeAction);
-	return [[SweetMTLRenderEncoder alloc] initWithDevice:self.device];
+	SweetMTLRenderEncoder *e = [[SweetMTLRenderEncoder alloc] initWithDevice:self.device];
+	e.drawCounter = &_draws;
+	return e;
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d
 {
@@ -640,7 +666,7 @@ fname(id<MTLFunction> f)
 	static _Atomic unsigned commits;
 	unsigned n = atomic_fetch_add(&commits, 1);
 	if (n < 5 || (n & (n - 1)) == 0) {
-		sweetmtl_log("sweetmtl: commit %u (%u encoders, %lu drawables)", n, _encoders, (unsigned long)_drawables.count);
+		sweetmtl_log("sweetmtl: commit %u (%u encoders, %u draws, %lu drawables)", n, _encoders, _draws, (unsigned long)_drawables.count);
 	}
 	_status = MTLCommandBufferStatusCommitted;
 	dispatch_async(_queue.completionQueue, ^{

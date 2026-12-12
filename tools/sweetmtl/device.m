@@ -170,6 +170,27 @@ allowed(const char *name)
 {
 	return @[];
 }
+- (void)initLimits
+{
+	/* Metal's MTLAddDevice calls these on every device it registers; ours has nothing to set up */
+}
+- (void)initFeatureQueries
+{
+}
+- (BOOL)supportsMemorylessRenderTargets
+{
+	SWEET_TRACE();
+	return YES;
+}
+- (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error
+{
+	SWEET_TRACE();
+	SWEET_LOGN(4, "sweetmtl: pipeline library %s: not supported (precompiled pipelines are AGX code)", path.UTF8String);
+	if (error) {
+		*error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:1 userInfo:nil];
+	}
+	return nil;
+}
 - (BOOL)isDepth24Stencil8PixelFormatSupported
 {
 	return NO;

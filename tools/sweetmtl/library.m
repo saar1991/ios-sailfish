@@ -139,6 +139,15 @@ rd64(const uint8_t *p)
 	}
 	return f;
 }
+/* SPI VectorKit uses (pipeline libraries are precompiled AGX code; we compile ourselves) */
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name
+			 constantValues:(MTLFunctionConstantValues *)constants
+			pipelineLibrary:(id)pipelineLibrary
+				  error:(NSError **)error
+{
+	SWEET_TRACE();
+	return [self newFunctionWithName:name constantValues:constants error:error];
+}
 - (void)newFunctionWithName:(NSString *)name
 	     constantValues:(MTLFunctionConstantValues *)constants
 	  completionHandler:(void (^)(id<MTLFunction>, NSError *))handler

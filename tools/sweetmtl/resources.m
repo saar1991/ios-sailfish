@@ -158,7 +158,8 @@
 		}
 		uint32_t bw, bh, b = sweetmtl_format_bytes(_format, &bw, &bh);
 		_rowBytes = ((_width + bw - 1) / bw) * b;
-		if (s == NULL && buffer == nil && _width * _height < (64u << 20)) {
+		/* CPU copy only for textures the CPU can reach (shared storage, one sample) */
+		if (s == NULL && buffer == nil && _samples <= 1 && d.storageMode == MTLStorageModeShared && _width * _height < (64u << 20)) {
 			_mem = calloc(((_height + bh - 1) / bh) * MAX(_depth, 1), _rowBytes);
 		}
 		if (s != NULL) {
