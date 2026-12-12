@@ -1,0 +1,103 @@
+From 83e47e26808ad5fecc69aaa0905f56c1d3816c15 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 18:12:46 +0200
+Subject: [PATCH] SweetMali: publish IOAcceleratorES for Metal (plugin
+ /var/mobile/gpu/SweetMetal.bundle); /dev/null tee for sweetmtl lines from any
+ process
+
+---
+ bsd/dev/mem.c                  | 17 +++++++++++-----
+ iokit/Kernel/arm/SweetMali.cpp | 37 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 291a546..209b570 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -256,16 +256,23 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 			}
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			{
++				/*
++				 * Also lines that start with "sweetmtl" from any process: the Metal driver
++				 * (SweetMetal.bundle) logs from apps such as Maps.
++				 */
+ 				char name[32];
+-				if (sweet_null_tee(name, sizeof(name))) {
+-					char buf[256];
+-					c = MIN(uio_curriovlen(uio), sizeof(buf));
++				bool tee = sweet_null_tee(name, sizeof(name));
++				char buf[256];
++				c = MIN(uio_curriovlen(uio), sizeof(buf));
++				if (tee || c >= 8) {
+ 					error = uiomove(buf, (int)c, uio);
+ 					if (error) {
+ 						break;
+ 					}
+-					printf("|%s| %.*s%s", name, (int)c, buf,
+-					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
++					if (tee || memcmp(buf, "sweetmtl", 8) == 0) {
++						printf("|%s| %.*s%s", name, (int)c, buf,
++						    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
++					}
+ 					continue;
+ 				}
+ 			}
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index d8d35fd..55fe0a3 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -253,6 +253,42 @@ public:
+ 
+ OSDefineMetaClassAndStructors(SweetMali, IOService);
+ 
++/*
++ * Metal's driver entry. Metal.framework (MTLRegisterDevices) matches services of class IOAcceleratorES,
++ * loads the bundle /System/Library/Extensions/<MetalPluginName>.bundle and calls
++ * [[<MetalPluginClassName> alloc] initWithAcceleratorPort:service]. The name climbs out of
++ * /System/Library/Extensions, so the bundle lives in /var/mobile/gpu and nothing under /System changes.
++ * The bundle decides per process whether to hand out a device (its allow list), so processes that
++ * should stay off Metal (backboardd: CoreAnimation on GL) get none, as before.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++static void
++sm_publish_metal(IOService *provider)
++{
++	IOAcceleratorES *es = OSTypeAlloc(IOAcceleratorES);
++	if (es == NULL || !es->init()) {
++		IOLog("SWEET GPU: no IOAcceleratorES\n");
++		OSSafeReleaseNULL(es);
++		return;
++	}
++	es->setProperty("MetalPluginName", "../../../private/var/mobile/gpu/SweetMetal");
++	es->setProperty("MetalPluginClassName", "SweetMTLPrincipal");
++	es->setProperty("SweetGPU", "Mali-G610 MC6");
++	if (!es->attach(provider)) {
++		IOLog("SWEET GPU: IOAcceleratorES attach failed\n");
++		es->release();
++		return;
++	}
++	es->registerService();
++	es->release();
++	IOLog("SWEET GPU: IOAcceleratorES published (Metal plugin /var/mobile/gpu/SweetMetal.bundle, class SweetMTLPrincipal)\n");
++}
++
+ static void sm_process_locked(void);
+ 
+ /* interrupts (or the 5 ms poll) -> events -> waiters */
+@@ -293,6 +329,7 @@ SweetMali::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "SweetMaliUserClient");
+ 	registerService();
+ 	IOLog("SWEET GPU: SweetMali registered\n");
++	sm_publish_metal(this);
+ 	return true;
+ }
+ 
+-- 
+2.43.0
+
