@@ -1,0 +1,512 @@
+From 35424241636a2e9e01aec2f9e70b6b72350df648 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 22:20:07 +0200
+Subject: [PATCH] wp210: cellular step 2b part 1, "md 4": answer the modem's
+ HS1 with Android's runtime data and log what it sends next
+
+Both md 3 and md 4 now set up the CCIF ring buffers first (16 queues with the gen98 sizes in CCISM_MCU,
+0xb4280 bytes as Android reports to the modem; exception rings in CCISM_MCU_EXP), as ccif_late_init does
+before the modem is released. md 4 answers HS1 the moment it arrives: the AP runtime data (Android's own
+0x360-byte block for this firmware, with a new random seed and the calendar time) in RUNTIME_DATA, the v2_1
+answer in the CCIF SRAM with its ccci_header, and H2D_SRAM. It checks the modem's 64-feature query against
+that block (Android's rules), then listens 5 s: every packet the modem puts in a ring is logged (ccci_header,
+up to 64 bytes of payload in hex, text with UCS-2 folded) and consumed but not answered, and at the end the
+MD runtime data, the ring pointers, the exception channels and the exception memory. md 3 / md 4 run once
+per boot (a restart path is not written yet); md 9 still powers off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/sweet_ufs.c |   3 +-
+ bsd/dev/wp210_md.c  | 357 +++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 337 insertions(+), 23 deletions(-)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index a72c268..a50b807 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -2019,7 +2019,8 @@ sweet_ctl_write(struct uio *uio)
+ 	}
+ 	if (wl == 2 && strncmp(p, "md", 2) == 0) {
+ 		/* "md N" (0336): cellular step 1 (wp210_md.c), read only: 1 power domain, clocks, LK's CCCI tags,
+-		 * shared memory; 2 + ATF's MD boot status. 0337: 3 start the modem and listen 3 s, 9 power it off */
++		 * shared memory; 2 + ATF's MD boot status. 0337: 3 start the modem and listen 3 s, 9 power it off.
++		 * 0339: 4 start, answer HS1 with the runtime data, log the modem's ring packets for 5 s */
+ 		return wp210_md(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "capid", 5) == 0) {
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index 1e57a16..0ee9004 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -12,6 +12,13 @@
+  *         then the CCIF receive channels, the CCIF SRAM and ATF's boot status. The modem's first message (HS1)
+  *         comes on channel 15 (D2H_SRAM) with a ccci_header and its feature query in the SRAM; nothing answers
+  *         it yet (step 2b), so the modem then waits (or asserts): "md 9" powers it off again.
++ *   md 4  (0339, step 2b part 1) md 3, and when HS1 comes, answer it as Android does: the AP runtime data
++ *         (Android's 0x360-byte block from this phone, with a new random seed and the time) in RUNTIME_DATA
++ *         (0x8e01e800), the v2_1 answer in the CCIF SRAM (up_header 0xf0, ap_rt_data 0x100) and H2D_SRAM (15).
++ *         Both md 3 and md 4 first set up the CCIF ring buffers in CCISM_MCU (0x8e039000) and CCISM_MCU_EXP
++ *         (0x8e0ed400) as ccif_late_init does. md 4 then listens 5 s: every packet the modem puts in a ring
++ *         (ccci_header + payload, hex and text) is logged and consumed, never answered (the file service is
++ *         part 2), plus the exception channels and the MD's runtime data. One md 3 / md 4 per boot.
+  *   md 9  power off only (the same sequence as in md 3; 9, not 0, so a bare "md" does nothing)
+  *
+  * md 1 and md 2 power, clock or reset nothing. No level reads a modem-side register or modem-private memory (a read
+@@ -37,6 +44,13 @@
+  * ccci_reset_ccif_hw: INFRA_AO 0x150 / 0x154 bit 8, SRAM cleared, bootup trace pattern 0x7274626e + MDSS_DBG;
+  * md_ccif_isr: read RCHNUM, ACK the low 16 bits; D2H_SRAM = channel 15), eccci/ccci_modem.c (ccci_md_clear_smem,
+  * SMF_NCLR_FIRST regions kept). Region offsets from Android's own boot log of this phone.
++ * md 4 (0339): ccci_modem.c ccci_md_prepare_runtime_data (entries, seed, CLIB time), modem_sys1.c
++ * md_cd_send_runtime_data_v2 / config_ap_runtime_data_v2_1 (multi MPU: share_memory_support 2, runtime data
++ * 0x4001e800 + 0x800 / 0x4001f000 + 0x800, MPU 0x40000000 + 0x120000 and 0x48000000 + 0x4360000,
++ * feature_set[1] = version 1), hif/ccci_hif_ccif.c (ccif_hif_fill_rt_header: data[1] = length, channel
++ * CCCI_CONTROL_TX, reserved MD_INIT_CHK_ID; md_ccif_send: BUSY bit, TCHNUM; ring sizes up_98 / exp up_95),
++ * hif/ccci_ringbuf.c (0xEE0000EE / 0xFF0000FF ring guards, packets 0xAABBAABB + length, data, 0xCCDDEEFF x2,
++ * 8-byte aligned). Android's PBM section levels in RAW_DBM (md_cd_smem_sub_region_init) are not written yet.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -44,6 +58,7 @@
+ #include <sys/errno.h>
+ #include <machine/machine_routines.h>
+ #include <kern/clock.h>
++#include <sys/random.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* 0338: the shared memory clear maps 1 MB windows from kernel_map and unmaps them again: ml_io_map takes its space
+@@ -52,6 +67,16 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+ extern void ml_io_unmap(vm_offset_t, vm_size_t);
+ #define MD_WIMG_IO         0x7u             /* VM_WIMG_IO: coherent, not cacheable, guarded (osfmk/arm/memory_types.h) */
+ #define MD_PAGE            0x4000u
++#define MD_NC_SIZE         0x120000u        /* ap_md_nc_smem; MD view 0x40000000 */
++#define MD_RT_OFF          0x1e800u         /* RUNTIME_DATA: AP part 0x800, MD part 0x800 after it */
++#define MD_CCISM_OFF       0x39000u         /* CCISM_MCU (ring buffers), 0xb4400 */
++#define MD_CCISM_SIZE      0xb4400u
++#define MD_CCISM_EXP_OFF   0xed400u         /* CCISM_MCU_EXP (exception ring buffers), 0x1e400 */
++#define MD_CCISM_EXP_SIZE  0x1e400u
++#define MD_DBG_OFF         0x10000u         /* MDCCCI_DBG (EXCEPTION_SHARE_MEMORY), 0x800 */
++#define MD_INIT_CHK_ID     0x5555ffffu
++#define APCCIF_BUSY        0x04u
++#define APCCIF_TCHNUM      0x0cu
+ #define MD_CLEAR_WINDOW    0x100000u
+ extern void sweet_log_kick(void);
+ 
+@@ -85,6 +110,8 @@ extern void sweet_log_kick(void);
+ 
+ static vm_offset_t md_spm, md_ifr, md_tag, md_smc, md_smnc;
+ static vm_offset_t md_ckg, md_seq, md_ccif_ap, md_ccif_md;
++static vm_offset_t md_ncw;               /* the whole non-cached shared memory (kernel_map window, kept) */
++static int md_started;                   /* md 3 / md 4 ran in this boot */
+ 
+ static uint32_t
+ md_rd(vm_offset_t base, uint32_t off)
+@@ -279,7 +306,10 @@ md_map2(void)
+ 	if (md_ccif_md == 0) {
+ 		md_ccif_md = ml_io_map(MD_CCIF_MD_PA, 0x1000);
+ 	}
+-	if (!md_ckg || !md_seq || !md_ccif_ap || !md_ccif_md) {
++	if (md_ncw == 0) {
++		md_ncw = ml_io_map_unmappable(MD_SMEM_NC_PA, MD_NC_SIZE, MD_WIMG_IO);
++	}
++	if (!md_ckg || !md_seq || !md_ccif_ap || !md_ccif_md || !md_ncw) {
+ 		printf("SWEET MD: ml_io_map failed (topckgen %#lx, seq %#lx, ccif %#lx/%#lx)\n", (unsigned long)md_ckg,
+ 		    (unsigned long)md_seq, (unsigned long)md_ccif_ap, (unsigned long)md_ccif_md);
+ 		return ENXIO;
+@@ -444,6 +474,257 @@ md_smem_clear(void)
+ 	    MD_SMEM_C_CLR_SIZE);
+ }
+ 
++/* ------------------------------------------------------------------------------------------- 0339: rings */
++
++/* ccci_hif_ccif.c gen98 queue sizes (normal) and up_95 (exception rings) */
++static const uint32_t md_rxq[16] = {80 << 10, 80 << 10, 40 << 10, 80 << 10, 20 << 10, 20 << 10, 48 << 10, 0, 8 << 10, 16 << 10};
++static const uint32_t md_txq[16] = {128 << 10, 40 << 10, 8 << 10, 40 << 10, 20 << 10, 20 << 10, 48 << 10, 0, 8 << 10, 16 << 10};
++static const uint32_t md_rxq_exp[16] = {12 << 10, 32 << 10, 8 << 10, 0, 0, 0, 8 << 10};
++static const uint32_t md_txq_exp[16] = {12 << 10, 32 << 10, 8 << 10, 0, 0, 0, 8 << 10};
++static uint32_t md_ring[16];             /* offset (in md_ncw) of each normal ring's struct ccci_ringbuf */
++
++/* ccci_create_ringbuf: 0xEE0000EE x2, struct ccci_ringbuf {rx read, write, length; tx read, write, length},
++ * rx buffer, tx buffer, 0xFF0000FF x2; returns the bytes used */
++static uint32_t
++md_ring_create(uint32_t off, uint32_t rx, uint32_t tx)
++{
++	uint32_t len = 8 + 24 + rx + tx + 8;
++	md_zero(md_ncw, off, len);
++	md_wr(md_ncw, off, 0xee0000eeu);
++	md_wr(md_ncw, off + 4, 0xee0000eeu);
++	md_wr(md_ncw, off + len - 4, 0xff0000ffu);
++	md_wr(md_ncw, off + len - 8, 0xff0000ffu);
++	md_wr(md_ncw, off + 8 + 8, rx);
++	md_wr(md_ncw, off + 8 + 20, tx);
++	return len;
++}
++
++/* md_ccif_ring_buf_init + md_ccif_exp_ring_buf_init (ccif_late_init, at BOOT_WAITING_FOR_HS1 on Android) */
++static void
++md_rings_init(void)
++{
++	uint32_t off = MD_CCISM_OFF, off2 = MD_CCISM_EXP_OFF;
++	md_zero(md_ncw, MD_CCISM_OFF, MD_CCISM_SIZE);
++	for (int i = 0; i < 16; i++) {
++		md_ring[i] = off + 8;
++		off += md_ring_create(off, md_rxq[i], md_txq[i]);
++	}
++	md_zero(md_ncw, MD_CCISM_EXP_OFF, MD_CCISM_EXP_SIZE);
++	for (int i = 0; i < 16; i++) {
++		off2 += md_ring_create(off2, md_rxq_exp[i], md_txq_exp[i]);
++	}
++	printf("SWEET MD: ring buffers: 16 queues, %#x bytes at 0x8e039000 (Android 0xb4280); exception rings %#x bytes\n",
++	    off - MD_CCISM_OFF, off2 - MD_CCISM_EXP_OFF);
++}
++
++/* Android's AP runtime data for this modem (ccci_md_prepare_runtime_data, from the phone's own boot log):
++ * entries {u8 feature id, u8 support (mask | version << 4), u16 0, u32 data_len, data}. Word 32 is
++ * MISC_INFO_RANDOM_SEED_NUM, words 56/57 MISC_INFO_CLIB_TIME (seconds); both are filled in at run time. */
++static const uint32_t md_ap_rt[216] = {
++	0x00000200, 0x00000010, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000201, 0x00000008, 0x40010000, 0x00010000, 0x00000202, 0x00000008,
++	0x40039000, 0x000b4280, 0x00000103, 0x00000000, 0x00000104, 0x00000000,
++	0x00000205, 0x00000010, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000206, 0x00000010, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000207, 0x00000010, 0x40ae05e7, 0x00000000, 0x00000000, 0x00000000,
++	0x00000208, 0x00000010, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x00000209, 0x00000010, 0x00000000, 0x0000007d, 0x00000000, 0x00000000,
++	0x0000020a, 0x00000010, 0x00000003, 0x00000000, 0x00000000, 0x00000000,
++	0x0000020b, 0x00000010, 0x6b1eefed, 0x00000000, 0x00000000, 0x00000000,
++	0x0000020c, 0x00000010, 0x00000004, 0x00000000, 0x00000000, 0x00000000,
++	0x0000020d, 0x00000008, 0xd0000000, 0x0238fddc, 0x0000020e, 0x00000008,
++	0x40020000, 0x00008000, 0x0000020f, 0x00000010, 0x40028000, 0x00001000,
++	0x48300000, 0x0017c000, 0x00000210, 0x00000008, 0x48500000, 0x03e00000,
++	0x00000211, 0x00000008, 0x40029000, 0x00002000, 0x00000212, 0x00000008,
++	0x4002b000, 0x00001000, 0x00000213, 0x00000010, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x00000214, 0x00000004, 0x00000df0, 0x00000115,
++	0x00000000, 0x00000116, 0x00000000, 0x00000117, 0x00000000, 0x00000118,
++	0x00000000, 0x00000219, 0x00000008, 0x00000000, 0x00000000, 0x0000021a,
++	0x00000008, 0x4002c000, 0x0000d000, 0x0000021b, 0x00000000, 0x0000021c,
++	0x00000008, 0x400ed400, 0x0001e400, 0x0000011d, 0x00000000, 0x0000021e,
++	0x00000008, 0x48000000, 0x00180000, 0x0000021f, 0x00000008, 0x4c300000,
++	0x00060000, 0x00000220, 0x00000004, 0x00000000, 0x00000121, 0x00000000,
++	0x00000122, 0x00000000, 0x00000223, 0x00000008, 0x40000000, 0x00010000,
++	0x00000224, 0x00000008, 0x48180000, 0x00152a80, 0x00000125, 0x00000000,
++	0x00000226, 0x00000030, 0x00000000, 0x1e000000, 0xd0000000, 0x00000000,
++	0x40000000, 0x00120000, 0x8e000000, 0x00000000, 0x48000000, 0x04360000,
++	0x88000000, 0x00000000, 0x00000127, 0x00000000, 0x00000128, 0x00000000,
++	0x00000029, 0x00000000, 0x0000012a, 0x00000000, 0x0000012b, 0x00000000,
++	0x0000012c, 0x00000000, 0x0000022d, 0x00000008, 0x40110000, 0x00010000,
++	0x0000012e, 0x00000000, 0x0000012f, 0x00000000, 0x00000130, 0x00000000,
++	0x00000031, 0x00000000, 0x00000032, 0x00000000, 0x00000033, 0x00000000,
++	0x00000034, 0x00000000, 0x00000035, 0x00000000, 0x00000036, 0x00000000,
++	0x00000037, 0x00000000, 0x00000038, 0x00000000, 0x00000039, 0x00000000,
++	0x0000003a, 0x00000000, 0x0000003b, 0x00000000, 0x0000003c, 0x00000000,
++	0x0000003d, 0x00000000, 0x0000003e, 0x00000000, 0x0000003f, 0x00000000,
++};
++
++static void
++md_answer(uint32_t t)
++{
++	uint32_t seed = 0;
++	clock_sec_t sec = 0;
++	clock_usec_t usec = 0;
++	read_random(&seed, sizeof(seed));
++	clock_get_calendar_microtime(&sec, &usec);
++	for (uint32_t i = 0; i < 216; i++) {
++		uint32_t w = md_ap_rt[i];
++		if (i == 32) {
++			w = seed;
++		} else if (i == 56) {
++			w = (uint32_t)sec;
++		} else if (i == 57) {
++			w = (uint32_t)((uint64_t)sec >> 32);
++		}
++		md_wr(md_ncw, MD_RT_OFF + 4 * i, w);
++	}
++	/* struct ap_query_md_feature_v2_1 at SRAM 0x100 (156 bytes), ccci_header at 0xf0 (ccif_hif_fill_rt_header) */
++	for (uint32_t i = 0; i < 156; i += 4) {
++		md_wr(md_ccif_ap, APCCIF_CHDATA + 0x100 + i, 0);
++	}
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x100, 0x43434349u);            /* AP_FEATURE_QUERY_PATTERN */
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x104, 0x1000u);                /* feature_set[1]: mask 0, version 1 */
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x144, 2);                      /* MULTI_MD_MPU_SUPPORT */
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x148, 0x40000000u + MD_RT_OFF);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x14c, 0x800);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x150, 0x40000000u + MD_RT_OFF + 0x800);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x154, 0x800);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x158, 0x40000000u);           /* noncached MPU start / size */
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x15c, MD_NC_SIZE);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x160, 0x48000000u);           /* cached MPU start / size */
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x164, 0x4360000u);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0x198, 0x43434349u);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0xf0, 0);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0xf4, 156 + 16);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0xf8, 1);                       /* CCCI_CONTROL_TX, seq 0 */
++	md_wr(md_ccif_ap, APCCIF_CHDATA + 0xfc, MD_INIT_CHK_ID);
++	uint32_t busy = md_rd(md_ccif_ap, APCCIF_BUSY);
++	md_wr(md_ccif_ap, APCCIF_BUSY, 1u << 15);
++	md_wr(md_ccif_ap, APCCIF_TCHNUM, 15);
++	printf("SWEET MD: %u ms: answered HS1: runtime data at 0x4001e800 (seed, time %lu), SRAM answer, H2D_SRAM sent"
++	    " (busy before %#x, after %#x)\n", t, (unsigned long)sec, busy, md_rd(md_ccif_ap, APCCIF_BUSY));
++}
++
++/* the modem's feature query against Android's answer (ccci_md_prepare_runtime_data's rules) */
++static void
++md_query_check(void)
++{
++	uint32_t bad = 0, must = 0;
++	char line[200];
++	int k = snprintf(line, sizeof(line), "SWEET MD: modem feature query (mask|ver<<4), 64:");
++	for (uint32_t i = 0; i < 64; i++) {
++		uint32_t b = (md_rd(md_ccif_ap, APCCIF_CHDATA + 0x14 + (i & ~3u)) >> (8 * (i & 3u))) & 0xff;
++		uint32_t m = b & 0xf, ap = 0;
++		for (uint32_t p = 0; p < 216;) {             /* find feature i in Android's table */
++			if ((md_ap_rt[p] & 0xff) == i) {
++				ap = (md_ap_rt[p] >> 8) & 0xf;
++				break;
++			}
++			p += 2 + md_ap_rt[p + 1] / 4;
++		}
++		int ok = (m == 0 || m == 1) ? ap == 0 : m == 2 ? ap == 2 : m == 3 ? (ap == 1 || ap == 2) : 0;
++		bad += !ok;
++		must += m == 2;
++		if (k < (int)sizeof(line) - 4) {
++			k += snprintf(line + k, sizeof(line) - (size_t)k, " %02x", b);
++		}
++		if ((i & 31) == 31) {
++			printf("%s\n", line);
++			k = snprintf(line, sizeof(line), "SWEET MD:  ");
++		}
++	}
++	printf("SWEET MD: query vs Android's answer: %u features differ, %u must-support\n", bad, must);
++}
++
++static uint32_t md_pkts;
++
++/* payload text: printable ASCII, single 0 bytes inside UCS-2 text skipped */
++static void
++md_ptext(const uint8_t *b, uint32_t n)
++{
++	char out[120];
++	int o = 0, run = 0;
++	for (uint32_t i = 0; i < n && o < (int)sizeof(out) - 2; i++) {
++		uint8_t c = b[i];
++		if (c >= 0x20 && c < 0x7f) {
++			out[o++] = (char)c;
++			run++;
++		} else if (c == 0 && run && i + 1 < n && b[i + 1] >= 0x20 && b[i + 1] < 0x7f) {
++			continue;
++		} else {
++			if (run && run < 3) {
++				o -= run;
++			}
++			if (o && out[o - 1] != ' ') {
++				out[o++] = ' ';
++			}
++			run = 0;
++		}
++	}
++	out[o] = 0;
++	if (o > 3) {
++		printf("SWEET MD:     text: %s\n", out);
++	}
++}
++
++/* consume the packets the modem put in ring q (ccci_ringbuf_readable / _read / _move_rpointer), logging each */
++static void
++md_ring_drain(uint32_t q, uint32_t t)
++{
++	uint32_t r = md_ring[q];
++	uint32_t len = md_rd(md_ncw, r + 8), buf = r + 24;
++	if (len == 0) {
++		return;
++	}
++	for (int n = 0; n < 16; n++) {
++		uint32_t rd = md_rd(md_ncw, r), wr = md_rd(md_ncw, r + 4);
++		uint32_t size = wr >= rd ? wr - rd : wr + len - rd;
++		if (rd >= len || wr >= len) {
++			printf("SWEET MD: %u ms: q%u bad pointers read %#x write %#x length %#x\n", t, q, rd, wr, len);
++			return;
++		}
++		if (size < 32) {
++			return;
++		}
++#define MD_RW(o) md_rd(md_ncw, buf + ((rd + (o)) % len))
++		uint32_t h0 = MD_RW(0), plen = MD_RW(4);
++		uint32_t total = (8 + plen + 8 + 7) & ~7u;
++		if (h0 != 0xaabbaabbu || plen < 16 || total > size) {
++			printf("SWEET MD: %u ms: q%u read %#x write %#x: bad packet (header %#x, length %u, %u readable): %08x %08x"
++			    " %08x %08x\n", t, q, rd, wr, h0, plen, size, MD_RW(8), MD_RW(12), MD_RW(16), MD_RW(20));
++			return;
++		}
++		uint32_t d0 = MD_RW(8), d1 = MD_RW(12), ch = MD_RW(16), res = MD_RW(20);
++		uint32_t f0 = MD_RW(total - 8), f1 = MD_RW(total - 4);
++		md_pkts++;
++		printf("SWEET MD: %u ms: q%u packet %u: %u bytes, ccci_header %08x %08x ch %u seq %u%s reserved %08x%s\n", t, q,
++		    md_pkts, plen, d0, d1, ch & 0xffff, (ch >> 16) & 0x7fff, (ch >> 31) ? " assert" : "", res,
++		    (f0 == 0xccddeeffu && f1 == 0xccddeeffu) ? "" : " (bad footer)");
++		if (md_pkts <= 48 && plen > 16) {
++			uint8_t b[192] = {0};
++			uint32_t pl = MIN(plen - 16, (uint32_t)sizeof(b));
++			for (uint32_t i = 0; i < pl; i += 4) {
++				uint32_t w = MD_RW(24 + i);
++				for (uint32_t j = 0; j < 4 && i + j < pl; j++) {
++					b[i + j] = (uint8_t)(w >> (8 * j));
++				}
++			}
++			for (uint32_t i = 0; i < MIN(pl, 64u); i += 32) {
++				char line[160];
++				int k = snprintf(line, sizeof(line), "SWEET MD:     +%02x:", i);
++				for (uint32_t j = i; j < MIN(pl, i + 32); j += 4) {
++					k += snprintf(line + k, sizeof(line) - (size_t)k, " %02x%02x%02x%02x", b[j], b[j + 1], b[j + 2],
++					    b[j + 3]);
++				}
++				printf("%s\n", line);
++			}
++			md_ptext(b, pl);
++		}
++#undef MD_RW
++		md_wr(md_ncw, r, (rd + total) % len);
++	}
++}
++
+ static void
+ md_sram_log(const char *what)
+ {
+@@ -455,7 +736,7 @@ md_sram_log(const char *what)
+ }
+ 
+ static int
+-md_start_listen(void)
++md_start_listen(int answer)
+ {
+ 	uint64_t r[4];
+ 	uint32_t v = 0;
+@@ -471,6 +752,7 @@ md_start_listen(void)
+ 	    (unsigned long long)r[2], (unsigned long long)r[3]);
+ 	md_smc_status();
+ 	sweet_log_kick();
++	md_rings_init();
+ 	md_ccif_reset();
+ 	int error = md_power_off();
+ 	sweet_log_kick();
+@@ -492,23 +774,32 @@ md_start_listen(void)
+ 	printf("SWEET MD: let MD go: ret %#llx, boot status %#llx %#llx, boot slave %#llx\n", (unsigned long long)r[0],
+ 	    (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3]);
+ 	sweet_log_kick();
+-	/* listen: 3 s of the CCIF receive channels (5 ms), ATF's boot status (100 ms) */
+-	uint64_t s1 = ~0ull, s2 = ~0ull, hs1_at = 0;
+-	uint32_t last = ~0u;
+-	for (uint32_t t = 0; t <= 3000; t += 5) {
++	/* listen: md 3 3 s, md 4 5 s: the CCIF receive channels (2 ms), ATF's boot status (100 ms) */
++	uint64_t s1 = ~0ull, s2 = ~0ull;
++	uint32_t hs1_at = 0, last = ~0u, exp = 0, until = answer ? 5000 : 3000, step = answer ? 2 : 5;
++	for (uint32_t t = 0; t <= until; t += step) {
+ 		v = md_rd(md_ccif_ap, APCCIF_RCHNUM);
+ 		if (v != last) {
+ 			printf("SWEET MD: %u ms: CCIF RCHNUM %#x\n", t, v);
+ 			last = v;
+ 		}
+-		if (v & (1u << 15)) {
+-			md_sram_log("HS1 (D2H_SRAM)");
++		if (v & 0xffffu) {
+ 			md_wr(md_ccif_ap, APCCIF_ACK, v & 0xffffu);
+-			if (hs1_at == 0) {
+-				hs1_at = t + 1;
++		}
++		exp |= v & ~0xffffu;
++		if ((v & (1u << 15)) && hs1_at == 0) {
++			hs1_at = t + 1;
++			md_sram_log("HS1 (D2H_SRAM)");
++			if (answer) {
++				md_query_check();
++				md_answer(t);
++			}
++			sweet_log_kick();
++		}
++		for (uint32_t q = 0; q < 15; q++) {
++			if (answer && hs1_at && q != 7 && ((v & (1u << q)) || md_rd(md_ncw, md_ring[q]) != md_rd(md_ncw, md_ring[q] + 4))) {
++				md_ring_drain(q, t);
+ 			}
+-		} else if (v) {
+-			md_wr(md_ccif_ap, APCCIF_ACK, v & 0xffffu);
+ 		}
+ 		if (t % 100 == 0) {
+ 			md_sip(MD_POWER_CONFIG, MD_BOOT_STATUS, r);
+@@ -520,19 +811,33 @@ md_start_listen(void)
+ 			}
+ 			sweet_log_kick();
+ 		}
+-		if (hs1_at && t > hs1_at + 500) {
++		if (!answer && hs1_at && t > hs1_at + 500) {
+ 			break;
+ 		}
+-		delay(5000);
++		delay(step * 1000);
+ 	}
+-	printf("SWEET MD: listen done: %s; MD1_PWR_CON %#x, PWR_STATUS %#x, RCHNUM %#x\n",
+-	    hs1_at ? "HS1 received" : "no HS1 in 3 s", md_rd(md_spm, 0xe00), md_rd(md_spm, 0xf34),
+-	    md_rd(md_ccif_ap, APCCIF_RCHNUM));
++	printf("SWEET MD: listen done: %s, %u ring packets, exception channels %#x; MD1_PWR_CON %#x, PWR_STATUS %#x, RCHNUM %#x,"
++	    " AP busy %#x\n", hs1_at ? "HS1 received" : "no HS1", md_pkts, exp >> 16, md_rd(md_spm, 0xe00), md_rd(md_spm, 0xf34),
++	    md_rd(md_ccif_ap, APCCIF_RCHNUM), md_rd(md_ccif_ap, APCCIF_BUSY));
+ 	md_sram_log("SRAM now");
+ 	/* the last 72 bytes of the SRAM: 60 bytes of the modem's boot-up trace, then the pattern, MDSS_DBG and size */
+ 	md_hex("CCIF SRAM boot trace", md_ccif_ap, APCCIF_CHDATA + CCIF_SRAM_SIZE - 72, 36);
+ 	md_hex("CCIF SRAM boot trace", md_ccif_ap, APCCIF_CHDATA + CCIF_SRAM_SIZE - 36, 36);
+-	md_hex("MD-side CCIF SRAM", md_ccif_md, APCCIF_CHDATA, 64);
++	if (answer) {
++		md_hex("MD runtime data 0x4001f000", md_ncw, MD_RT_OFF + 0x800, 64);
++		md_hex("MD runtime data 0x4001f000", md_ncw, MD_RT_OFF + 0x840, 64);
++		for (uint32_t q = 0; q < 15; q++) {
++			uint32_t rr = md_ring[q];
++			if (md_rd(md_ncw, rr + 8) && (md_rd(md_ncw, rr + 4) || md_rd(md_ncw, rr + 16))) {
++				printf("SWEET MD: ring q%u: rx read %#x write %#x length %#x; tx read %#x write %#x length %#x\n", q,
++				    md_rd(md_ncw, rr), md_rd(md_ncw, rr + 4), md_rd(md_ncw, rr + 8), md_rd(md_ncw, rr + 12),
++				    md_rd(md_ncw, rr + 16), md_rd(md_ncw, rr + 20));
++			}
++		}
++		md_hex("exception memory 0x40010000", md_ncw, MD_DBG_OFF, 64);
++		md_strings("exception memory", md_ncw, MD_DBG_OFF, 0x800);
++		md_strings("MDSS_DBG 0x40010800", md_ncw, 0x10800, 0x1000);
++	}
+ 	printf("SWEET MD: CCIF AP con %#x busy %#x start %#x tchnum %#x; MD side con %#x busy %#x rchnum %#x tchnum %#x\n",
+ 	    md_rd(md_ccif_ap, 0), md_rd(md_ccif_ap, 4), md_rd(md_ccif_ap, 8), md_rd(md_ccif_ap, 0xc), md_rd(md_ccif_md, 0),
+ 	    md_rd(md_ccif_md, 4), md_rd(md_ccif_md, APCCIF_RCHNUM), md_rd(md_ccif_md, 0xc));
+@@ -544,15 +849,20 @@ int wp210_md(uint32_t n);
+ int
+ wp210_md(uint32_t n)
+ {
+-	if (n != 1 && n != 2 && n != 3 && n != 9) {
+-		printf("SWEET MD: \"md %u\": md 1 look, md 2 + ATF boot status, md 3 start and listen, md 9 power off\n", n);
++	if (n != 1 && n != 2 && n != 3 && n != 4 && n != 9) {
++		printf("SWEET MD: \"md %u\": md 1 look, md 2 + ATF boot status, md 3 start and listen, md 4 start and answer,"
++		    " md 9 power off\n", n);
+ 		return EINVAL;
+ 	}
+ 	int error = md_map();
+ 	if (error) {
+ 		return error;
+ 	}
+-	if (n == 3 || n == 9) {
++	if (n == 3 || n == 4 || n == 9) {
++		if (n != 9 && md_started) {
++			printf("SWEET MD: md %u: the modem was already started in this boot; reboot first (restart is not done yet)\n", n);
++			return EBUSY;
++		}
+ 		error = md_map2();
+ 		if (error) {
+ 			return error;
+@@ -561,7 +871,10 @@ wp210_md(uint32_t n)
+ 		    " 0x204 %#x 0x208 %#x 0x310 %#x\n", n, md_rd(md_spm, 0), md_rd(md_spm, 0xe00), md_rd(md_spm, 0xf34),
+ 		    md_rd(md_spm, 0xf38), md_rd(md_ckg, 0), md_rd(md_seq, 0x200), md_rd(md_seq, 0x204), md_rd(md_seq, 0x208),
+ 		    md_rd(md_seq, 0x310));
+-		error = n == 9 ? md_power_off() : md_start_listen();
++		if (n != 9) {
++			md_started = 1;
++		}
++		error = n == 9 ? md_power_off() : md_start_listen(n == 4);
+ 		sweet_log_kick();
+ 		return error;
+ 	}
+-- 
+2.43.0
+
