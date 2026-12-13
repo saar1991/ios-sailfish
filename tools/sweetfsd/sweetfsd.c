@@ -23,7 +23,8 @@
  * mainline port's re-implementation (karagos01/plinius-mainline, ccci_fs.py, for MT6878); this is an
  * independent C implementation. Nothing of the files' contents is ever logged.
  *
- *   usage: sweetfsd [-v] [ROOT [DEVICE]]     (DEVICE "-": fd 3, for tests)
+ *   usage: sweetfsd [-d] [-v] [ROOT [DEVICE]]  (-d: detach into its own session, for ssh; DEVICE "-": fd 3,
+ *                                              for tests)
  *          sweetfsd --untar TAR ROOT          unpack the tar made by modem-nvram-copy.sh on Android into ROOT
  *                                             (regular files and folders only; prints counts, never content)
  */
@@ -1720,9 +1721,27 @@ main(int argc, char **argv)
 	if (argc == 4 && !strcmp(argv[1], "--untar")) {
 		return untar(argv[2], argv[3]);
 	}
-	if (ai < argc && !strcmp(argv[ai], "-v")) {
-		verbose = 1;
-		ai++;
+	int detach = 0;
+	for (; ai < argc && argv[ai][0] == '-' && argv[ai][1]; ai++) {
+		if (!strcmp(argv[ai], "-v")) {
+			verbose = 1;
+		} else if (!strcmp(argv[ai], "-d")) {
+			detach = 1;
+		} else {
+			break;
+		}
+	}
+	if (detach) {
+		pid_t pid = fork();
+		if (pid < 0) {
+			perror("fork");
+			return 1;
+		}
+		if (pid > 0) {
+			fprintf(stderr, "sweetfsd: running as pid %d\n", (int)pid);
+			return 0;
+		}
+		setsid();
 	}
 	if (ai < argc) {
 		rt = argv[ai++];
@@ -1732,6 +1751,7 @@ main(int argc, char **argv)
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGHUP, SIG_IGN);
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 	snprintf(root, sizeof(root), "%s", rt);
