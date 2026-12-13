@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
@@ -199,7 +200,7 @@ struct smtl_pso {
 	unsigned vb_buffer[32];		/* gallium vertex buffer slot -> Metal buffer index */
 	char label[64];
 	char name[64];			/* the vertex function's */
-	bool dumped;			/* frame dump: its first draw logged */
+	unsigned dumped;		/* frame dump: the dump its first draw was logged in */
 };
 
 struct pool_chunk {
@@ -1920,18 +1921,106 @@ forget_bound(struct replay *r)
  * stencil at three points (center, upper left, lower right quarter) after each of the first pass's first 3
  * draws and at the end of the first 6 passes (read back after a flush, so that frame is slower).
  */
+static unsigned dump_no;	/* dumps so far in this process */
+
+/* a dump when the file is there and was touched since the last one (checked every 30th list of 20+ draws) */
 static bool
 dump_wanted(const struct smtl_cmds *c)
 {
-	static unsigned lists, done;
-	if (done || c->draws < 20 || lists++ % 30 != 0) {
+	static unsigned lists;
+	static struct timespec last;
+	struct stat st;
+	if (c->draws < 20 || lists++ % 30 != 0 || dump_no >= 8 || stat(SWEETMTL_DUMP_FILE, &st) != 0) {
 		return false;
 	}
-	if (access(SWEETMTL_DUMP_FILE, F_OK) != 0) {
+	if (st.st_mtimespec.tv_sec == last.tv_sec && st.st_mtimespec.tv_nsec == last.tv_nsec) {
 		return false;
 	}
-	done = 1;
+	last = st.st_mtimespec;
+	dump_no++;
 	return true;
+}
+
+/*
+ * The color target as a picture: every other pixel of every other row (375x667 for a drawable), raw 4 bytes
+ * a pixel as stored (BGRA), in /private/var/tmp/sweetmtl-dump-N-K.raw (Maps may write there).
+ */
+static void
+dump_snapshot(struct replay *r, const char *when)
+{
+	static unsigned k;
+	const struct pipe_surface *sf = &r->fb.cbufs[0];
+	if (r->fb.nr_cbufs == 0 || sf->texture == NULL || util_format_get_blocksize(sf->format) != 4 || k >= 40) {
+		return;
+	}
+	struct pipe_fence_handle *f = NULL;
+	r->ctx->flush(r->ctx, &f, 0);
+	if (f) {
+		r->d->screen->fence_finish(r->d->screen, NULL, f, 5000000000ull);
+		r->d->screen->fence_reference(r->d->screen, &f, NULL);
+	}
+	unsigned w = r->fbw, h = r->fbh, ow = (w + 1) / 2, oh = (h + 1) / 2;
+	struct pipe_box box;
+	u_box_3d(0, 0, (int)sf->first_layer, (int)w, (int)h, 1, &box);
+	struct pipe_transfer *t = NULL;
+	const uint8_t *p = r->ctx->texture_map(r->ctx, sf->texture, sf->level, PIPE_MAP_READ, &box, &t);
+	if (p == NULL) {
+		smtl_log("dump snapshot %s: texture_map failed", when);
+		return;
+	}
+	uint32_t *out = malloc((size_t)ow * oh * 4);
+	for (unsigned y = 0; out && y < oh; y++) {
+		const uint32_t *row = (const uint32_t *)(p + (size_t)(2 * y) * t->stride);
+		for (unsigned x = 0; x < ow; x++) {
+			out[(size_t)y * ow + x] = row[2 * x];
+		}
+	}
+	r->ctx->texture_unmap(r->ctx, t);
+	char path[96];
+	snprintf(path, sizeof(path), "/private/var/tmp/sweetmtl-dump-%u-%02u.raw", dump_no, k);
+	int fd = out ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
+	bool ok = fd >= 0 && write(fd, out, (size_t)ow * oh * 4) == (ssize_t)((size_t)ow * oh * 4);
+	if (fd >= 0) {
+		close(fd);
+	}
+	free(out);
+	smtl_log("dump snapshot %u %s: %s %ux%u %s%s", k, when, path, ow, oh, util_format_short_name(sf->format), ok ? "" : " WRITE FAILED");
+	k++;
+}
+
+/* a texture's format, size and its first texels (as stored) */
+static void
+dump_tex(struct replay *r, const char *what, unsigned idx, struct smtl_res *t)
+{
+	if (t == NULL || t->res == NULL) {
+		smtl_log("dump   %s t%u: none", what, idx);
+		return;
+	}
+	struct pipe_resource *res = t->res;
+	unsigned bs = util_format_get_blocksize(res->format);
+	uint8_t v[4][16] = {{0}};
+	unsigned xs[4] = {0, 1, res->width0 / 2, res->width0 - 1}, n = 0;
+	for (unsigned i = 0; i < 4 && bs <= 16 && res->target != PIPE_BUFFER; i++) {
+		struct pipe_box box;
+		u_box_3d((int)xs[i], 0, 0, 1, 1, 1, &box);
+		struct pipe_transfer *x = NULL;
+		void *p = r->ctx->texture_map(r->ctx, res, 0, PIPE_MAP_READ, &box, &x);
+		if (p) {
+			memcpy(v[i], p, bs);
+			r->ctx->texture_unmap(r->ctx, x);
+			n++;
+		}
+	}
+	char line[200];
+	int k = snprintf(line, sizeof(line), "dump   %s t%u: %s %ux%u levels %u view %s:", what, idx, util_format_short_name(res->format),
+			 res->width0, res->height0, res->last_level + 1u, util_format_short_name(t->format));
+	for (unsigned i = 0; i < n && k < (int)sizeof(line) - 40; i++) {
+		k += snprintf(line + k, sizeof(line) - (size_t)k, " x%u=", xs[i]);
+		for (unsigned b = 0; b < bs && b < 16 && k < (int)sizeof(line) - 4; b++) {
+			k += snprintf(line + k, sizeof(line) - (size_t)k, "%02x", v[i][b]);
+		}
+	}
+	smtl_log("%s", line);
 }
 
 static void
@@ -2006,6 +2095,28 @@ dump_draw(struct replay *r, const struct c_draw *x, bool indexed)
 	for (unsigned i = 0; i < 31; i++) {
 		if (p->fs.info.buffers & (1u << i)) {
 			dump_buf("fs", i, r->buf[1][i].r, r->buf[1][i].off);
+		}
+	}
+	for (unsigned i = 0; i < 32; i++) {
+		if (p->fs.info.textures & (1u << i)) {
+			dump_tex(r, "fs", i, r->tex[1][i]);
+		}
+		if (p->vs.info.textures & (1u << i)) {
+			dump_tex(r, "vs", i, r->tex[0][i]);
+		}
+	}
+	for (unsigned i = 0; i < 16; i++) {
+		struct smtl_smp *x = (p->fs.info.samplers & (1u << i)) ? r->smp[1][i] : NULL;
+		if (x) {
+			smtl_log("dump   fs s%u: min %u mag %u mip %u wrap %u/%u compare %u", i, x->st.min_img_filter, x->st.mag_img_filter,
+				 x->st.min_mip_filter, x->st.wrap_s, x->st.wrap_t, x->st.compare_mode);
+		}
+	}
+	for (unsigned i = 0; i < p->fs.info.nconst_samplers; i++) {
+		struct smtl_smp *x = p->fs.csamp[i];
+		if (x) {
+			smtl_log("dump   fs constexpr s%u: min %u mag %u mip %u wrap %u/%u compare %u", i, x->st.min_img_filter,
+				 x->st.mag_img_filter, x->st.min_mip_filter, x->st.wrap_s, x->st.wrap_t, x->st.compare_mode);
 		}
 	}
 }
@@ -2088,6 +2199,7 @@ replay(struct replay *r, struct smtl_cmds *c)
 					char w[32];
 					snprintf(w, sizeof(w), "end of pass %u", r->dump_pass);
 					dump_read(r, w);
+					dump_snapshot(r, w);
 				}
 				r->dump_pass++;
 			}
@@ -2202,10 +2314,11 @@ replay(struct replay *r, struct smtl_cmds *c)
 				dr.start = (unsigned)(x->offset / x->index_size);
 				dr.index_bias = x->base_vertex;
 			}
-			bool dump_this = r->dumping && (r->dump_draw < 8 || !r->pso->dumped);
+			bool first_of_pso = r->dumping && r->pso->dumped != dump_no;
+			bool dump_this = r->dumping && (r->dump_draw < 8 || first_of_pso);
 			if (dump_this) {
 				dump_draw(r, x, h->type == C_DRAW_INDEXED);
-				r->pso->dumped = true;
+				r->pso->dumped = dump_no;
 			}
 			ctx->draw_vbo(ctx, &info, 0, NULL, &dr, 1);
 			if (r->dumping) {
@@ -2213,6 +2326,11 @@ replay(struct replay *r, struct smtl_cmds *c)
 					char w[32];
 					snprintf(w, sizeof(w), "after draw %u", r->dump_draw);
 					dump_read(r, w);
+				}
+				if (first_of_pso || r->dump_draw == 0) {
+					char w[96];
+					snprintf(w, sizeof(w), "after draw %u (%s)", r->dump_draw, r->pso->name);
+					dump_snapshot(r, w);
 				}
 				r->dump_draw++;
 				r->dump_pass_draw++;
