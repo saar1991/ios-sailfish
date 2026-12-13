@@ -1,0 +1,24 @@
+name: sweetfsd
+
+# wp210: sweetfsd, the modem's file service on iOS 16 arm64 (answers the CCCI FS requests that
+# xnu 0341 passes through /dev/sweetccci, from a copy of Android's modem NVRAM on the phone).
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/sweetfsd/**"
+      - ".github/workflows/sweetfsd.yml"
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: bash tools/sweetfsd/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sweetfsd
+          path: tools/sweetfsd/out/sweetfsd
+          if-no-files-found: error

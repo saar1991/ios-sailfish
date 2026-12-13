@@ -1,0 +1,643 @@
+From 9daa2a8d08d64e333038f08823d0bc05912fb5ab Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 23:20:31 +0200
+Subject: [PATCH] wp210: cellular step 2b part 2b, "md 6": the modem as a
+ service, its file requests through /dev/sweetccci
+
+md 5 showed the modem through DRDI, GPIO and EINT RPCs and then asking for its first file (CCCI_FS on ring
+q4: Open "Z:\nv_boot_trace", create). md 6 runs the md 5 start in a kernel thread that stays until md 9
+(polling the CCIF channels every 1 ms, ATF's boot status every 1 s) and hands the file requests to a user
+program (sweetfsd) through the new /dev/sweetccci (minor 3 of the sweet devices, root 0600, one opener):
+read() gives one packet from q4's rx half (ccci_header + data; EAGAIN after 1 s without one), write() takes
+one reply packet, sets its length, channel CCCI_FS_TX, sequence and assert bit (until HS2) and puts it in
+q4's tx half with a CCIF kick. All CCIF transmits share one mutex. The thread also answers GET_GPIO_ADC
+(v1 / v2: MD view numbers, data-in of the AP pin from GPIO 0x10005200) and RPC 0x4016 ({0, 0}), logs HS2
+(the first control message), and on an exception channel logs it, dumps the exception memory and MDSS_DBG
+text, and sends H2D_EXCEPTION_ACK. md 9 stops the thread before powering the modem off. Logging is kept
+small for the file traffic (sweetfsd logs that itself).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/sweet_ufs.c |  22 ++-
+ bsd/dev/wp210_md.c  | 378 ++++++++++++++++++++++++++++++++++++++------
+ 2 files changed, 354 insertions(+), 46 deletions(-)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index bac575c..50d5064 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1576,6 +1576,11 @@ sweet_sync_start(void)
+  *                    Reading gives the current content, for a backup.
+  * Boot-arg sweetbootw=0 makes /dev/sweetboot_a read-only.
+  */
++/* 0341: /dev/sweetccci (minor 3), the modem's file requests, in wp210_md.c */
++extern int wp210_ccci_open(int flags);
++extern int wp210_ccci_close(void);
++extern int wp210_ccci_read(struct uio *uio);
++extern int wp210_ccci_write(struct uio *uio);
+ #define SB_CHUNK        (256u << 10)
+ static uint64_t sb_first, sb_nblocks;
+ static bool sb_writable, sb_validated;
+@@ -1846,12 +1851,18 @@ sweet_dev_open(dev_t dev, int flags, __unused int devtype, __unused struct proc
+ 	if (minor(dev) == 2) {
+ 		return (flags & FREAD) ? EPERM : 0;
+ 	}
++	if (minor(dev) == 3) {
++		return wp210_ccci_open(flags);
++	}
+ 	return ENXIO;
+ }
+ 
+ static int
+ sweet_dev_close(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+ {
++	if (minor(dev) == 3) {
++		return wp210_ccci_close();
++	}
+ 	if (minor(dev) == 0 && sb_validated) {
+ 		lck_mtx_lock(&sweet_ufs_lock);
+ 		(void)ufs_sync_cache();
+@@ -1867,6 +1878,9 @@ static int
+ sweet_dev_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+ 	int error = 0;
++	if (minor(dev) == 3) {
++		return wp210_ccci_read(uio);
++	}
+ 	if (minor(dev) == 1) {
+ 		uint64_t total = sl_open_total;
+ 		uint64_t start = total > SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : 0;
+@@ -2070,7 +2084,8 @@ sweet_ctl_write(struct uio *uio)
+ 		/* "md N" (0336): cellular step 1 (wp210_md.c), read only: 1 power domain, clocks, LK's CCCI tags,
+ 		 * shared memory; 2 + ATF's MD boot status. 0337: 3 start the modem and listen 3 s, 9 power it off.
+ 		 * 0339: 4 start, answer HS1 with the runtime data, log the modem's ring packets for 5 s.
+-		 * 0340: 5 = 4 + RPC answers (DRDI from md1img_a, GPIO, EINT, DTSI), 10 s */
++		 * 0340: 5 = 4 + RPC answers (DRDI from md1img_a, GPIO, EINT, DTSI), 10 s.
++		 * 0341: 6 = 5 as a service in its own thread, file requests through /dev/sweetccci */
+ 		return wp210_md(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "capid", 5) == 0) {
+@@ -2136,6 +2151,9 @@ sweet_dev_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (minor(dev) == 2) {
+ 		return sweet_ctl_write(uio);
+ 	}
++	if (minor(dev) == 3) {
++		return wp210_ccci_write(uio);
++	}
+ 	if (minor(dev) != 0 || !sb_writable) {
+ 		return EROFS;
+ 	}
+@@ -2216,6 +2234,8 @@ sweet_dev_start(void)
+ 	}
+ 	devfs_make_node(makedev(sd_cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0400, "sweetlog");
+ 	devfs_make_node(makedev(sd_cmajor, 2), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0200, "sweetctl");
++	/* 0341: the modem's file requests for sweetfsd (wp210_md.c) */
++	devfs_make_node(makedev(sd_cmajor, 3), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "sweetccci");
+ 	uint32_t w = 1;
+ 	PE_parse_boot_argn("sweetbootw", &w, sizeof(w));
+ 	lck_mtx_lock(&sweet_ufs_lock);
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index f70e5ff..63e4b92 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -24,7 +24,13 @@
+  *         numbers and SIM hot-plug EINT attributes (this phone's device tree), DTSI query (not set), LHIF
+  *         mapping, TRNG; replies go into the RPC ring (q1) with CCCI_RPC_TX and a per-channel sequence. File
+  *         requests (CCCI_FS) are logged, not answered yet. Listens 10 s.
+- *   md 9  power off only (the same sequence as in md 3; 9, not 0, so a bare "md" does nothing)
++ *   md 6  (0341, step 2b part 2b) md 5 as a service: started in its own kernel thread (the write returns at
++ *         once) and running until md 9, polling every 1 ms. File requests (CCCI_FS, ring q4) are not read by
++ *         the thread but by sweetfsd through /dev/sweetccci: read() gives one ccci packet (header + data),
++ *         write() takes one reply packet (channel CCCI_FS_TX; length, sequence and assert bit are set here)
++ *         for ring q4. Exceptions (D2H_EXCEPTION_INIT) are logged with the exception memory and acknowledged.
++ *   md 9  power off only (stops the md 6 service first; the same sequence as in md 3; 9, not 0, so a bare "md"
++ *         does nothing)
+  *
+  * md 1 and md 2 power, clock or reset nothing. No level reads a modem-side register or modem-private memory (a read
+  * of a powered-off block can hang the bus, and the EMI MPU guards the modem's own memory); md 3 / md 9 write only
+@@ -64,6 +70,12 @@
+ #include <machine/machine_routines.h>
+ #include <kern/clock.h>
+ #include <sys/random.h>
++#include <sys/uio.h>
++#include <sys/fcntl.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* 0338: the shared memory clear maps 1 MB windows from kernel_map and unmaps them again: ml_io_map takes its space
+@@ -114,7 +126,7 @@ extern void sweet_log_kick(void);
+ #define CCIF_SRAM_SIZE     0x200u
+ 
+ static vm_offset_t md_spm, md_ifr, md_tag, md_smc, md_smnc;
+-static vm_offset_t md_ckg, md_seq, md_ccif_ap, md_ccif_md;
++static vm_offset_t md_ckg, md_seq, md_ccif_ap, md_ccif_md, md_gpio;
+ static vm_offset_t md_ncw;               /* the whole non-cached shared memory (kernel_map window, kept) */
+ static int md_started;                   /* md 3 / md 4 ran in this boot */
+ 
+@@ -314,7 +326,10 @@ md_map2(void)
+ 	if (md_ncw == 0) {
+ 		md_ncw = ml_io_map_unmappable(MD_SMEM_NC_PA, MD_NC_SIZE, MD_WIMG_IO);
+ 	}
+-	if (!md_ckg || !md_seq || !md_ccif_ap || !md_ccif_md || !md_ncw) {
++	if (md_gpio == 0) {
++		md_gpio = ml_io_map(0x10005000u, 0x1000);      /* GPIO (pinctrl "gpio"): DIN at 0x200 + 0x10 per 32 pins */
++	}
++	if (!md_ckg || !md_seq || !md_ccif_ap || !md_ccif_md || !md_ncw || !md_gpio) {
+ 		printf("SWEET MD: ml_io_map failed (topckgen %#lx, seq %#lx, ccif %#lx/%#lx)\n", (unsigned long)md_ckg,
+ 		    (unsigned long)md_seq, (unsigned long)md_ccif_ap, (unsigned long)md_ccif_md);
+ 		return ENXIO;
+@@ -678,7 +693,7 @@ md_ptext(const uint8_t *b, uint32_t n)
+ #define CCCI_FS_RX         14u
+ #define CCCI_RPC_RX        32u
+ #define CCCI_RPC_TX        33u
+-#define MD_PKT_MAX         4096u
++#define MD_PKT_MAX         0x2000u
+ #define MD_DRDI_OFF        0x110000u        /* MD_DRDI (AMMS DRDI copy target), 64 KiB */
+ #define MD_DRDI_SIZE       0x10000u
+ #define MD_IMG_MAGIC       0x58881688u      /* MTK image header (0x200 bytes): magic, size, name[32] */
+@@ -686,6 +701,8 @@ md_ptext(const uint8_t *b, uint32_t n)
+ extern int sweet_ufs_part_pread(const char *name, uint64_t off, void *dst, uint32_t len);
+ 
+ static uint8_t md_pkt[MD_PKT_MAX], md_tx[MD_PKT_MAX];
++static LCK_GRP_DECLARE(md_lck_grp, "wp210_md");
++static LCK_MTX_DECLARE(md_mtx, &md_lck_grp);  /* q4 rx (read) and every tx (CCIF BUSY / TCHNUM) */
+ static uint16_t md_tx_seq[128];
+ static int md_hs2;                       /* HS2 seen: no assert bit on RPC / FS replies any more */
+ static int md_answer_level;              /* 0 listen (md 3), 1 runtime data (md 4), 2 + RPC answers (md 5) */
+@@ -762,7 +779,10 @@ md_rpc_reply(uint32_t q, uint32_t t, uint32_t op, uint32_t nparams, const uint32
+ 	md_put32(md_tx + 12, md_le32(md_pkt + 12));
+ 	md_put32(md_tx + 16, op | 0xffff0000u);
+ 	md_put32(md_tx + 20, nparams);
+-	if (md_ring_send(q, md_tx, o, t) == 0) {
++	lck_mtx_lock(&md_mtx);
++	int sent = md_ring_send(q, md_tx, o, t);
++	lck_mtx_unlock(&md_mtx);
++	if (sent == 0) {
+ 		printf("SWEET MD: %u ms: q%u RPC reply %#x: %u params, %u bytes, seq %u\n", t, q, op | 0xffff0000u, nparams, o, seq);
+ 	}
+ }
+@@ -962,6 +982,45 @@ md_rpc(uint32_t q, uint32_t t, uint32_t plen)
+ 		printf("SWEET MD: %u ms: RPC LHIF mapping ccmni%u -> queue %u\n", t, lens[0] >= 8 ? md_le32(bufs[0]) : 0,
+ 		    lens[0] >= 8 ? md_le32(bufs[0] + 4) : 0);
+ 		md_rpc_reply(q, t, op, 2, l44, aa);
++	} else if (op == 0x4009 && np == 1 && (lens[0] == 425 || lens[0] == 157)) {   /* GET_GPIO_ADC (v2 / v1) */
++		int v2 = lens[0] == 425;
++		uint32_t npins = v2 ? 10 : 3, base = v2 ? 4 : 2, numoff = base + npins * 34;
++		const uint8_t *in = bufs[0];
++		uint32_t req = v2 ? (uint32_t)(in[0] | in[1] << 8) : in[0], valid = v2 ? (uint32_t)(in[2] | in[3] << 8) : in[1];
++		uint8_t outb[88];
++		memset(outb, 0x0f, sizeof(outb));
++		for (uint32_t i = 0; i < npins; i++) {
++			if (!(valid & (1u << i))) {
++				continue;
++			}
++			char pn[35];
++			memcpy(pn, in + base + 34 * i, 34);
++			pn[34] = 0;
++			int num = -1;
++			for (uint32_t k = 0; k < sizeof(md_gpios) / sizeof(md_gpios[0]); k++) {
++				if (strcmp(pn, md_gpios[k].md) == 0) {
++					num = md_gpios[k].num;
++				}
++			}
++			uint32_t pin = (req & 3u) == 2u ? md_le32(in + numoff + 4 * i) : (uint32_t)num;
++			if ((req & 1u) && num >= 0) {
++				md_put32(outb + 4 * i, (uint32_t)num);
++			}
++			if ((req & 2u) && (num >= 0 || (req & 3u) == 2u) && pin < 256) {
++				uint32_t val = (md_rd(md_gpio, 0x200 + 0x10 * (pin / 32)) >> (pin % 32)) & 1u;
++				md_put32(outb + 4 * (npins + i), val);
++			}
++			printf("SWEET MD: %u ms: RPC GPIO_ADC %s: number %d, value %s\n", t, pn, num,
++			    (req & 2u) ? ((md_le32(outb + 4 * (npins + i)) == 0x0f0f0f0fu) ? "-" : (md_le32(outb + 4 * (npins + i)) ? "1" : "0")) : "-");
++		}
++		md_put32(a, 0);
++		const uint32_t l[2] = {4, v2 ? 88u : 32u};
++		const uint8_t *ob[2] = {a, outb};
++		md_rpc_reply(q, t, op, 2, l, ob);
++	} else if (op == 0x4016) {                        /* undocumented: {0, 0} as Plinius answers it */
++		md_put32(a, 0);
++		const uint8_t *aa[2] = {a, a};
++		md_rpc_reply(q, t, op, 2, l44, aa);
+ 	} else if (op == 0x4012 && np == 1) {           /* TRNG */
+ 		uint32_t rnd = 0;
+ 		read_random(&rnd, sizeof(rnd));
+@@ -973,45 +1032,63 @@ md_rpc(uint32_t q, uint32_t t, uint32_t plen)
+ 	}
+ }
+ 
+-/* consume the packets the modem put in ring q (ccci_ringbuf_readable / _read / _move_rpointer), logging each */
+-static void
+-md_ring_drain(uint32_t q, uint32_t t)
++/* take one packet out of ring q's rx half (ccci_ringbuf_readable / _read / _move_rpointer): its length,
++ * 0 when there is none, -1 after a bad packet (logged; the ring is left alone) */
++static int
++md_ring_take(uint32_t q, uint8_t *dst, uint32_t max, uint32_t t)
+ {
+ 	uint32_t r = md_ring[q];
+ 	uint32_t len = md_rd(md_ncw, r + 8), buf = r + 24;
+ 	if (len == 0) {
+-		return;
++		return 0;
++	}
++	uint32_t rd = md_rd(md_ncw, r), wr = md_rd(md_ncw, r + 4);
++	uint32_t size = wr >= rd ? wr - rd : wr + len - rd;
++	if (rd >= len || wr >= len) {
++		printf("SWEET MD: %u ms: q%u bad pointers read %#x write %#x length %#x\n", t, q, rd, wr, len);
++		return -1;
++	}
++	if (size < 32) {
++		return 0;
+ 	}
+-	for (int n = 0; n < 16; n++) {
+-		uint32_t rd = md_rd(md_ncw, r), wr = md_rd(md_ncw, r + 4);
+-		uint32_t size = wr >= rd ? wr - rd : wr + len - rd;
+-		if (rd >= len || wr >= len) {
+-			printf("SWEET MD: %u ms: q%u bad pointers read %#x write %#x length %#x\n", t, q, rd, wr, len);
+-			return;
+-		}
+-		if (size < 32) {
+-			return;
+-		}
+ #define MD_RW(o) md_rd(md_ncw, buf + ((rd + (o)) % len))
+-		uint32_t h0 = MD_RW(0), plen = MD_RW(4);
+-		uint32_t tot = (8 + plen + 8 + 7) & ~7u;
+-		if (h0 != 0xaabbaabbu || plen < 16 || plen > MD_PKT_MAX || tot > size) {
+-			printf("SWEET MD: %u ms: q%u read %#x write %#x: bad packet (header %#x, length %u, %u readable): %08x %08x"
+-			    " %08x %08x\n", t, q, rd, wr, h0, plen, size, MD_RW(8), MD_RW(12), MD_RW(16), MD_RW(20));
++	uint32_t h0 = MD_RW(0), plen = MD_RW(4);
++	uint32_t tot = (8 + plen + 8 + 7) & ~7u;
++	if (h0 != 0xaabbaabbu || plen < 16 || plen > max || tot > size) {
++		printf("SWEET MD: %u ms: q%u read %#x write %#x: bad packet (header %#x, length %u, %u readable): %08x %08x"
++		    " %08x %08x\n", t, q, rd, wr, h0, plen, size, MD_RW(8), MD_RW(12), MD_RW(16), MD_RW(20));
++		return -1;
++	}
++	for (uint32_t i = 0; i < plen; i += 4) {
++		md_put32(dst + i, MD_RW(8 + i));
++	}
++	uint32_t f0 = MD_RW(tot - 8), f1 = MD_RW(tot - 4);
++#undef MD_RW
++	md_wr(md_ncw, r, (rd + tot) % len);
++	if (f0 != 0xccddeeffu || f1 != 0xccddeeffu) {
++		printf("SWEET MD: %u ms: q%u packet with a bad footer %08x %08x\n", t, q, f0, f1);
++	}
++	return (int)plen;
++}
++
++/* consume the packets the modem put in ring q, logging each, answering RPC (md 5 / md 6) */
++static void
++md_ring_drain(uint32_t q, uint32_t t)
++{
++	for (int n = 0; n < 16; n++) {
++		int got = md_ring_take(q, md_pkt, MD_PKT_MAX, t);
++		if (got <= 0) {
+ 			return;
+ 		}
+-		for (uint32_t i = 0; i < plen; i += 4) {
+-			md_put32(md_pkt + i, MD_RW(8 + i));
+-		}
+-		uint32_t f0 = MD_RW(tot - 8), f1 = MD_RW(tot - 4);
+-#undef MD_RW
+-		md_wr(md_ncw, r, (rd + tot) % len);
++		uint32_t plen = (uint32_t)got;
+ 		uint32_t d0 = md_le32(md_pkt), d1 = md_le32(md_pkt + 4), ch = md_le32(md_pkt + 8), res = md_le32(md_pkt + 12);
+ 		md_pkts++;
+-		printf("SWEET MD: %u ms: q%u packet %u: %u bytes, ccci_header %08x %08x ch %u seq %u%s reserved %08x%s\n", t, q,
+-		    md_pkts, plen, d0, d1, ch & 0xffff, (ch >> 16) & 0x7fff, (ch >> 31) ? " assert" : "", res,
+-		    (f0 == 0xccddeeffu && f1 == 0xccddeeffu) ? "" : " (bad footer)");
+-		if (md_pkts <= 64 && plen > 16) {
++		int quiet = md_pkts > 400 && (ch & 0xffff) != CCCI_RPC_RX && (ch & 0xffff) != CCCI_CONTROL_RX && md_pkts % 50;
++		if (!quiet) {
++			printf("SWEET MD: %u ms: q%u packet %u: %u bytes, ccci_header %08x %08x ch %u seq %u%s reserved %08x\n", t,
++			    q, md_pkts, plen, d0, d1, ch & 0xffff, (ch >> 16) & 0x7fff, (ch >> 31) ? " assert" : "", res);
++		}
++		if ((md_pkts <= 64 || (ch & 0xffff) == CCCI_CONTROL_RX) && plen > 16) {
+ 			uint32_t pl = MIN(plen - 16, 192u);
+ 			for (uint32_t i = 0; i < MIN(pl, 64u); i += 32) {
+ 				char line[160];
+@@ -1026,13 +1103,135 @@ md_ring_drain(uint32_t q, uint32_t t)
+ 		if ((ch & 0xffff) == CCCI_RPC_RX) {
+ 			md_rpc(q, t, plen);
+ 		} else if ((ch & 0xffff) == CCCI_CONTROL_RX) {
++			if (!md_hs2) {
++				printf("SWEET MD: %u ms: first control message (HS2): %08x %08x reserved %08x\n", t, d0, d1, res);
++			}
+ 			md_hs2 = 1;
+-			printf("SWEET MD: %u ms: control message (HS2?) %08x %08x reserved %08x\n", t, d0, d1, res);
+ 		}
+ 		sweet_log_kick();
+ 	}
+ }
+ 
++/* ------------------------------------------------------------------- 0341: service, /dev/sweetccci */
++
++#define CCCI_FS_TX         15u
++#define MD_FS_Q            4u               /* DATA_FSD_Q (port_cfg.c: ccci_fs on queue 4 both ways) */
++
++static volatile int md_svc_run, md_svc_stop, md_svc_level;
++static int md_svc_event;
++static int md_fs_open, md_fs_event, md_fs_reqs, md_fs_reps;
++static uint8_t md_fsr[MD_PKT_MAX], md_fsw[MD_PKT_MAX];
++static uint64_t md_t0;
++
++static uint32_t
++md_ms(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - md_t0, &ns);
++	return (uint32_t)(ns / 1000000u);
++}
++
++/* sleep ~ms on event (woken early by thread_wakeup) */
++static void
++md_sleep(void *event, uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	if (assert_wait_deadline((event_t)event, THREAD_UNINT, deadline) == THREAD_WAITING) {
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++int wp210_ccci_open(int flags);
++int
++wp210_ccci_open(int flags)
++{
++	if (!(flags & FREAD) || !(flags & FWRITE)) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&md_mtx);
++	int busy = md_fs_open;
++	md_fs_open = 1;
++	lck_mtx_unlock(&md_mtx);
++	if (busy) {
++		return EBUSY;
++	}
++	printf("SWEET MD: /dev/sweetccci opened (file service)%s\n", md_svc_run ? "" : "; the modem service is not running yet");
++	return 0;
++}
++
++int wp210_ccci_close(void);
++int
++wp210_ccci_close(void)
++{
++	md_fs_open = 0;
++	printf("SWEET MD: /dev/sweetccci closed after %u file requests, %u reply packets\n", md_fs_reqs, md_fs_reps);
++	return 0;
++}
++
++/* one file request packet (ccci_header + data), waiting up to 1 s for one; EAGAIN when none came */
++int wp210_ccci_read(struct uio *uio);
++int
++wp210_ccci_read(struct uio *uio)
++{
++	for (int w = 0; w < 50; w++) {
++		int got = 0;
++		if (md_svc_run && md_svc_level >= 3) {
++			lck_mtx_lock(&md_mtx);
++			got = md_ring_take(MD_FS_Q, md_fsr, MD_PKT_MAX, md_ms());
++			lck_mtx_unlock(&md_mtx);
++		}
++		if (got > 0) {
++			md_fs_reqs++;
++			if (md_fs_reqs <= 3 || md_fs_reqs % 200 == 0) {
++				printf("SWEET MD: %u ms: file request %u: op %#x, %d bytes (to sweetfsd)\n", md_ms(), md_fs_reqs,
++				    md_le32(md_fsr + 16), got);
++			}
++			if ((uint32_t)got > uio_resid(uio)) {
++				return EMSGSIZE;
++			}
++			return uiomove((caddr_t)md_fsr, got, uio);
++		}
++		if (got < 0) {
++			return EIO;
++		}
++		md_sleep(&md_fs_event, 20);
++	}
++	return EAGAIN;
++}
++
++/* one reply packet for ring q4: the header's data[0] (fragment flag) and reserved (request slot) are the
++ * caller's; data[1] = length, channel CCCI_FS_TX, sequence and assert bit are set here */
++int wp210_ccci_write(struct uio *uio);
++int
++wp210_ccci_write(struct uio *uio)
++{
++	user_ssize_t n = uio_resid(uio);
++	if (n < 24 || n > (user_ssize_t)MD_PKT_MAX) {
++		return EINVAL;
++	}
++	if (!md_svc_run || md_svc_level < 3) {
++		return ENXIO;
++	}
++	int error = uiomove((caddr_t)md_fsw, (int)n, uio);
++	if (error) {
++		return error;
++	}
++	if ((md_le32(md_fsw + 8) & 0xffff) != CCCI_FS_TX) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&md_mtx);
++	uint32_t seq = md_tx_seq[CCCI_FS_TX]++ & 0x7fffu;
++	md_put32(md_fsw + 4, (uint32_t)n);
++	md_put32(md_fsw + 8, CCCI_FS_TX | seq << 16 | (md_hs2 ? 0u : 1u << 31));
++	error = md_ring_send(MD_FS_Q, md_fsw, (uint32_t)n, md_ms());
++	lck_mtx_unlock(&md_mtx);
++	if (error == 0) {
++		md_fs_reps++;
++	}
++	return error;
++}
++
+ static void
+ md_sram_log(const char *what)
+ {
+@@ -1082,37 +1281,83 @@ md_start_listen(int answer)
+ 	printf("SWEET MD: let MD go: ret %#llx, boot status %#llx %#llx, boot slave %#llx\n", (unsigned long long)r[0],
+ 	    (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3]);
+ 	sweet_log_kick();
+-	/* listen: md 3 3 s, md 4 5 s, md 5 10 s: the CCIF receive channels (2 ms), ATF's boot status (100 ms) */
++	/* listen: md 3 3 s, md 4 5 s, md 5 10 s, md 6 until md 9: the CCIF receive channels (2 ms; md 6 1 ms),
++	 * ATF's boot status (100 ms; md 6 1 s) */
+ 	uint64_t s1 = ~0ull, s2 = ~0ull;
+ 	uint32_t hs1_at = 0, last = ~0u, exp = 0, until = answer > 1 ? 10000 : answer ? 5000 : 3000, step = answer ? 2 : 5;
++	uint32_t next_status = 0, next_kick = 0, fs_warned = 0, ee_dumped = 0;
+ 	md_answer_level = answer;
+ 	md_hs2 = 0;
+ 	memset(md_tx_seq, 0, sizeof(md_tx_seq));
+-	for (uint32_t t = 0; t <= until; t += step) {
++	md_t0 = mach_absolute_time();
++	if (answer >= 3) {
++		md_svc_level = answer;
++		md_svc_run = 1;
++	}
++	for (uint32_t t = 0, n = 0; answer >= 3 ? !md_svc_stop : t <= until; n++, t = answer >= 3 ? md_ms() : n * step) {
+ 		v = md_rd(md_ccif_ap, APCCIF_RCHNUM);
+ 		if (v != last) {
+-			printf("SWEET MD: %u ms: CCIF RCHNUM %#x\n", t, v);
++			/* md 6: file request kicks (q4) are not logged here; other changes until 400 packets, exceptions always */
++			if (answer < 3 || (((v ^ last) & ~(1u << MD_FS_Q) & 0xffffu) && md_pkts < 400) || ((v ^ last) & ~0xffffu)) {
++				printf("SWEET MD: %u ms: CCIF RCHNUM %#x\n", t, v);
++			}
+ 			last = v;
+ 		}
+ 		if (v & 0xffffu) {
+ 			md_wr(md_ccif_ap, APCCIF_ACK, v & 0xffffu);
+ 		}
++		if ((v & ~exp) >> 16) {
++			uint32_t nb = (v & ~exp) >> 16;
++			printf("SWEET MD: %u ms: exception channel(s) %#x (16 INIT, 17 INIT_DONE, 18 CLEARQ_DONE, 19 ALLQ_RESET, 21 SEQ"
++			    " ERROR)\n", t, nb);
++			if ((nb & 1u) && answer >= 3) {
++				lck_mtx_lock(&md_mtx);
++				md_wr(md_ccif_ap, APCCIF_BUSY, 1u << 16);   /* H2D_EXCEPTION_ACK */
++				md_wr(md_ccif_ap, APCCIF_TCHNUM, 16);
++				lck_mtx_unlock(&md_mtx);
++				printf("SWEET MD: %u ms: H2D_EXCEPTION_ACK sent\n", t);
++			}
++			if (ee_dumped < 2) {
++				ee_dumped++;
++				md_hex("exception memory 0x40010000", md_ncw, MD_DBG_OFF, 64);
++				md_hex("exception memory 0x40010000", md_ncw, MD_DBG_OFF + 64, 64);
++				md_strings("exception memory", md_ncw, MD_DBG_OFF, 0x800);
++				md_strings("MDSS_DBG 0x40010800", md_ncw, 0x10800, 0x1000);
++			}
++			sweet_log_kick();
++		}
+ 		exp |= v & ~0xffffu;
+ 		if ((v & (1u << 15)) && hs1_at == 0) {
+ 			hs1_at = t + 1;
+ 			md_sram_log("HS1 (D2H_SRAM)");
+ 			if (answer) {
+ 				md_query_check();
++				lck_mtx_lock(&md_mtx);
+ 				md_answer(t);
++				lck_mtx_unlock(&md_mtx);
+ 			}
+ 			sweet_log_kick();
+ 		}
+ 		for (uint32_t q = 0; q < 15; q++) {
+-			if (answer && hs1_at && q != 7 && ((v & (1u << q)) || md_rd(md_ncw, md_ring[q]) != md_rd(md_ncw, md_ring[q] + 4))) {
+-				md_ring_drain(q, t);
++			if (!answer || !hs1_at || q == 7) {
++				continue;
++			}
++			int pending = (v & (1u << q)) || md_rd(md_ncw, md_ring[q]) != md_rd(md_ncw, md_ring[q] + 4);
++			if (!pending) {
++				continue;
++			}
++			if (answer >= 3 && q == MD_FS_Q) {
++				thread_wakeup((event_t)&md_fs_event);     /* sweetfsd reads it through /dev/sweetccci */
++				if (!md_fs_open && t >= fs_warned) {
++					printf("SWEET MD: %u ms: file request waiting, but /dev/sweetccci is not open (sweetfsd not running?)\n", t);
++					fs_warned = t + 5000;
++				}
++				continue;
+ 			}
++			md_ring_drain(q, t);
+ 		}
+-		if (t % 100 == 0) {
++		if (t >= next_status) {
++			next_status = t + (answer >= 3 ? 1000 : 100);
+ 			md_sip(MD_POWER_CONFIG, MD_BOOT_STATUS, r);
+ 			if (r[1] != s1 || r[2] != s2) {
+ 				printf("SWEET MD: %u ms: boot status %#llx %#llx (ret %#llx)\n", t, (unsigned long long)r[1],
+@@ -1120,13 +1365,22 @@ md_start_listen(int answer)
+ 				s1 = r[1];
+ 				s2 = r[2];
+ 			}
++		}
++		if (t >= next_kick) {
++			next_kick = t + 100;
+ 			sweet_log_kick();
+ 		}
+ 		if (!answer && hs1_at && t > hs1_at + 500) {
+ 			break;
+ 		}
+-		delay(step * 1000);
++		if (answer >= 3) {
++			md_sleep(&md_svc_event, 1);
++		} else {
++			delay(step * 1000);
++		}
+ 	}
++	md_svc_run = 0;
++	thread_wakeup((event_t)&md_fs_event);
+ 	printf("SWEET MD: listen done: %s, %u ring packets, exception channels %#x; MD1_PWR_CON %#x, PWR_STATUS %#x, RCHNUM %#x,"
+ 	    " AP busy %#x\n", hs1_at ? "HS1 received" : "no HS1", md_pkts, exp >> 16, md_rd(md_spm, 0xe00), md_rd(md_spm, 0xf34),
+ 	    md_rd(md_ccif_ap, APCCIF_RCHNUM), md_rd(md_ccif_ap, APCCIF_BUSY));
+@@ -1156,20 +1410,33 @@ md_start_listen(int answer)
+ 	return 0;
+ }
+ 
++static volatile int md_svc_thread_live;
++
++static void
++md_svc_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	int error = md_start_listen(3);
++	printf("SWEET MD: modem service ended (%d) after %u ring packets, %u file requests\n", error, md_pkts, md_fs_reqs);
++	sweet_log_kick();
++	md_svc_run = 0;
++	md_svc_thread_live = 0;
++	thread_wakeup((event_t)&md_svc_event);
++}
++
+ int wp210_md(uint32_t n);
+ int
+ wp210_md(uint32_t n)
+ {
+-	if (n != 1 && n != 2 && n != 3 && n != 4 && n != 5 && n != 9) {
++	if (n < 1 || (n > 6 && n != 9)) {
+ 		printf("SWEET MD: \"md %u\": md 1 look, md 2 + ATF boot status, md 3 start and listen, md 4 start and answer,"
+-		    " md 5 + RPC answers, md 9 power off\n", n);
++		    " md 5 + RPC answers, md 6 service (+ /dev/sweetccci), md 9 power off\n", n);
+ 		return EINVAL;
+ 	}
+ 	int error = md_map();
+ 	if (error) {
+ 		return error;
+ 	}
+-	if (n == 3 || n == 4 || n == 5 || n == 9) {
++	if (n >= 3) {
+ 		if (n != 9 && md_started) {
+ 			printf("SWEET MD: md %u: the modem was already started in this boot; reboot first (restart is not done yet)\n", n);
+ 			return EBUSY;
+@@ -1182,9 +1449,30 @@ wp210_md(uint32_t n)
+ 		    " 0x204 %#x 0x208 %#x 0x310 %#x\n", n, md_rd(md_spm, 0), md_rd(md_spm, 0xe00), md_rd(md_spm, 0xf34),
+ 		    md_rd(md_spm, 0xf38), md_rd(md_ckg, 0), md_rd(md_seq, 0x200), md_rd(md_seq, 0x204), md_rd(md_seq, 0x208),
+ 		    md_rd(md_seq, 0x310));
++		if (n == 9 && (md_svc_run || md_svc_thread_live)) {
++			md_svc_stop = 1;
++			thread_wakeup((event_t)&md_svc_event);
++			for (int i = 0; i < 300 && md_svc_thread_live; i++) {
++				md_sleep(&md_svc_event, 10);
++			}
++			printf("SWEET MD: md 9: service %s\n", md_svc_thread_live ? "did not stop in 3 s" : "stopped");
++		}
+ 		if (n != 9) {
+ 			md_started = 1;
+ 		}
++		if (n == 6) {
++			thread_t th;
++			md_svc_stop = 0;
++			md_svc_thread_live = 1;
++			if (kernel_thread_start(md_svc_thread, NULL, &th) != KERN_SUCCESS) {
++				md_svc_thread_live = 0;
++				printf("SWEET MD: md 6: no kernel thread\n");
++				return ENOMEM;
++			}
++			thread_deallocate(th);
++			printf("SWEET MD: md 6: modem service thread started (stop with md 9)\n");
++			return 0;
++		}
+ 		error = n == 9 ? md_power_off() : md_start_listen((int)n - 3);
+ 		sweet_log_kick();
+ 		return error;
+-- 
+2.43.0
+
