@@ -632,6 +632,10 @@ stress(id<MTLDevice> dev, BOOL alloc, int nframes)
 		dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
 	}
 	printf("stress %s: %d frames in %.0f ms: DONE\n", alloc ? "alloc" : "render", nframes, now_ms() - t0);
+	/* back to its starting value: libdispatch traps on a semaphore freed below it */
+	for (int i = 0; i < 3; i++) {
+		dispatch_semaphore_signal(inflight);
+	}
 	return 0;
 }
 
