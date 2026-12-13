@@ -1,0 +1,190 @@
+From 5c18d59fe5311efc90fd52f90c6d41299744177f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 08:11:07 +0200
+Subject: [PATCH] SweetMali: a CSG priority of its own per resident group
+ (backboardd 15, others 14 down); hang dumps of the right slot's user page and
+ address space, all AS_STATUS, GPU_STATUS and core state
+
+With two groups busy at once at the same CSG priority (8), their queues stopped and the firmware no longer
+acknowledged STATUS_UPDATE for either (sweetlog-g2/g3: Maps + backboardd; g4: sweetmtl-test stress while
+the screen animated; the same stress with the screen still ran fine). Panthor gives each resident group a
+distinct priority (MAX_CSG_PRIO counting down).
+---
+ bsd/dev/wp210_gpu.c            | 39 ++++++++++++++++++++--------------
+ iokit/Kernel/arm/SweetMali.cpp | 30 ++++++++++++++++++++++++--
+ 2 files changed, 51 insertions(+), 18 deletions(-)
+
+diff --git a/bsd/dev/wp210_gpu.c b/bsd/dev/wp210_gpu.c
+index de831e6..596a0e2 100644
+--- a/bsd/dev/wp210_gpu.c
++++ b/bsd/dev/wp210_gpu.c
+@@ -1131,20 +1131,22 @@ gu_glb_init(void)
+ 	gu_glb_ok = (error == 0);
+ }
+ 
++/* uio: the queue's user I/O pages (input, output); as: the group's address space (0334: not always slot 0's, AS1) */
+ static void
+-gu_cs_log(const char *when, uint32_t ci, uint32_t co, uint32_t gi, uint32_t gout)
++gu_cs_log(const char *when, uint32_t ci, uint32_t co, uint32_t gi, uint32_t gout, vm_offset_t uio, uint32_t as)
+ {
+ 	gu_msync(co, 0x100);
+ 	gu_msync(gout, 0x40);
+-	flush_dcache64((addr64_t)gu_uio_kva, 0x2000, FALSE);
+-	volatile uint32_t *uo = (volatile uint32_t *)(gu_uio_kva + 0x1000);
++	flush_dcache64((addr64_t)uio, 0x2000, FALSE);
++	volatile uint32_t *ui = (volatile uint32_t *)uio;
++	volatile uint32_t *uo = (volatile uint32_t *)(uio + 0x1000);
+ 	printf("SWEET GPU: %s: CSG_ACK %#x (REQ %#x), STATUS_STATE %#x, EP_CURRENT %#x, EP_REQ %#x, IRQ_REQ %#x; "
+ 	    "CS_ACK %#x (REQ %#x), CMD_PTR %#x%08x, STATUS_WAIT %#x, REQ_RESOURCE %#x, SCOREBOARDS %#x, BLOCKED %#x; "
+-	    "EXTRACT %u, ACTIVE %u\n", when, *gu_m(gout + CSG_ACK), *gu_m(gi + CSG_REQ), *gu_m(gout + CSG_STATUS_STATE),
++	    "EXTRACT %#x, INSERT %#x, ACTIVE %u\n", when, *gu_m(gout + CSG_ACK), *gu_m(gi + CSG_REQ), *gu_m(gout + CSG_STATUS_STATE),
+ 	    *gu_m(gout + CSG_STATUS_EP_CURRENT), *gu_m(gout + CSG_STATUS_EP_REQ), *gu_m(gout + CSG_IRQ_REQ),
+ 	    *gu_m(co + CS_ACK), *gu_m(ci + CS_REQ), *gu_m(co + CS_STATUS_CMD_PTR_HI), *gu_m(co + CS_STATUS_CMD_PTR_LO),
+ 	    *gu_m(co + CS_STATUS_WAIT), *gu_m(co + CS_STATUS_REQ_RESOURCE), *gu_m(co + CS_STATUS_SCOREBOARDS),
+-	    *gu_m(co + CS_STATUS_BLOCKED_REASON), uo[CS_EXTRACT_LO / 4], uo[CS_ACTIVE / 4]);
++	    *gu_m(co + CS_STATUS_BLOCKED_REASON), uo[CS_EXTRACT_LO / 4], ui[CS_INSERT_LO / 4], uo[CS_ACTIVE / 4]);
+ 	if (*gu_m(co + CS_STATUS_WAIT) & (1u << 31)) {
+ 		printf("SWEET GPU: %s: SYNC_WAIT on %#x%08x for %#x%08x\n", when, *gu_m(co + CS_STATUS_WAIT_SYNC_POINTER_HI),
+ 		    *gu_m(co + CS_STATUS_WAIT_SYNC_POINTER_LO), *gu_m(co + CS_STATUS_WAIT_SYNC_VALUE_HI),
+@@ -1156,11 +1158,16 @@ gu_cs_log(const char *when, uint32_t ci, uint32_t co, uint32_t gi, uint32_t gout
+ 		    *gu_m(co + CS_FAULT_INFO_HI), *gu_m(co + CS_FAULT_INFO_LO), fatal, *gu_m(co + CS_FATAL_INFO_HI),
+ 		    *gu_m(co + CS_FATAL_INFO_LO));
+ 	}
+-	printf("SWEET GPU: %s: AS1 FAULTSTATUS %#x at %#x%08x, STATUS %#x; MMU_IRQ_RAWSTAT %#x, GPU_IRQ_RAWSTAT %#x, "
+-	    "GPU_FAULTSTATUS %#x, JOB_IRQ_RAWSTAT %#x\n", when, gu_rd(gu_mali, GU_AS(1) + AS_FAULTSTATUS),
+-	    gu_rd(gu_mali, GU_AS(1) + AS_FAULTADDR_HI), gu_rd(gu_mali, GU_AS(1) + AS_FAULTADDR_LO),
+-	    gu_rd(gu_mali, GU_AS(1) + AS_STATUS), gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT), gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT),
++	printf("SWEET GPU: %s: AS%u FAULTSTATUS %#x at %#x%08x, STATUS %#x; MMU_IRQ_RAWSTAT %#x, GPU_IRQ_RAWSTAT %#x, "
++	    "GPU_FAULTSTATUS %#x, JOB_IRQ_RAWSTAT %#x\n", when, as, gu_rd(gu_mali, GU_AS(as) + AS_FAULTSTATUS),
++	    gu_rd(gu_mali, GU_AS(as) + AS_FAULTADDR_HI), gu_rd(gu_mali, GU_AS(as) + AS_FAULTADDR_LO),
++	    gu_rd(gu_mali, GU_AS(as) + AS_STATUS), gu_rd(gu_mali, M_MMU_IRQ_RAWSTAT), gu_rd(gu_mali, M_GPU_IRQ_RAWSTAT),
+ 	    gu_rd(gu_mali, M_GPU_FAULTSTATUS), gu_rd(gu_mali, M_JOB_IRQ_RAWSTAT));
++	/* the rest of the GPU: every address space, and the other resident groups' states (shared hardware) */
++	printf("SWEET GPU: %s: AS_STATUS AS1 %#x AS2 %#x AS3 %#x AS4 %#x; GPU_STATUS %#x; SHADER_READY %#x PWRTRANS %#x, "
++	    "TILER_READY %#x, L2_READY %#x\n", when, gu_rd(gu_mali, GU_AS(1) + AS_STATUS), gu_rd(gu_mali, GU_AS(2) + AS_STATUS),
++	    gu_rd(gu_mali, GU_AS(3) + AS_STATUS), gu_rd(gu_mali, GU_AS(4) + AS_STATUS), gu_rd(gu_mali, 0x34),
++	    gu_rd(gu_mali, 0x140), gu_rd(gu_mali, 0x200), gu_rd(gu_mali, 0x150), gu_rd(gu_mali, 0x160));
+ }
+ 
+ /* ask for a group state (program_csg_slot / term_csg_slot) and wait for CSG_ACK to show it */
+@@ -1320,7 +1327,7 @@ gu_queue_test(void)
+ 	int error = gu_csg_state(gi, gout, gn, CSG_STATE_START, CSG_EP_CFG, &t);
+ 	printf("SWEET GPU: group %u START %s after %llu us (EP_REQ %#x, AS %u)\n", gn, error ? "NOT ACKNOWLEDGED" :
+ 	    "acknowledged", (unsigned long long)t, *gu_m(gi + CSG_EP_REQ), GU_QUEUE_AS);
+-	gu_cs_log("group started", ci, co, gi, gout);
++	gu_cs_log("group started", ci, co, gi, gout, gu_uio_kva, 1);
+ 	if (error) {
+ 		gu_faults_log("group start");
+ 		error = gu_csg_state(gi, gout, gn, CSG_STATE_TERMINATE, 0, &t);
+@@ -1353,7 +1360,7 @@ gu_queue_test(void)
+ 	printf("SWEET GPU: %s: result page %#x %#x (want %#x %#x) %llu us after the doorbell\n", done ?
+ 	    "THE GPU RAN OUR COMMAND STREAM" : "command stream: no result", tgt[0], tgt[1], GU_MAGIC0, GU_MAGIC1,
+ 	    (unsigned long long)t);
+-	gu_cs_log("after the run", ci, co, gi, gout);
++	gu_cs_log("after the run", ci, co, gi, gout, gu_uio_kva, 1);
+ 	if (done) {
+ 		ui[CS_INSERT_LO / 4] = n * 8u;
+ 		flush_dcache64((addr64_t)gu_uio_kva, 0x40, FALSE);
+@@ -1376,13 +1383,13 @@ gu_queue_test(void)
+ 		flush_dcache64((addr64_t)gu_q_kva + 0x1000, 0x80, FALSE);
+ 		printf("SWEET GPU: second kick (SYNC_ADD32): %s, sync object %#x (want 1) %llu us after the doorbell\n",
+ 		    done ? "SYNC OBJECT INCREMENTED" : "no increment", tgt[0x10], (unsigned long long)t);
+-		gu_cs_log("after the second kick", ci, co, gi, gout);
++		gu_cs_log("after the second kick", ci, co, gi, gout, gu_uio_kva, 1);
+ 	}
+ 	/* term_csg_slot */
+ 	error = gu_csg_state(gi, gout, gn, CSG_STATE_TERMINATE, 0, &t);
+ 	printf("SWEET GPU: group %u TERMINATE %s after %llu us\n", gn, error ? "NOT ACKNOWLEDGED" : "acknowledged",
+ 	    (unsigned long long)t);
+-	gu_cs_log("terminated", ci, co, gi, gout);
++	gu_cs_log("terminated", ci, co, gi, gout, gu_uio_kva, 1);
+ 	gu_wr(gu_mali, M_JOB_IRQ_CLEAR, 0xffffffffu);
+ }
+ 
+@@ -1796,7 +1803,7 @@ wp210_mali_cs_log(uint32_t slot, uint32_t cs, const char *when)
+ 		return;
+ 	}
+ 	struct gu_slot *s = &gu_slots[slot];
+-	gu_cs_log(when, s->ci[cs], s->co[cs], s->gi, s->gout);
++	gu_cs_log(when, s->ci[cs], s->co[cs], s->gi, s->gout, gu_uio(slot, cs), s->as);
+ }
+ 
+ int
+@@ -1816,7 +1823,7 @@ wp210_mali_cs_state(uint32_t slot, uint32_t cs, uint64_t out[8])
+ 	    (unsigned long long)t);
+ 	char when[40];
+ 	snprintf(when, sizeof(when), "slot %u queue %u on request", slot, cs);
+-	gu_cs_log(when, s->ci[cs], co, s->gi, s->gout);     /* also syncs the output pages */
++	gu_cs_log(when, s->ci[cs], co, s->gi, s->gout, gu_uio(slot, cs), s->as);     /* also syncs the output pages */
+ 	volatile uint32_t *ui = (volatile uint32_t *)gu_uio(slot, cs), *uo = ui + 0x1000 / 4;
+ 	flush_dcache64((addr64_t)(uintptr_t)ui, 0x40, FALSE);
+ 	out[0] = (uint64_t)*gu_m(co + CS_STATUS_CMD_PTR_HI) << 32 | *gu_m(co + CS_STATUS_CMD_PTR_LO);
+@@ -1875,7 +1882,7 @@ gu_slot_events(uint32_t slot, struct wp210_mali_events *ev)
+ 			for (uint32_t q = 0; q < s->nq; q++) {
+ 				char when[48];
+ 				snprintf(when, sizeof(when), "slot %u queue %u at the progress timeout", slot, q);
+-				gu_cs_log(when, s->ci[q], s->co[q], s->gi, s->gout);
++				gu_cs_log(when, s->ci[q], s->co[q], s->gi, s->gout, gu_uio(slot, q), s->as);
+ 			}
+ 		}
+ 		*gu_m(s->gi + CSG_REQ) = (req & ~CSG_EVENTS) | (ack & CSG_EVENTS);
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index d8d35fd..3700316 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -71,6 +71,7 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern "C" void proc_selfname(char *buf, int size);
+ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+ extern "C" void pmap_clear_modify(ppnum_t pn);
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+@@ -217,6 +218,7 @@ struct sm_group {
+ 	struct sm_kbuf sync;
+ 	IOMemoryMap *syncmap;           /* GROUP_SYNC_MAP: the task's read-only mapping of sync */
+ 	bool poisoned;                  /* broken: its sync objects say so */
++	uint8_t prio;                   /* its CSG priority, unique among resident groups (0334) */
+ };
+ 
+ /* the GPU's command stream parameters, constant once it is up (0332: not read from its registers per submit) */
+@@ -1285,10 +1287,34 @@ SweetMaliUserClient::groupCreate(const struct sm_group_create *in, uint64_t *out
+ 		cs[q] = (struct wp210_cs_cfg){ .ring_gva = g->q[q].ring.gva, .ring_size = rs, .priority = in->queues[q].priority };
+ 	}
+ 	if (e == 0) {
+-		static const uint32_t prio[4] = { 4, 8, 12, 15 };
++		/*
++		 * Every resident group gets a CSG priority of its own, as Panthor does (MAX_CSG_PRIO counting down
++		 * over the groups it places): with two groups busy at once at the same priority (8, both asking for
++		 * the one tiler), their queues stopped and the firmware no longer acknowledged STATUS_UPDATE for
++		 * either (sweetlog-g2/g3/g4: backboardd + a Metal app). backboardd, the compositor, gets 15; other
++		 * processes the highest free value from 14 down. The requested priority class is not used.
++		 */
++		char pname[32] = "";
++		proc_selfname(pname, (int)sizeof(pname));
++		uint32_t used = 0;
++		for (uint32_t s = 0; s < WP210_MALI_SLOTS; s++) {
++			if (s != slot && gGroups[s].owner != NULL) {
++				used |= 1u << gGroups[s].prio;
++			}
++		}
++		uint32_t p = 15;
++		if (strcmp(pname, "backboardd") != 0 || (used & (1u << 15))) {
++			p = 14;
++			while (p > 1 && (used & (1u << p))) {
++				p--;
++			}
++		}
++		g->prio = (uint8_t)p;
++		IOLog("SWEET MALI: group in slot %u for %s: CSG priority %u (requested class %u)\n", slot, pname, p,
++		    in->priority);
+ 		g->owner = this;
+ 		e = wp210_mali_csg_start(slot, g->vm, g->nq, cs, in->compute_core_mask, in->fragment_core_mask,
+-		    in->tiler_core_mask, in->max_compute_cores, in->max_fragment_cores, in->max_tiler_cores, prio[in->priority]);
++		    in->tiler_core_mask, in->max_compute_cores, in->max_fragment_cores, in->max_tiler_cores, p);
+ 		if (e != 0) {
+ 			g->owner = NULL;
+ 		}
+-- 
+2.43.0
+
