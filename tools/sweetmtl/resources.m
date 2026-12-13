@@ -216,6 +216,7 @@ swizzle_packed(MTLTextureSwizzleChannels sw)
 				.array = (unsigned)_array,
 				.samples = (unsigned)_samples,
 				.usage = (unsigned)_usage,
+				.memoryless = d.storageMode == MTLStorageModeMemoryless,
 			};
 			_res = s != NULL ? smtl_texture_iosurface(gpu, &td, (void *)s, (unsigned)plane) : smtl_texture_new(gpu, &td);
 			unsigned sw = swizzle_packed(_swizzle);

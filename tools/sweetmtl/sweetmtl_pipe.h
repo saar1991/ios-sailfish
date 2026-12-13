@@ -43,6 +43,7 @@ struct smtl_tex_desc {
 	unsigned format;	/* MTLPixelFormat */
 	unsigned width, height, depth, levels, array, samples;
 	unsigned usage;		/* MTLTextureUsage */
+	unsigned memoryless;	/* MTLStorageModeMemoryless: one shared resource per shape */
 };
 /* NULL when the format has no Mali equivalent (logged) */
 struct smtl_res *smtl_texture_new(struct smtl_dev *d, const struct smtl_tex_desc *desc);

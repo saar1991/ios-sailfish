@@ -260,6 +260,16 @@ struct smtl_dev {
 	struct pool_chunk *free_chunks;
 	struct pipe_sampler_view **garbage;
 	unsigned ngarbage, capgarbage;
+	/*
+	 * Memoryless textures (Metal: tile memory only, never kept past their pass): one resource per shape,
+	 * shared. VectorKit makes a 4x color + D32F_S8 pair per frame; each was 4-5 MB of new GPU memory
+	 * (sweetlog-g6: ~1300 buffers per 10 s, kernel_task 44% of a core zeroing and mapping them). Passes run
+	 * one after another, and a memoryless attachment is cleared or undefined when its pass begins.
+	 */
+	pthread_mutex_t mlock;
+	struct pipe_resource *memoryless[16];
+	struct pipe_resource memoryless_key[16];	/* the template each was made from */
+	unsigned nmemoryless;
 	char name[64];
 };
 
@@ -532,6 +542,7 @@ smtl_dev_create(char *err, size_t errsize)
 	pthread_mutex_init(&d->aux_lock, NULL);
 	pthread_mutex_init(&d->qlock, NULL);
 	pthread_mutex_init(&d->plock, NULL);
+	pthread_mutex_init(&d->mlock, NULL);
 	pthread_cond_init(&d->qcond, NULL);
 	pthread_cond_init(&d->dcond, NULL);
 	snprintf(d->name, sizeof(d->name), "%s", screen->get_name(screen));
@@ -670,7 +681,31 @@ smtl_texture_new(struct smtl_dev *d, const struct smtl_tex_desc *desc)
 		/* depth formats are always attachments; drop what the GPU cannot do with this format */
 		templ.bind &= ~PIPE_BIND_SHADER_IMAGE;
 	}
-	struct pipe_resource *res = d->screen->resource_create(d->screen, &templ);
+	struct pipe_resource *res = NULL;
+	if (desc->memoryless) {
+		pthread_mutex_lock(&d->mlock);
+		for (unsigned i = 0; i < d->nmemoryless && res == NULL; i++) {
+			const struct pipe_resource *m = &d->memoryless_key[i];
+			if (m->target == templ.target && m->format == templ.format && m->width0 == templ.width0 &&
+			    m->height0 == templ.height0 && m->depth0 == templ.depth0 && m->array_size == templ.array_size &&
+			    m->last_level == templ.last_level && m->bind == templ.bind) {
+				pipe_resource_reference(&res, d->memoryless[i]);
+			}
+		}
+		if (res == NULL && d->nmemoryless < ARRAY_SIZE(d->memoryless)) {
+			res = d->screen->resource_create(d->screen, &templ);
+			if (res != NULL) {
+				d->memoryless_key[d->nmemoryless] = templ;
+				pipe_resource_reference(&d->memoryless[d->nmemoryless++], res);
+				smtl_log("memoryless %ux%u %s: shared resource %u", desc->width, desc->height,
+					 util_format_short_name(pf), d->nmemoryless);
+			}
+		}
+		pthread_mutex_unlock(&d->mlock);
+	}
+	if (res == NULL) {
+		res = d->screen->resource_create(d->screen, &templ);
+	}
 	if (res == NULL) {
 		smtl_log("texture %ux%u format %u: resource_create failed", desc->width, desc->height, desc->format);
 		return NULL;
