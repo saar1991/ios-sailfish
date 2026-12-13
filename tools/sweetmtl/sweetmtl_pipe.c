@@ -1766,7 +1766,7 @@ pass_begin(struct replay *r, const struct smtl_pass *p)
 	};
 	r->sc = (struct pipe_scissor_state){0, 0, (uint16_t)fb.width, (uint16_t)fb.height};
 	memset(&r->rs, 0, sizeof(r->rs));
-	r->rs.front_ccw = 1;	/* Metal's default winding is clockwise (see sweetmtl_pipe.h notes) */
+	r->rs.front_ccw = 0;	/* Metal's default winding is clockwise (see C_WINDING) */
 	r->rs.cull_face = PIPE_FACE_NONE;
 	r->rs.scissor = 1;
 	r->rs.half_pixel_center = 1;
@@ -2293,8 +2293,13 @@ replay(struct replay *r, struct smtl_cmds *c)
 			r->rs.cull_face = ((struct c_vals *)h)->u[0] == 1 ? PIPE_FACE_FRONT : ((struct c_vals *)h)->u[0] == 2 ? PIPE_FACE_BACK : PIPE_FACE_NONE;
 			break;
 		case C_WINDING:
-			/* MTLWindingClockwise 0 -> front_ccw (y is flipped by the viewport) */
-			r->rs.front_ccw = ((struct c_vals *)h)->u[0] == 0;
+			/*
+			 * MTLWindingCounterClockwise 1 -> front_ccw: gallium's winding as Metal's, the viewport's y flip
+			 * included. Measured: the opposite (front_ccw for Clockwise) culled every road, building and
+			 * park in Maps (cull back + CounterClockwise; Maps in Explore 2026-12-13, sweetlog-g10: right
+			 * with the winding flipped, right with culling off, missing as mapped before).
+			 */
+			r->rs.front_ccw = ((struct c_vals *)h)->u[0] != 0;
 			break;
 		case C_FILL:
 			r->rs.fill_front = r->rs.fill_back = ((struct c_vals *)h)->u[0] == 1 ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
