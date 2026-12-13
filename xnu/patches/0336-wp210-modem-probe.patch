@@ -1,0 +1,289 @@
+From 07f493ef7a3c5ccb4ac4c05341ea5a31a0af2563 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 20:24:34 +0200
+Subject: [PATCH] wp210: cellular step 1, "md 1" / "md 2" in /dev/sweetctl
+ (read only): the modem's power domain, bus protection and infra clocks, LK's
+ CCCI tags, the AP/MD shared memory, and (md 2) ATF's MD boot status
+
+Android loads the modem in LK ("LK load MD success", ccci,modem_info_v2 -> 27 tags at 0xbdbf0000) and boots
+it from the kernel (power on, then let it go through ATF). This looks at what LK left for iOS: nothing is
+powered, clocked or reset, and no modem-side register or modem-private memory is read.
+---
+ bsd/conf/files      |   1 +
+ bsd/dev/sweet_ufs.c |   6 ++
+ bsd/dev/wp210_md.c  | 227 ++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 234 insertions(+)
+ create mode 100644 bsd/dev/wp210_md.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4cc3cf8..34a326b 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/wp210_gpu.c			standard
++bsd/dev/wp210_md.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index c4807bd..057eadd 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1882,6 +1882,7 @@ extern int wp210_tone(uint32_t mode, uint32_t ms);
+ extern int wp210_wifi(uint32_t stage);
+ extern int wp210_gps_capid(uint32_t v);             /* sweet_keys.c, 0315 */
+ extern int wp210_gpu(uint32_t n);                   /* wp210_gpu.c, 0317 */
++extern int wp210_md(uint32_t n);                    /* wp210_md.c, 0336 */
+ extern volatile int wp210_chg_report_req;      /* sweet_keys.c, 0303 */
+ extern volatile int wp210_rtc_write_req;       /* sweet_keys.c, 0304 */
+ extern volatile int wp210_fg_report_req;       /* sweet_keys.c, 0306 */
+@@ -2016,6 +2017,11 @@ sweet_ctl_write(struct uio *uio)
+ 		 * 3 + power on and the GPU's identity, 4 identity only, 0 power off */
+ 		return wp210_gpu(arg);
+ 	}
++	if (wl == 2 && strncmp(p, "md", 2) == 0) {
++		/* "md N" (0336): cellular step 1 (wp210_md.c), read only: 1 power domain, clocks, LK's CCCI tags,
++		 * shared memory; 2 + ATF's MD boot status */
++		return wp210_md(arg);
++	}
+ 	if (wl == 5 && strncmp(p, "capid", 5) == 0) {
+ 		/* "capid N" (0315): MT6685 DCXO crystal trim 0x7c0, N 1-255 (decimal) writes it, 0 logs it */
+ 		return wp210_gps_capid(arg);
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+new file mode 100644
+index 0000000..6d57d51
+--- /dev/null
++++ b/bsd/dev/wp210_md.c
+@@ -0,0 +1,227 @@
++/*
++ * wp210_md.c: the WP210's cellular modem (MediaTek MT6895 MD1, gen 6298, firmware mt6895_sp_nlwcg-r16_vmoly0252).
++ *
++ * 0336, step 1 of cellular: look, read only, by hand: "md N" in /dev/sweetctl (run in the writer's context).
++ *   md 1  the modem's power domain and bus protection (SPM, INFRACFG_AO), the infra clock gates, LK's CCCI tags
++ *         (what LK loaded and where) and the start of the AP/MD shared memory
++ *   md 2  md 1 + one firmware call: ATF's CCCI service, MD_POWER_CONFIG / MD_BOOT_STATUS (the two boot status
++ *         words the Android driver logs when the modem does not answer; it changes nothing)
++ *
++ * Nothing here powers, clocks or resets anything, and no modem-side register or modem-private memory is read
++ * (a read of a powered-off block can hang the bus, and the EMI MPU guards the modem's own memory).
++ *
++ * Sources (GPL): OnePlusOSS android_kernel_5.10_oneplus_mt6895: drivers/soc/mediatek/mtk-scpsys-mt6895.c
++ * (MD: PWR_CON 0xe00, status bit 0 of PWR_STATUS 0xf34 / 0xf38, ext buck iso 0xf2c, bus protection in INFRACFG_AO
++ * en/sta 0xc50/0xc5c, 0xc40/0xc4c, 0xc60/0xc6c), drivers/clk/mediatek/clk-mt6895-bus.c (INFRACFG_AO clock gate
++ * status 0x90 0x94 0xac 0xc8 0xd8 0xe8), drivers/misc/mediatek/ccci_util/ccci_util_lib_fo.c (LK info: the DT's
++ * mddriver "ccci,modem_info_v2" = base 0xbdbf0000 (reserved ccci_tag_mem), size 0x1818, version 3, 27 tags, load
++ * flag 1 on Android; tags of version >= 2: char name[64], u32 data_offset, data_size, next_tag_offset, offsets
++ * from the base), drivers/misc/mediatek/eccci/platform (md_sys1_platform.c md_cd_get_md_bootup_status:
++ * SMC MTK_SIP_KERNEL_CCCI_CONTROL = SMC64 fast SiP 0x505, x1 MD_POWER_CONFIG 6, x2 MD_BOOT_STATUS 4; the answer
++ * a0 = status, a1/a2 = boot status 0/1). Device tree (Android's, live): reserved ap_md_c_smem 0x88000000 +
++ * 0x4360000, ap_md_nc_smem 0x8e000000 + 0x120000, ccci_tag_mem 0xbdbf0000 + 0x10000.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_log_kick(void);
++
++#define MD_SPM_PA          0x1c001000u
++#define MD_INFRA_AO_PA     0x10001000u
++#define MD_TAG_PA          0xbdbf0000u
++#define MD_TAG_MAP         0x2000u          /* LK's tag area is 0x1818 bytes on Android */
++#define MD_SMEM_C_PA       0x88000000u
++#define MD_SMEM_NC_PA      0x8e000000u
++#define MD_SIP_CCCI        0xc2000505ull    /* MTK_SIP_KERNEL_CCCI_CONTROL */
++#define MD_POWER_CONFIG    6ull
++#define MD_BOOT_STATUS     4ull
++
++static vm_offset_t md_spm, md_ifr, md_tag, md_smc, md_smnc;
++
++static uint32_t
++md_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static int
++md_map(void)
++{
++	if (md_spm == 0) {
++		md_spm = ml_io_map(MD_SPM_PA, 0x1000);
++	}
++	if (md_ifr == 0) {
++		md_ifr = ml_io_map(MD_INFRA_AO_PA, 0x1000);
++	}
++	if (md_tag == 0) {
++		md_tag = ml_io_map(MD_TAG_PA, MD_TAG_MAP);
++	}
++	if (md_smc == 0) {
++		md_smc = ml_io_map(MD_SMEM_C_PA, 0x1000);
++	}
++	if (md_smnc == 0) {
++		md_smnc = ml_io_map(MD_SMEM_NC_PA, 0x1000);
++	}
++	if (!md_spm || !md_ifr || !md_tag || !md_smc || !md_smnc) {
++		printf("SWEET MD: ml_io_map failed (spm %#lx, infra %#lx, tags %#lx, smem %#lx/%#lx)\n", (unsigned long)md_spm,
++		    (unsigned long)md_ifr, (unsigned long)md_tag, (unsigned long)md_smc, (unsigned long)md_smnc);
++		return ENXIO;
++	}
++	return 0;
++}
++
++/* n bytes at base + off as hex words (n <= 64, a multiple of 4) */
++static void
++md_hex(const char *what, vm_offset_t base, uint32_t off, uint32_t n)
++{
++	char line[200];
++	int k = snprintf(line, sizeof(line), "SWEET MD: %s +%#x:", what, off);
++	for (uint32_t i = 0; i < n && k < (int)sizeof(line) - 10; i += 4) {
++		k += snprintf(line + k, sizeof(line) - (size_t)k, " %08x", md_rd(base, off + i));
++	}
++	printf("%s\n", line);
++}
++
++/* the printable runs (4+ characters) of n bytes, for image/version tags */
++static void
++md_strings(const char *what, vm_offset_t base, uint32_t off, uint32_t n)
++{
++	char line[220], run[96];
++	int k = snprintf(line, sizeof(line), "SWEET MD:   %s text:", what);
++	int r = 0, lines = 0;
++	for (uint32_t i = 0; i <= n && lines < 6; i++) {
++		char c = 0;
++		if (i < n) {
++			uint32_t w = md_rd(base, (off + i) & ~3u);
++			c = (char)((w >> (8 * ((off + i) & 3u))) & 0xff);
++		}
++		if (c >= 0x20 && c < 0x7f && r < (int)sizeof(run) - 1) {
++			run[r++] = c;
++			continue;
++		}
++		if (r >= 4) {
++			run[r] = 0;
++			if (k + r + 4 > (int)sizeof(line) - 2) {
++				printf("%s\n", line);
++				lines++;
++				k = snprintf(line, sizeof(line), "SWEET MD:   %s text:", what);
++			}
++			k += snprintf(line + k, sizeof(line) - (size_t)k, " \"%s\"", run);
++		}
++		r = 0;
++	}
++	if (lines < 6) {
++		printf("%s\n", line);
++	}
++}
++
++static int
++md_has(const char *s, const char *w)
++{
++	size_t lw = strlen(w);
++	for (; *s; s++) {
++		if (strncmp(s, w, lw) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static void
++md_tags(void)
++{
++	uint32_t off = 0;
++	for (int i = 0; i < 48; i++) {
++		if (off > MD_TAG_MAP - 76) {
++			printf("SWEET MD: tag %d at %#x: outside the mapped area, stop\n", i, off);
++			return;
++		}
++		char name[65];
++		for (int c = 0; c < 64; c += 4) {
++			uint32_t w = md_rd(md_tag, off + (uint32_t)c);
++			memcpy(name + c, &w, 4);
++		}
++		name[64] = 0;
++		uint32_t doff = md_rd(md_tag, off + 64), dsz = md_rd(md_tag, off + 68), next = md_rd(md_tag, off + 72);
++		int ok = name[0] >= 0x20 && name[0] < 0x7f;
++		for (int c = 0; ok && c < 64 && name[c]; c++) {
++			ok = name[c] >= 0x20 && name[c] < 0x7f;
++		}
++		if (!ok) {
++			printf("SWEET MD: tag %d at %#x: no name (%02x %02x %02x %02x), stop\n", i, off, (uint8_t)name[0],
++			    (uint8_t)name[1], (uint8_t)name[2], (uint8_t)name[3]);
++			md_hex("tag area", md_tag, off, 32);
++			return;
++		}
++		printf("SWEET MD: tag %d \"%s\" data %#x + %u, next %#x\n", i, name, doff, dsz, next);
++		if (doff < MD_TAG_MAP && dsz > 0) {
++			uint32_t n = MIN(dsz, MD_TAG_MAP - doff);
++			md_hex("  data", md_tag, doff & ~3u, MIN((n + 3u) & ~3u, 32u));
++			if (n > 16 && (md_has(name, "img") || md_has(name, "chk") || md_has(name, "ver") || md_has(name, "hdr"))) {
++				md_strings(name, md_tag, doff, MIN(n, 1024u));
++			}
++		}
++		if (next == 0 || next <= off) {
++			printf("SWEET MD: %d tags\n", i + 1);
++			return;
++		}
++		off = next;
++	}
++}
++
++static void
++md_smc_status(void)
++{
++	register uint64_t x0 __asm__("x0") = MD_SIP_CCCI;
++	register uint64_t x1 __asm__("x1") = MD_POWER_CONFIG;
++	register uint64_t x2 __asm__("x2") = MD_BOOT_STATUS;
++	register uint64_t x3 __asm__("x3") = 0;
++	register uint64_t x4 __asm__("x4") = 0;
++	register uint64_t x5 __asm__("x5") = 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	register uint64_t x7 __asm__("x7") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : "r"(x4), "r"(x5), "r"(x6), "r"(x7) : "memory");
++	printf("SWEET MD: ATF MD_BOOT_STATUS: ret %#llx, boot status %#llx %#llx, a3 %#llx\n", (unsigned long long)x0,
++	    (unsigned long long)x1, (unsigned long long)x2, (unsigned long long)x3);
++}
++
++int wp210_md(uint32_t n);
++int
++wp210_md(uint32_t n)
++{
++	if (n < 1 || n > 2) {
++		printf("SWEET MD: \"md %u\": use md 1 (look) or md 2 (look + ATF boot status)\n", n);
++		return EINVAL;
++	}
++	int error = md_map();
++	if (error) {
++		return error;
++	}
++	uint32_t con = md_rd(md_spm, 0xe00), st = md_rd(md_spm, 0xf34), st2 = md_rd(md_spm, 0xf38);
++	printf("SWEET MD: power: MD1_PWR_CON %#x (acks %u/%u), PWR_STATUS %#x / %#x (MD bit %u/%u), ext buck iso %#x\n", con,
++	    (con >> 30) & 1, (con >> 31) & 1, st, st2, st & 1, st2 & 1, md_rd(md_spm, 0xf2c));
++	printf("SWEET MD: bus protection (INFRACFG_AO en/sta): infra1 %#x/%#x, infra0 %#x/%#x, emi0 %#x/%#x; MD srcclkena %#x\n",
++	    md_rd(md_ifr, 0xc50), md_rd(md_ifr, 0xc5c), md_rd(md_ifr, 0xc40), md_rd(md_ifr, 0xc4c), md_rd(md_ifr, 0xc60),
++	    md_rd(md_ifr, 0xc6c), md_rd(md_ifr, 0xf0c));
++	printf("SWEET MD: infra clock gates (1 = gated): 0x90 %#x 0x94 %#x 0xac %#x 0xc8 %#x 0xd8 %#x 0xe8 %#x\n",
++	    md_rd(md_ifr, 0x90), md_rd(md_ifr, 0x94), md_rd(md_ifr, 0xac), md_rd(md_ifr, 0xc8), md_rd(md_ifr, 0xd8),
++	    md_rd(md_ifr, 0xe8));
++	sweet_log_kick();
++	md_tags();
++	sweet_log_kick();
++	md_hex("shared memory (cached) 0x88000000", md_smc, 0, 64);
++	md_hex("shared memory (cached) 0x88000000", md_smc, 64, 64);
++	md_hex("shared memory (uncached) 0x8e000000", md_smnc, 0, 64);
++	if (n == 2) {
++		md_smc_status();
++	}
++	sweet_log_kick();
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+-- 
+2.43.0
+
