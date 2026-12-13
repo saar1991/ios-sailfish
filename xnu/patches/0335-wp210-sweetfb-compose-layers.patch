@@ -1,0 +1,334 @@
+From 600c74170768cb490a4b3f69018fd3a5e31fd3ba Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 08:56:01 +0200
+Subject: [PATCH] SweetFramebuffer: hardware layers kept across swaps and
+ blended (premultiplied source-over) instead of copied over each other
+
+A swap names only the layers it changes (an id of 0 turns one off); the others keep their surface. With
+Maps up, backboardd puts Maps' Metal drawable on layer 0 and its own full-screen UI surface on layer 1
+(sweetlog-g6: odd swaps mask 0x7 layer 0 surface 72/73/75, layer 1 surface 1/2; mask 0x2 swaps change
+layer 1 only). Each layer was copied over the one below, so the UI layer's clear pixels hid the map:
+black, with the UI's dots on it. Now swap() folds each record into the per-layer state, and two or more
+layers on are composed into a buffer (lowest copied, the others blended over it) before the one scaled
+panel copy. A surface named on one layer leaves any other it was still kept on. Layer changes are logged.
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 257 +++++++++++++++++++++++++-
+ 1 file changed, 254 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c5b882c..68c93ef 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -430,6 +430,25 @@ public:
+ 	bool          fStageOn;         /* boot-arg sweetfb_stage, default 1 */
+ 	uint8_t      *fStage;
+ 	size_t        fStageSize;
++	/*
++	 * 0335: hardware layers. A swap names only the layers it changes (an id
++	 * of 0 in its mask turns one off); the others keep their surface, as on
++	 * Apple's display pipe. fLayers holds every layer's current surface and
++	 * rects, swap() folds each record into it, and fPending is the folded
++	 * record. With two or more layers on (Maps: its Metal drawable on layer
++	 * 0, backboardd's UI over it on layer 1), compose() blends them into
++	 * fCompose (premultiplied source-over, higher layers on top) and the
++	 * panel copy reads that. Before, each layer was copied over the one
++	 * below: backboardd's mostly clear UI layer hid the map (black, with
++	 * the UI's dots on it).
++	 */
++	struct {
++		uint32_t id;
++		uint8_t  a[16], b[16];
++	}             fLayers[SWEET_FB_LAYERS];
++	uint32_t      fLayerMask;       /* layers on after the last fold */
++	uint8_t      *fCompose;
++	size_t        fComposeSize;
+ 	/* Pixel 1: fPhys..fRowBytes describe the 750x1334 RAM surface, these the panel */
+ 	bool          fScaled;
+ 	uintptr_t     fPanel;
+@@ -474,6 +493,8 @@ public:
+ 	void presentPending(void);
+ 	void doneReading(void);
+ 	uintptr_t stage(uintptr_t src, uint32_t bpr, int32_t sy, int32_t h);
++	void fold(const uint8_t *rec, uint8_t *out);
++	uintptr_t compose(const uint8_t *rec);
+ 	void setPower(bool on);
+ 	bool startScaled(void);
+ 	bool gpuStart(void);
+@@ -1330,6 +1351,64 @@ get32(const uint8_t *p, uint32_t off)
+ 	return v;
+ }
+ 
++static void
++put32(uint8_t *p, uint32_t off, uint32_t v)
++{
++	memcpy(p + off, &v, 4);
++}
++
++/*
++ * 0335: what the presenter reads for a (folded) record, compared by swap():
++ * the surface itself with one layer on (as before), a mix of all of them
++ * with more, so a change of any layer waits while compose() reads them.
++ */
++static uint32_t
++sweet_fb_swap_key(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0x104), key = 0, one = 0, n = 0;
++	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++		uint32_t id = get32(rec, 0x54 + 4 * l);
++		if ((mask & (1u << l)) && id != 0) {
++			key = key * 0x9e3779b1u + id;
++			one = id;
++			n++;
++		}
++	}
++	if (n <= 1) {
++		return n == 1 ? one : get32(rec, 0x54);
++	}
++	return key != 0 ? key : 1;
++}
++
++/*
++ * 0335: d = s + d * (255 - s.a) / 255 per channel, premultiplied BGRA (CA's
++ * surfaces), two channels per 32-bit lane pair, sums saturated.
++ */
++static void
++sweet_fb_over(uint32_t *d, const uint32_t *s, int32_t n)
++{
++	for (int32_t i = 0; i < n; i++) {
++		uint32_t p = s[i], a = p >> 24;
++		if (p == 0) {
++			continue;
++		}
++		if (a == 255) {
++			d[i] = p;
++			continue;
++		}
++		uint32_t q = d[i], inv = 255 - a;
++		uint32_t rb = (q & 0x00ff00ffu) * inv + 0x00800080u;
++		rb = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++		uint32_t ag = ((q >> 8) & 0x00ff00ffu) * inv + 0x00800080u;
++		ag = ((ag + ((ag >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++		uint32_t srb = (p & 0x00ff00ffu) + rb;
++		uint32_t sag = ((p >> 8) & 0x00ff00ffu) + ag;
++		srb |= ((srb & 0x01000100u) >> 8) * 0xffu;
++		sag |= ((sag & 0x01000100u) >> 8) * 0xffu;
++		d[i] = (srb & 0x00ff00ffu) | ((sag & 0x00ff00ffu) << 8);
++	}
++}
++
+ static uint32_t sweet_fb_swaps_logged;
+ /* gaps between swaps: < 20, < 37, < 54, longer ms (1, 2, 3, 4+ vsyncs; SWEET PERF) */
+ extern "C" uint64_t sweet_fb_stat_gap[4];
+@@ -1356,11 +1435,61 @@ extern "C" void sweet_user_backtrace(const char *tag);
+  * 352,160 384x512, video 08:28:55 at 111.73 s). Now the presenter copies the
+  * surface first (stage()), and a swap waits while it does.
+  */
++/*
++ * 0335: rec's layers into fLayers (those in its mask; an id of 0 turns a
++ * layer off), and out = rec with every layer's current state and the mask
++ * of the layers on. fLock held.
++ */
++void
++AppleCLCD::fold(const uint8_t *rec, uint8_t *out)
++{
++	uint32_t mask = get32(rec, 0x104), on = 0;
++	memcpy(out, rec, SWEET_FB_SWAP_REC_SIZE);
++	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++		if (mask & (1u << l)) {
++			fLayers[l].id = get32(rec, 0x54 + 4 * l);
++			memcpy(fLayers[l].a, rec + 0x64 + 16 * l, 16);
++			memcpy(fLayers[l].b, rec + 0xc4 + 16 * l, 16);
++		}
++	}
++	/* a surface named on one layer leaves any other it was kept on (a layer given up without an id of 0) */
++	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++		for (uint32_t k = 0; k < SWEET_FB_LAYERS && !(mask & (1u << l)) && fLayers[l].id != 0; k++) {
++			if ((mask & (1u << k)) && fLayers[k].id == fLayers[l].id) {
++				static uint32_t moved_logged;
++				if (moved_logged++ < 16) {
++					IOLog("SWEET FB: surface %u now on layer %u: layer %u off\n", fLayers[l].id, k, l);
++				}
++				fLayers[l].id = 0;
++			}
++		}
++	}
++	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++		put32(out, 0x54 + 4 * l, fLayers[l].id);
++		memcpy(out + 0x64 + 16 * l, fLayers[l].a, 16);
++		memcpy(out + 0xc4 + 16 * l, fLayers[l].b, 16);
++		if (fLayers[l].id != 0) {
++			on |= 1u << l;
++		}
++	}
++	put32(out, 0x104, on);
++	if (on != fLayerMask) {
++		static uint32_t logged;
++		if (logged++ < 64) {
++			IOLog("SWEET FB: layers 0x%x -> 0x%x at swap %u (mask 0x%x): surfaces %u %u %u %u\n", fLayerMask, on,
++			    get32(rec, 0x50), mask, fLayers[0].id, fLayers[1].id, fLayers[2].id, fLayers[3].id);
++		}
++		fLayerMask = on;
++	}
++}
++
+ void
+-AppleCLCD::swap(const uint8_t *rec)
++AppleCLCD::swap(const uint8_t *in)
+ {
++	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+ 	IOLockLock(fLock);
+-	uint32_t id = get32(rec, 0x54);
++	fold(in, rec);
++	uint32_t id = sweet_fb_swap_key(rec);
+ 	if (fStageOn && fReading != 0 && fReading != id) {
+ 		/* backboardd will draw into fReading next: let the presenter finish reading it */
+ 		uint64_t t0 = mach_absolute_time(), deadline;
+@@ -1429,7 +1558,7 @@ AppleCLCD::presentPending(void)
+ 	IOLockLock(fLock);
+ 	memcpy(rec, fPending, sizeof(rec));
+ 	fDirty = false;
+-	fReading = fStageOn ? get32(rec, 0x54) : 0;
++	fReading = fStageOn ? sweet_fb_swap_key(rec) : 0;
+ 	IOLockUnlock(fLock);
+ 	uint64_t t0 = mach_absolute_time();
+ 	present(rec);
+@@ -1498,6 +1627,109 @@ AppleCLCD::stage(uintptr_t src, uint32_t bpr, int32_t sy, int32_t h)
+ 	return (uintptr_t)fStage;
+ }
+ 
++/*
++ * 0335: the layers on in rec, lowest first, into fCompose (fWidth x fHeight,
++ * 4 bytes a pixel): the first copied, the others blended over it. Returns
++ * fCompose, or 0 when nothing could be read (no memory, no surface).
++ */
++uintptr_t
++AppleCLCD::compose(const uint8_t *rec)
++{
++	size_t len = (size_t)fWidth * fHeight * 4;
++	uint32_t mask = get32(rec, 0x104), done = 0;
++	static uint32_t logged;
++	if (len > fComposeSize) {
++		if (fCompose != NULL) {
++			IOFreeData(fCompose, fComposeSize);
++		}
++		fCompose = (uint8_t *)IOMallocData(len);
++		fComposeSize = fCompose != NULL ? len : 0;
++		IOLog("SWEET FB: compose buffer %zu bytes%s\n", len, fCompose != NULL ? "" : " not allocated");
++		if (fCompose == NULL) {
++			return 0;
++		}
++	}
++	uint64_t t0 = mach_absolute_time();
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		if (!(mask & (1u << layer)) || id == 0) {
++			continue;
++		}
++		const uint8_t *a = rec + 0x64 + 16 * layer;
++		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++		SweetSurface *s = sweet_surface_copy(id);
++		if (s == NULL) {
++			continue;
++		}
++		/* the clipping of present()'s copy */
++		if (w <= 0 || h <= 0) {
++			w = (int32_t)s->width;
++			h = (int32_t)s->height;
++		}
++		if (sx < 0 || sy < 0) {
++			sx = sy = 0;
++		}
++		if (dx < 0 || dy < 0) {
++			dx = dy = 0;
++		}
++		dx -= fOffX;
++		dy -= fOffY;
++		if (dx < 0) {
++			sx -= dx;
++			w += dx;
++			dx = 0;
++		}
++		if (dy < 0) {
++			sy -= dy;
++			h += dy;
++			dy = 0;
++		}
++		w = MIN(w, (int32_t)s->width - sx);
++		h = MIN(h, (int32_t)s->height - sy);
++		w = MIN(w, (int32_t)fWidth - dx);
++		h = MIN(h, (int32_t)fHeight - dy);
++		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow + (uint64_t)(sx + w) * 4;
++		if (w <= 0 || h <= 0 || (s->bytesPerElement != 0 && s->bytesPerElement != 4) || s->elementWidth != 1 || s->elementHeight != 1 ||
++		    s->memory == NULL || last > s->memory->getLength()) {
++			s->release();
++			continue;
++		}
++		uintptr_t src = s->kernelAddress() + s->offset;
++		if (s->gpuWritten) {
++			/* drawn by the GPU: read memory, not the CPU's stale lines (0331) */
++			flush_dcache64((addr64_t)src, (unsigned)((uint64_t)(sy + h) * s->bytesPerRow), FALSE);
++		}
++		if (done == 0 && (dx != 0 || dy != 0 || w != (int32_t)fWidth || h != (int32_t)fHeight)) {
++			bzero(fCompose, len);
++		}
++		for (int32_t y = 0; y < h; y++) {
++			const uint32_t *from = (const uint32_t *)(src + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
++			uint32_t *to = (uint32_t *)(fCompose + ((uint64_t)(dy + y) * fWidth + (uint64_t)dx) * 4);
++			if (done == 0) {
++				memcpy(to, from, (size_t)w * 4);
++			} else {
++				sweet_fb_over(to, from, w);
++			}
++		}
++		done |= 1u << layer;
++		s->release();
++	}
++	if (done == 0) {
++		return 0;
++	}
++	if (logged < 8) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		logged++;
++		IOLog("SWEET FB: swap %u: layers 0x%x (surfaces %u %u %u %u) composed in %llu us\n", get32(rec, 0x50), done,
++		    get32(rec, 0x54), get32(rec, 0x58), get32(rec, 0x5c), get32(rec, 0x60), ns / 1000);
++	}
++	return (uintptr_t)fCompose;
++}
++
+ /* Display sleep/wake (lock button): black panel, frames held back meanwhile. */
+ void
+ AppleCLCD::setPower(bool on)
+@@ -1539,7 +1771,26 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	/* 0335: two or more layers on: blended into fCompose, then one panel copy */
++	uint32_t layers_on = 0;
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		layers_on += (mask & (1u << layer)) && get32(rec, 0x54 + 4 * layer) != 0;
++	}
++	bool composed = false;
++	if (layers_on >= 2 && fScaled && !fGpu) {
++		uintptr_t pix = compose(rec);
++		doneReading();
++		if (pix != 0) {
++			composed = true;
++			sweet_fbcon_wait_idle();
++			uint64_t b0 = mach_absolute_time();
++			blitScaled(pix, fWidth * 4, 0, 0, 0, 0, (int32_t)fWidth, (int32_t)fHeight);
++			sweet_fb_stat_blit_abs += mach_absolute_time() - b0;
++			sweet_fb_stat_blits++;
++		}
++	}
++
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS && !composed; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+ 		const uint8_t *b = rec + 0xc4 + 16 * layer;
+-- 
+2.43.0
+
