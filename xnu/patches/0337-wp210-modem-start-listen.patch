@@ -1,0 +1,459 @@
+From 08b50794c38cc735a3b70496450a349e0e0cd202 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 21:29:31 +0200
+Subject: [PATCH] wp210: cellular step 2a, "md 3" starts the modem as Android's
+ first boot does and listens 3 s for its first message (HS1); "md 9" powers it
+ off
+
+The sequence is Android's md_cd_start for the first boot of this phone (gen 6298, power_flow_config 4):
+BROM check through ATF (MD_CHECK_DONE / MD_CHECK_FLAG), CCIF reset and SRAM clear (with the boot-up trace
+pointer to MDSS_DBG), power off (MD sequencer revert, bus protection on, MTCMOS off, ext buck isolation,
+flight mode on through ATF, MD clock off at topckgen), the first-boot shared memory clear (regions without
+SMF_NCLR_FIRST, offsets from Android's own log), power on (MD clock, flight mode off, MTCMOS on, bus
+protection off) and ATF MD_KERNEL_BOOT_UP. Then 3 s of the CCIF receive channels: HS1 comes on channel 15
+(D2H_SRAM) with a ccci_header and the modem's feature query in the SRAM; it is logged and acknowledged, not
+answered (step 2b). Each step that does not complete stops the sequence. All lines "SWEET MD:".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/sweet_ufs.c |   2 +-
+ bsd/dev/wp210_md.c  | 355 +++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 352 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 057eadd..a72c268 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -2019,7 +2019,7 @@ sweet_ctl_write(struct uio *uio)
+ 	}
+ 	if (wl == 2 && strncmp(p, "md", 2) == 0) {
+ 		/* "md N" (0336): cellular step 1 (wp210_md.c), read only: 1 power domain, clocks, LK's CCCI tags,
+-		 * shared memory; 2 + ATF's MD boot status */
++		 * shared memory; 2 + ATF's MD boot status. 0337: 3 start the modem and listen 3 s, 9 power it off */
+ 		return wp210_md(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "capid", 5) == 0) {
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index 6d57d51..f5369eb 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -6,9 +6,18 @@
+  *         (what LK loaded and where) and the start of the AP/MD shared memory
+  *   md 2  md 1 + one firmware call: ATF's CCCI service, MD_POWER_CONFIG / MD_BOOT_STATUS (the two boot status
+  *         words the Android driver logs when the modem does not answer; it changes nothing)
++ *   md 3  (0337, step 2a) start the modem as Android's first boot does, then only listen for 3 s: BROM check,
++ *         power off (sequencer revert, MTCMOS off, flight mode, MD clock off), CCIF reset and SRAM clear, the
++ *         first-boot shared memory clear, power on (MD clock, flight mode off, MTCMOS on), ATF MD_KERNEL_BOOT_UP,
++ *         then the CCIF receive channels, the CCIF SRAM and ATF's boot status. The modem's first message (HS1)
++ *         comes on channel 15 (D2H_SRAM) with a ccci_header and its feature query in the SRAM; nothing answers
++ *         it yet (step 2b), so the modem then waits (or asserts): "md 9" powers it off again.
++ *   md 9  power off only (the same sequence as in md 3; 9, not 0, so a bare "md" does nothing)
+  *
+- * Nothing here powers, clocks or resets anything, and no modem-side register or modem-private memory is read
+- * (a read of a powered-off block can hang the bus, and the EMI MPU guards the modem's own memory).
++ * md 1 and md 2 power, clock or reset nothing. No level reads a modem-side register or modem-private memory (a read
++ * of a powered-off block can hang the bus, and the EMI MPU guards the modem's own memory); md 3 / md 9 write only
++ * the AP-side blocks Android's driver writes (SPM, INFRACFG_AO, topckgen, the MD sequencer at 0x1c803000, CCIF)
++ * and the AP/MD shared memory, and stop at the first step that does not complete.
+  *
+  * Sources (GPL): OnePlusOSS android_kernel_5.10_oneplus_mt6895: drivers/soc/mediatek/mtk-scpsys-mt6895.c
+  * (MD: PWR_CON 0xe00, status bit 0 of PWR_STATUS 0xf34 / 0xf38, ext buck iso 0xf2c, bus protection in INFRACFG_AO
+@@ -20,12 +29,21 @@
+  * SMC MTK_SIP_KERNEL_CCCI_CONTROL = SMC64 fast SiP 0x505, x1 MD_POWER_CONFIG 6, x2 MD_BOOT_STATUS 4; the answer
+  * a0 = status, a1/a2 = boot status 0/1). Device tree (Android's, live): reserved ap_md_c_smem 0x88000000 +
+  * 0x4360000, ap_md_nc_smem 0x8e000000 + 0x120000, ccci_tag_mem 0xbdbf0000 + 0x10000.
++ * md 3 / md 9 (0337): eccci/modem_sys1.c md_cd_start (first boot: clear smem, start_platform = BROM check + power
++ * off, power on, let_md_go), platform/md_sys1_platform.c (md_cd_power_off / md_cd_power_on with power_flow_config 4:
++ * md1_revert_sequencer_setting, flight_mode_set_by_atf MD_FLIGHT_MODE_SET 7, md_cd_topclkgen_off/on bits 8-9 of
++ * topckgen +0; md_first_power_on is 0 until the first power on ends, so the sequencer enable/disable steps do not
++ * run), soc/mediatek/mtk-scpsys.c scpsys_md_power_off / _on, hif/ccci_hif_ccif.c (ccif_start ->
++ * ccci_reset_ccif_hw: INFRA_AO 0x150 / 0x154 bit 8, SRAM cleared, bootup trace pattern 0x7274626e + MDSS_DBG;
++ * md_ccif_isr: read RCHNUM, ACK the low 16 bits; D2H_SRAM = channel 15), eccci/ccci_modem.c (ccci_md_clear_smem,
++ * SMF_NCLR_FIRST regions kept). Region offsets from Android's own boot log of this phone.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
+ #include <machine/machine_routines.h>
++#include <kern/clock.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_log_kick(void);
+@@ -39,8 +57,28 @@ extern void sweet_log_kick(void);
+ #define MD_SIP_CCCI        0xc2000505ull    /* MTK_SIP_KERNEL_CCCI_CONTROL */
+ #define MD_POWER_CONFIG    6ull
+ #define MD_BOOT_STATUS     4ull
++#define MD_FLIGHT_MODE_SET 7ull
++#define MD_KERNEL_BOOT_UP  0ull
++#define MD_CHECK_FLAG      2ull
++#define MD_CHECK_DONE      3ull
++#define MD_TOPCKGEN_PA     0x10000000u      /* "ccci-topckgen" syscon: md1_clk_mod at +0 (bits 8, 9 = MD clock off) */
++#define MD_SEQ_PA          0x1c803000u      /* gen98 MD sequencer (AOC): 0x204 enable, 0x208 mux, 0x310 state */
++#define MD_CCIF_AP_PA      0x10209000u
++#define MD_CCIF_MD_PA      0x1020a000u
++#define MD_SMEM_NC_SIZE    0x120000u
++#define MD_SMEM_C_CLR_PA   0x88180000u      /* NVRAM cache, CCB, DHL/MDM raw: cleared at first boot */
++#define MD_SMEM_C_CLR_SIZE 0x4180000u       /* to 0x8c300000 (USIP, not cleared) */
++/* SPM MD1_PWR_CON bits (mtk-scpsys.c) */
++#define PWR_RST_B          (1u << 0)
++#define PWR_ON             (1u << 2)
++/* CCIF (ccif_hif_reg.h) */
++#define APCCIF_RCHNUM      0x10u
++#define APCCIF_ACK         0x14u
++#define APCCIF_CHDATA      0x100u
++#define CCIF_SRAM_SIZE     0x200u
+ 
+ static vm_offset_t md_spm, md_ifr, md_tag, md_smc, md_smnc;
++static vm_offset_t md_ckg, md_seq, md_ccif_ap, md_ccif_md, md_nc, md_cclr;
+ 
+ static uint32_t
+ md_rd(vm_offset_t base, uint32_t off)
+@@ -50,6 +88,13 @@ md_rd(vm_offset_t base, uint32_t off)
+ 	return v;
+ }
+ 
++static void
++md_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
+ static int
+ md_map(void)
+ {
+@@ -175,6 +220,25 @@ md_tags(void)
+ 	}
+ }
+ 
++/* ATF's CCCI service: x0 MTK_SIP_KERNEL_CCCI_CONTROL, x1 request, x2 sub-request; res = a0..a3 */
++static void
++md_sip(uint64_t req, uint64_t sub, uint64_t res[4])
++{
++	register uint64_t x0 __asm__("x0") = MD_SIP_CCCI;
++	register uint64_t x1 __asm__("x1") = req;
++	register uint64_t x2 __asm__("x2") = sub;
++	register uint64_t x3 __asm__("x3") = 0;
++	register uint64_t x4 __asm__("x4") = 0;
++	register uint64_t x5 __asm__("x5") = 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	register uint64_t x7 __asm__("x7") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : "r"(x4), "r"(x5), "r"(x6), "r"(x7) : "memory");
++	res[0] = x0;
++	res[1] = x1;
++	res[2] = x2;
++	res[3] = x3;
++}
++
+ static void
+ md_smc_status(void)
+ {
+@@ -191,18 +255,301 @@ md_smc_status(void)
+ 	    (unsigned long long)x1, (unsigned long long)x2, (unsigned long long)x3);
+ }
+ 
++
++/* ------------------------------------------------------------------------------------------------ 0337: start */
++
++static int
++md_map2(void)
++{
++	if (md_ckg == 0) {
++		md_ckg = ml_io_map(MD_TOPCKGEN_PA, 0x1000);
++	}
++	if (md_seq == 0) {
++		md_seq = ml_io_map(MD_SEQ_PA, 0x1000);
++	}
++	if (md_ccif_ap == 0) {
++		md_ccif_ap = ml_io_map(MD_CCIF_AP_PA, 0x1000);
++	}
++	if (md_ccif_md == 0) {
++		md_ccif_md = ml_io_map(MD_CCIF_MD_PA, 0x1000);
++	}
++	if (md_nc == 0) {
++		md_nc = ml_io_map(MD_SMEM_NC_PA, MD_SMEM_NC_SIZE);
++	}
++	if (md_cclr == 0) {
++		md_cclr = ml_io_map(MD_SMEM_C_CLR_PA, MD_SMEM_C_CLR_SIZE);
++	}
++	if (!md_ckg || !md_seq || !md_ccif_ap || !md_ccif_md || !md_nc || !md_cclr) {
++		printf("SWEET MD: ml_io_map failed (topckgen %#lx, seq %#lx, ccif %#lx/%#lx, smem %#lx/%#lx)\n",
++		    (unsigned long)md_ckg, (unsigned long)md_seq, (unsigned long)md_ccif_ap, (unsigned long)md_ccif_md,
++		    (unsigned long)md_nc, (unsigned long)md_cclr);
++		return ENXIO;
++	}
++	return 0;
++}
++
++/* poll base + off until (v & mask) == want, in 10 us steps up to us microseconds; 0 or ETIMEDOUT */
++static int
++md_poll(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, uint32_t us, uint32_t *last)
++{
++	uint32_t v = 0;
++	for (uint32_t t = 0; t <= us; t += 10) {
++		v = md_rd(base, off);
++		if ((v & mask) == want) {
++			if (last) {
++				*last = v;
++			}
++			return 0;
++		}
++		delay(10);
++	}
++	if (last) {
++		*last = v;
++	}
++	return ETIMEDOUT;
++}
++
++/* zero n bytes of device-mapped memory (aligned 8-byte stores: no DC ZVA on Device memory) */
++static void
++md_zero(vm_offset_t base, uint32_t off, uint32_t n)
++{
++	volatile uint64_t *p = (volatile uint64_t *)(base + off);
++	for (uint32_t i = 0; i < n / 8; i++) {
++		p[i] = 0;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* bus protection of the MD domain (mtk-scpsys-mt6895.c, BUS_PROT_IGN: the clear has no ack to wait for) */
++static const struct {
++	uint32_t set, clr, sta, mask;
++	const char *name;
++} md_bp[3] = {
++	{0xc54, 0xc58, 0xc5c, 1u << 9, "infra1"},
++	{0xc44, 0xc48, 0xc4c, 1u << 28, "infra0"},
++	{0xc64, 0xc68, 0xc6c, (1u << 17) | (1u << 16), "emi0"},
++};
++
++/* md_cd_power_off (gen 6298, power_flow_config 4) with scpsys_md_power_off for the MTCMOS */
++static int
++md_power_off(void)
++{
++	uint32_t v = 0;
++	uint64_t r[4];
++	/* revert the sequencer to AOC1.0 (REVERT_SEQUENCER_BIT) */
++	md_wr(md_seq, 0x204, 0);
++	if (md_poll(md_seq, 0x310, 0xffffffffu, 0x1010001u, 1000000, &v)) {
++		printf("SWEET MD: power off: sequencer did not stop (0x310 %#x, 0x200 %#x 0x204 %#x 0x208 %#x), stop\n", v,
++		    md_rd(md_seq, 0x200), md_rd(md_seq, 0x204), md_rd(md_seq, 0x208));
++		return EIO;
++	}
++	md_wr(md_seq, 0x208, 0x5000d);
++	/* MTCMOS off: bus protection on, PWR_ON off, wait for the status, isolation, reset */
++	for (int i = 0; i < 3; i++) {
++		md_wr(md_ifr, md_bp[i].set, md_bp[i].mask);
++		if (md_poll(md_ifr, md_bp[i].sta, md_bp[i].mask, md_bp[i].mask, 1000000, &v)) {
++			printf("SWEET MD: power off: bus protection %s not acknowledged (sta %#x), undone, stop\n", md_bp[i].name, v);
++			for (int k = i; k >= 0; k--) {
++				md_wr(md_ifr, md_bp[k].clr, md_bp[k].mask);
++			}
++			return EIO;
++		}
++	}
++	uint32_t con = md_rd(md_spm, 0xe00);
++	md_wr(md_spm, 0xe00, con & ~PWR_ON);
++	if (md_poll(md_spm, 0xf34, 1, 0, 1000000, &v)) {
++		printf("SWEET MD: power off: PWR_STATUS bit 0 stays set (%#x), stop\n", v);
++		return EIO;
++	}
++	md_wr(md_spm, 0xf2c, md_rd(md_spm, 0xf2c) | 3u);
++	md_wr(md_spm, 0xe00, (con & ~PWR_ON) & ~PWR_RST_B);
++	md_sip(MD_FLIGHT_MODE_SET, 1, r);
++	printf("SWEET MD: power off: flight mode on (%#llx %#llx %#llx %#llx)\n", (unsigned long long)r[0],
++	    (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3]);
++	md_wr(md_ckg, 0, md_rd(md_ckg, 0) | 0x300u);
++	printf("SWEET MD: power off done: MD1_PWR_CON %#x, PWR_STATUS %#x/%#x, iso %#x, md1_clk_mod %#x\n", md_rd(md_spm, 0xe00),
++	    md_rd(md_spm, 0xf34), md_rd(md_spm, 0xf38), md_rd(md_spm, 0xf2c), md_rd(md_ckg, 0));
++	return 0;
++}
++
++/* md_cd_power_on, first boot (PMIC left as LK set it; srcclkena / srclken_o1 / sequencer steps bypassed as on Android) */
++static int
++md_power_on(void)
++{
++	uint32_t v = 0;
++	uint64_t r[4];
++	md_wr(md_ckg, 0, md_rd(md_ckg, 0) & ~0x300u);
++	md_sip(MD_FLIGHT_MODE_SET, 0, r);
++	printf("SWEET MD: power on: md1_clk_mod %#x, flight mode off (%#llx %#llx %#llx %#llx)\n", md_rd(md_ckg, 0),
++	    (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3]);
++	/* scpsys_md_power_on: isolation down, RST_B before PWR_ON, wait, bus protection off (reverse order) */
++	md_wr(md_spm, 0xf2c, md_rd(md_spm, 0xf2c) & ~3u);
++	uint32_t con = md_rd(md_spm, 0xe00) | PWR_RST_B;
++	md_wr(md_spm, 0xe00, con);
++	md_wr(md_spm, 0xe00, con | PWR_ON);
++	if (md_poll(md_spm, 0xf34, 1, 1, 1000000, &v)) {
++		printf("SWEET MD: power on: PWR_STATUS bit 0 stays clear (%#x, MD1_PWR_CON %#x), stop\n", v, md_rd(md_spm, 0xe00));
++		return EIO;
++	}
++	for (int i = 2; i >= 0; i--) {
++		md_wr(md_ifr, md_bp[i].clr, md_bp[i].mask);
++	}
++	printf("SWEET MD: power on done: MD1_PWR_CON %#x, PWR_STATUS %#x/%#x, iso %#x, bus protection sta %#x %#x %#x\n",
++	    md_rd(md_spm, 0xe00), md_rd(md_spm, 0xf34), md_rd(md_spm, 0xf38), md_rd(md_spm, 0xf2c), md_rd(md_ifr, 0xc5c),
++	    md_rd(md_ifr, 0xc4c), md_rd(md_ifr, 0xc6c));
++	return 0;
++}
++
++/* ccci_reset_ccif_hw (AP_MD1_CCIF: INFRA_AO 0x150/0x154 bit 8) and the SRAM bootup-trace pointer to MDSS_DBG */
++static void
++md_ccif_reset(void)
++{
++	md_wr(md_ifr, 0x150, 1u << 8);
++	md_wr(md_ifr, 0x154, 1u << 8);
++	for (uint32_t i = 0; i < CCIF_SRAM_SIZE; i += 4) {
++		md_wr(md_ccif_ap, APCCIF_CHDATA + i, 0);
++		md_wr(md_ccif_md, APCCIF_CHDATA + i, 0);
++	}
++	md_wr(md_ccif_ap, APCCIF_CHDATA + CCIF_SRAM_SIZE - 12, 0x7274626eu);
++	md_wr(md_ccif_ap, APCCIF_CHDATA + CCIF_SRAM_SIZE - 8, 0x40010800u);   /* MDSS_DBG, MD view */
++	md_wr(md_ccif_ap, APCCIF_CHDATA + CCIF_SRAM_SIZE - 4, 0x6000u);
++	printf("SWEET MD: CCIF reset: RCHNUM %#x, SRAM cleared, bootup trace -> 0x40010800 + 0x6000\n",
++	    md_rd(md_ccif_ap, APCCIF_RCHNUM));
++}
++
++/* ccci_md_clear_smem(first_boot): every region without SMF_NCLR_FIRST (layout from Android's log) */
++static void
++md_smem_clear(void)
++{
++	md_zero(md_nc, 0, 0x28000);        /* wifi proxy, MDCCCI/MDSS dbg, reserved, runtime data, force assert, low power, DBM, CCISM_SCP */
++	md_zero(md_nc, 0x29000, 0x3000);   /* NETD, USB */
++	md_zero(md_nc, 0x10b800, 0x4800);  /* RESERVED */
++	md_zero(md_cclr, 0, MD_SMEM_C_CLR_SIZE);
++	printf("SWEET MD: shared memory cleared (non-cached 0x8e000000: 0x28000 + 0x3000 + 0x4800; cached 0x88180000 + %#x)\n",
++	    MD_SMEM_C_CLR_SIZE);
++}
++
++static void
++md_sram_log(const char *what)
++{
++	printf("SWEET MD: %s: dl_header %08x %08x %08x %08x, head %08x, features %08x %08x %08x %08x, tail %08x\n", what,
++	    md_rd(md_ccif_ap, APCCIF_CHDATA + 0), md_rd(md_ccif_ap, APCCIF_CHDATA + 4), md_rd(md_ccif_ap, APCCIF_CHDATA + 8),
++	    md_rd(md_ccif_ap, APCCIF_CHDATA + 12), md_rd(md_ccif_ap, APCCIF_CHDATA + 16), md_rd(md_ccif_ap, APCCIF_CHDATA + 20),
++	    md_rd(md_ccif_ap, APCCIF_CHDATA + 24), md_rd(md_ccif_ap, APCCIF_CHDATA + 28), md_rd(md_ccif_ap, APCCIF_CHDATA + 32),
++	    md_rd(md_ccif_ap, APCCIF_CHDATA + 0x14 + 64));
++}
++
++static int
++md_start_listen(void)
++{
++	uint64_t r[4];
++	uint32_t v = 0;
++	md_sip(MD_POWER_CONFIG, MD_CHECK_DONE, r);
++	for (int i = 0; i < 100 && r[0] != 0; i++) {
++		delay(20000);
++		md_sip(MD_POWER_CONFIG, MD_CHECK_DONE, r);
++	}
++	uint64_t brom = r[0];
++	printf("SWEET MD: BROM check: %s (%#llx)\n", brom == 0 ? "PASS" : "FAILED", (unsigned long long)brom);
++	md_sip(MD_POWER_CONFIG, MD_CHECK_FLAG, r);
++	printf("SWEET MD: check flags %#llx %#llx %#llx %#llx\n", (unsigned long long)r[0], (unsigned long long)r[1],
++	    (unsigned long long)r[2], (unsigned long long)r[3]);
++	md_smc_status();
++	sweet_log_kick();
++	md_ccif_reset();
++	int error = md_power_off();
++	sweet_log_kick();
++	if (error) {
++		return error;
++	}
++	if (brom != 0) {
++		/* md_start_platform returns the BROM status after the power off, and md_cd_start stops there */
++		printf("SWEET MD: BROM check failed: modem left powered off, stop\n");
++		return EIO;
++	}
++	md_smem_clear();
++	error = md_power_on();
++	sweet_log_kick();
++	if (error) {
++		return error;
++	}
++	md_sip(MD_POWER_CONFIG, MD_KERNEL_BOOT_UP, r);
++	printf("SWEET MD: let MD go: ret %#llx, boot status %#llx %#llx, boot slave %#llx\n", (unsigned long long)r[0],
++	    (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3]);
++	sweet_log_kick();
++	/* listen: 3 s of the CCIF receive channels (5 ms), ATF's boot status (100 ms) */
++	uint64_t s1 = ~0ull, s2 = ~0ull, hs1_at = 0;
++	uint32_t last = ~0u;
++	for (uint32_t t = 0; t <= 3000; t += 5) {
++		v = md_rd(md_ccif_ap, APCCIF_RCHNUM);
++		if (v != last) {
++			printf("SWEET MD: %u ms: CCIF RCHNUM %#x\n", t, v);
++			last = v;
++		}
++		if (v & (1u << 15)) {
++			md_sram_log("HS1 (D2H_SRAM)");
++			md_wr(md_ccif_ap, APCCIF_ACK, v & 0xffffu);
++			if (hs1_at == 0) {
++				hs1_at = t + 1;
++			}
++		} else if (v) {
++			md_wr(md_ccif_ap, APCCIF_ACK, v & 0xffffu);
++		}
++		if (t % 100 == 0) {
++			md_sip(MD_POWER_CONFIG, MD_BOOT_STATUS, r);
++			if (r[1] != s1 || r[2] != s2) {
++				printf("SWEET MD: %u ms: boot status %#llx %#llx (ret %#llx)\n", t, (unsigned long long)r[1],
++				    (unsigned long long)r[2], (unsigned long long)r[0]);
++				s1 = r[1];
++				s2 = r[2];
++			}
++			sweet_log_kick();
++		}
++		if (hs1_at && t > hs1_at + 500) {
++			break;
++		}
++		delay(5000);
++	}
++	printf("SWEET MD: listen done: %s; MD1_PWR_CON %#x, PWR_STATUS %#x, RCHNUM %#x\n",
++	    hs1_at ? "HS1 received" : "no HS1 in 3 s", md_rd(md_spm, 0xe00), md_rd(md_spm, 0xf34),
++	    md_rd(md_ccif_ap, APCCIF_RCHNUM));
++	md_sram_log("SRAM now");
++	/* the last 72 bytes of the SRAM: 60 bytes of the modem's boot-up trace, then the pattern, MDSS_DBG and size */
++	md_hex("CCIF SRAM boot trace", md_ccif_ap, APCCIF_CHDATA + CCIF_SRAM_SIZE - 72, 36);
++	md_hex("CCIF SRAM boot trace", md_ccif_ap, APCCIF_CHDATA + CCIF_SRAM_SIZE - 36, 36);
++	md_hex("MD-side CCIF SRAM", md_ccif_md, APCCIF_CHDATA, 64);
++	printf("SWEET MD: CCIF AP con %#x busy %#x start %#x tchnum %#x; MD side con %#x busy %#x rchnum %#x tchnum %#x\n",
++	    md_rd(md_ccif_ap, 0), md_rd(md_ccif_ap, 4), md_rd(md_ccif_ap, 8), md_rd(md_ccif_ap, 0xc), md_rd(md_ccif_md, 0),
++	    md_rd(md_ccif_md, 4), md_rd(md_ccif_md, APCCIF_RCHNUM), md_rd(md_ccif_md, 0xc));
++	sweet_log_kick();
++	return 0;
++}
++
+ int wp210_md(uint32_t n);
+ int
+ wp210_md(uint32_t n)
+ {
+-	if (n < 1 || n > 2) {
+-		printf("SWEET MD: \"md %u\": use md 1 (look) or md 2 (look + ATF boot status)\n", n);
++	if (n != 1 && n != 2 && n != 3 && n != 9) {
++		printf("SWEET MD: \"md %u\": md 1 look, md 2 + ATF boot status, md 3 start and listen, md 9 power off\n", n);
+ 		return EINVAL;
+ 	}
+ 	int error = md_map();
+ 	if (error) {
+ 		return error;
+ 	}
++	if (n == 3 || n == 9) {
++		error = md_map2();
++		if (error) {
++			return error;
++		}
++		printf("SWEET MD: md %u: SPM config %#x, MD1_PWR_CON %#x, PWR_STATUS %#x/%#x, md1_clk_mod %#x, sequencer 0x200 %#x"
++		    " 0x204 %#x 0x208 %#x 0x310 %#x\n", n, md_rd(md_spm, 0), md_rd(md_spm, 0xe00), md_rd(md_spm, 0xf34),
++		    md_rd(md_spm, 0xf38), md_rd(md_ckg, 0), md_rd(md_seq, 0x200), md_rd(md_seq, 0x204), md_rd(md_seq, 0x208),
++		    md_rd(md_seq, 0x310));
++		error = n == 9 ? md_power_off() : md_start_listen();
++		sweet_log_kick();
++		return error;
++	}
+ 	uint32_t con = md_rd(md_spm, 0xe00), st = md_rd(md_spm, 0xf34), st2 = md_rd(md_spm, 0xf38);
+ 	printf("SWEET MD: power: MD1_PWR_CON %#x (acks %u/%u), PWR_STATUS %#x / %#x (MD bit %u/%u), ext buck iso %#x\n", con,
+ 	    (con >> 30) & 1, (con >> 31) & 1, st, st2, st & 1, st2 & 1, md_rd(md_spm, 0xf2c));
+-- 
+2.43.0
+
