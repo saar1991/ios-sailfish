@@ -1,0 +1,111 @@
+From 3099e06e66b1e43cfe0122ce6a4d10592008cb22 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 21:54:11 +0200
+Subject: [PATCH] wp210: modem start (0337 fix): clear the shared memory
+ through 1 MB windows that are unmapped again
+
+0337 mapped the 65 MB cached clear range (0x88180000 + 0x4180000) with ml_io_map, which takes its space from
+the 8 MB io_submap for good: kmem_alloc(..., 0x4180000, ...) failed with KERN_NO_SPACE and panicked (KMA_NOFAIL)
+before "md 3" touched anything. Now md_clear_phys maps page-aligned windows of at most 1 MB with
+ml_io_map_unmappable (kernel_map, device memory), zeroes them and unmaps them with ml_io_unmap; the non-cached
+regions use the same helper, so "md 3" keeps only its four register pages mapped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/wp210_md.c | 47 ++++++++++++++++++++++++++++++----------------
+ 1 file changed, 31 insertions(+), 16 deletions(-)
+
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index f5369eb..1e57a16 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -46,6 +46,13 @@
+ #include <kern/clock.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++/* 0338: the shared memory clear maps 1 MB windows from kernel_map and unmaps them again: ml_io_map takes its space
++ * from the 8 MB io_submap for good (the 65 MB map of 0337 panicked there: kmem_alloc ... failed with 3) */
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
++#define MD_WIMG_IO         0x7u             /* VM_WIMG_IO: coherent, not cacheable, guarded (osfmk/arm/memory_types.h) */
++#define MD_PAGE            0x4000u
++#define MD_CLEAR_WINDOW    0x100000u
+ extern void sweet_log_kick(void);
+ 
+ #define MD_SPM_PA          0x1c001000u
+@@ -65,7 +72,6 @@ extern void sweet_log_kick(void);
+ #define MD_SEQ_PA          0x1c803000u      /* gen98 MD sequencer (AOC): 0x204 enable, 0x208 mux, 0x310 state */
+ #define MD_CCIF_AP_PA      0x10209000u
+ #define MD_CCIF_MD_PA      0x1020a000u
+-#define MD_SMEM_NC_SIZE    0x120000u
+ #define MD_SMEM_C_CLR_PA   0x88180000u      /* NVRAM cache, CCB, DHL/MDM raw: cleared at first boot */
+ #define MD_SMEM_C_CLR_SIZE 0x4180000u       /* to 0x8c300000 (USIP, not cleared) */
+ /* SPM MD1_PWR_CON bits (mtk-scpsys.c) */
+@@ -78,7 +84,7 @@ extern void sweet_log_kick(void);
+ #define CCIF_SRAM_SIZE     0x200u
+ 
+ static vm_offset_t md_spm, md_ifr, md_tag, md_smc, md_smnc;
+-static vm_offset_t md_ckg, md_seq, md_ccif_ap, md_ccif_md, md_nc, md_cclr;
++static vm_offset_t md_ckg, md_seq, md_ccif_ap, md_ccif_md;
+ 
+ static uint32_t
+ md_rd(vm_offset_t base, uint32_t off)
+@@ -273,16 +279,9 @@ md_map2(void)
+ 	if (md_ccif_md == 0) {
+ 		md_ccif_md = ml_io_map(MD_CCIF_MD_PA, 0x1000);
+ 	}
+-	if (md_nc == 0) {
+-		md_nc = ml_io_map(MD_SMEM_NC_PA, MD_SMEM_NC_SIZE);
+-	}
+-	if (md_cclr == 0) {
+-		md_cclr = ml_io_map(MD_SMEM_C_CLR_PA, MD_SMEM_C_CLR_SIZE);
+-	}
+-	if (!md_ckg || !md_seq || !md_ccif_ap || !md_ccif_md || !md_nc || !md_cclr) {
+-		printf("SWEET MD: ml_io_map failed (topckgen %#lx, seq %#lx, ccif %#lx/%#lx, smem %#lx/%#lx)\n",
+-		    (unsigned long)md_ckg, (unsigned long)md_seq, (unsigned long)md_ccif_ap, (unsigned long)md_ccif_md,
+-		    (unsigned long)md_nc, (unsigned long)md_cclr);
++	if (!md_ckg || !md_seq || !md_ccif_ap || !md_ccif_md) {
++		printf("SWEET MD: ml_io_map failed (topckgen %#lx, seq %#lx, ccif %#lx/%#lx)\n", (unsigned long)md_ckg,
++		    (unsigned long)md_seq, (unsigned long)md_ccif_ap, (unsigned long)md_ccif_md);
+ 		return ENXIO;
+ 	}
+ 	return 0;
+@@ -417,14 +416,30 @@ md_ccif_reset(void)
+ 	    md_rd(md_ccif_ap, APCCIF_RCHNUM));
+ }
+ 
++/* zero physical [pa, pa + n) through temporary 1 MB device windows (n and pa multiples of 8) */
++static void
++md_clear_phys(uint32_t pa, uint32_t n)
++{
++	uint32_t end = pa + n;
++	while (pa < end) {
++		uint32_t base = pa & ~(MD_PAGE - 1);
++		uint32_t len = MIN(end - base, MD_CLEAR_WINDOW);
++		uint32_t maplen = (len + MD_PAGE - 1) & ~(MD_PAGE - 1);
++		vm_offset_t va = ml_io_map_unmappable(base, maplen, MD_WIMG_IO);
++		md_zero(va, pa - base, base + len - pa);
++		ml_io_unmap(va, maplen);
++		pa = base + len;
++	}
++}
++
+ /* ccci_md_clear_smem(first_boot): every region without SMF_NCLR_FIRST (layout from Android's log) */
+ static void
+ md_smem_clear(void)
+ {
+-	md_zero(md_nc, 0, 0x28000);        /* wifi proxy, MDCCCI/MDSS dbg, reserved, runtime data, force assert, low power, DBM, CCISM_SCP */
+-	md_zero(md_nc, 0x29000, 0x3000);   /* NETD, USB */
+-	md_zero(md_nc, 0x10b800, 0x4800);  /* RESERVED */
+-	md_zero(md_cclr, 0, MD_SMEM_C_CLR_SIZE);
++	md_clear_phys(MD_SMEM_NC_PA, 0x28000);             /* wifi proxy, MDCCCI/MDSS dbg, reserved, runtime data, force assert, low power, DBM, CCISM_SCP */
++	md_clear_phys(MD_SMEM_NC_PA + 0x29000, 0x3000);    /* NETD, USB */
++	md_clear_phys(MD_SMEM_NC_PA + 0x10b800, 0x4800);   /* RESERVED */
++	md_clear_phys(MD_SMEM_C_CLR_PA, MD_SMEM_C_CLR_SIZE);
+ 	printf("SWEET MD: shared memory cleared (non-cached 0x8e000000: 0x28000 + 0x3000 + 0x4800; cached 0x88180000 + %#x)\n",
+ 	    MD_SMEM_C_CLR_SIZE);
+ }
+-- 
+2.43.0
+
