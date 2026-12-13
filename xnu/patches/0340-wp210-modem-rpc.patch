@@ -1,0 +1,527 @@
+From 6610adfb768a2e3693b0c4b3855b5e1ceba58c21 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 22:47:03 +0200
+Subject: [PATCH] wp210: cellular step 2b part 2a, "md 5": answer the modem's
+ RPC requests (DRDI from md1img_a, GPIO, EINT, DTSI)
+
+0339's md 4 showed the modem's first request 2 ms after the HS1 answer: RPC 0x4014 AMMS_DRDI_CONTROL, init,
+version 3, 9 sets. md 5 answers it and the other early RPCs the way Android does:
+- AMMS DRDI init / copy: the md1drdi section of md1img_a (MTK image headers 0x58881688 + size + name, 16-byte
+  aligned), read through the new read-only sweet_ufs_part_pread(), copied set by set into MD_DRDI (0x8e110000,
+  64 KiB); answer {status, seq, version or more-flag} as Plinius' ccci-server.py documents for MT6878;
+- GET_GPIO_NUM and GET_EINT_ATTR from this phone's device tree (gpio_usage_mapping MD view numbers 42-49 and
+  10; MD1_SIM1/2_HOT_PLUG_EINT number, debounce 10 ms, polarity, sensitivity, socket, dedicated, source pin);
+- DTSI_QUERY (md_attr_node values 0x0f0f0f0f, not set), LHIF_MAPPING (accepted), TRNG (read_random).
+Replies: rpc_msg_handler's format (op | 0xffff0000, params {len, data, pad}), channel CCCI_RPC_TX with a
+per-channel sequence and the assert bit until HS2, written into ring q1's tx half and kicked with CCIF
+channel 1. Unknown RPCs and all file requests (CCCI_FS) are logged with their payload, not answered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/sweet_ufs.c |  52 ++++++-
+ bsd/dev/wp210_md.c  | 359 +++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 386 insertions(+), 25 deletions(-)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index a50b807..bac575c 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1633,6 +1633,55 @@ ufs_gpt_lookup(const char *want, uint64_t *first_out, uint64_t *n_out)
+ 	return ENOENT;
+ }
+ 
++/*
++ * 0340: read-only byte reads of a GPT partition on this LUN, for the modem driver (wp210_md.c reads the
++ * md1drdi section of md1img_a for the modem's AMMS DRDI request). Takes the UFS lock; never writes.
++ */
++int sweet_ufs_part_pread(const char *name, uint64_t off, void *dst, uint32_t len);
++int
++sweet_ufs_part_pread(const char *name, uint64_t off, void *dst, uint32_t len)
++{
++	static char pr_name[40];
++	static uint64_t pr_first, pr_n;
++	uint8_t *out = dst;
++	int error = 0;
++	if (!su.ready) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (strcmp(pr_name, name) != 0) {
++		pr_name[0] = 0;
++		error = ufs_gpt_lookup(name, &pr_first, &pr_n);
++		if (error == 0) {
++			strlcpy(pr_name, name, sizeof(pr_name));
++		}
++	}
++	if (error == 0 && (off > pr_n * UFS_BLOCK || len > pr_n * UFS_BLOCK - off)) {
++		error = ERANGE;
++	}
++	while (error == 0 && len) {
++		uint32_t in = (uint32_t)(off % UFS_BLOCK);
++		uint32_t nb = (in + len + UFS_BLOCK - 1) / UFS_BLOCK;
++		if (nb > BOUNCE_SIZE / UFS_BLOCK) {
++			nb = BOUNCE_SIZE / UFS_BLOCK;
++		}
++		error = ufs_read_blocks(pr_first + off / UFS_BLOCK, nb);
++		if (error) {
++			break;
++		}
++		uint32_t take = nb * UFS_BLOCK - in;
++		if (take > len) {
++			take = len;
++		}
++		memcpy(out, (const uint8_t *)(su.dma + DMA_BOUNCE) + in, take);
++		out += take;
++		off += take;
++		len -= take;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
+ /*
+  * 0276: A/B slot bookkeeping in misc, as Android's boot_control HAL does it
+  * (bootable/recovery/boot_control/libboot_control.cpp; the WP210's
+@@ -2020,7 +2069,8 @@ sweet_ctl_write(struct uio *uio)
+ 	if (wl == 2 && strncmp(p, "md", 2) == 0) {
+ 		/* "md N" (0336): cellular step 1 (wp210_md.c), read only: 1 power domain, clocks, LK's CCCI tags,
+ 		 * shared memory; 2 + ATF's MD boot status. 0337: 3 start the modem and listen 3 s, 9 power it off.
+-		 * 0339: 4 start, answer HS1 with the runtime data, log the modem's ring packets for 5 s */
++		 * 0339: 4 start, answer HS1 with the runtime data, log the modem's ring packets for 5 s.
++		 * 0340: 5 = 4 + RPC answers (DRDI from md1img_a, GPIO, EINT, DTSI), 10 s */
+ 		return wp210_md(arg);
+ 	}
+ 	if (wl == 5 && strncmp(p, "capid", 5) == 0) {
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index 0ee9004..f70e5ff 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -19,6 +19,11 @@
+  *         (0x8e0ed400) as ccif_late_init does. md 4 then listens 5 s: every packet the modem puts in a ring
+  *         (ccci_header + payload, hex and text) is logged and consumed, never answered (the file service is
+  *         part 2), plus the exception channels and the MD's runtime data. One md 3 / md 4 per boot.
++ *   md 5  (0340, step 2b part 2a) md 4, and the modem's RPC requests are answered as Android does: AMMS
++ *         DRDI init / copy (md1img_a's md1drdi section, read here from the UFS, into MD_DRDI 0x8e110000), GPIO
++ *         numbers and SIM hot-plug EINT attributes (this phone's device tree), DTSI query (not set), LHIF
++ *         mapping, TRNG; replies go into the RPC ring (q1) with CCCI_RPC_TX and a per-channel sequence. File
++ *         requests (CCCI_FS) are logged, not answered yet. Listens 10 s.
+  *   md 9  power off only (the same sequence as in md 3; 9, not 0, so a bare "md" does nothing)
+  *
+  * md 1 and md 2 power, clock or reset nothing. No level reads a modem-side register or modem-private memory (a read
+@@ -667,6 +672,307 @@ md_ptext(const uint8_t *b, uint32_t n)
+ 	}
+ }
+ 
++/* ------------------------------------------------------------------------------------------- 0340: RPC */
++
++#define CCCI_CONTROL_RX    0u
++#define CCCI_FS_RX         14u
++#define CCCI_RPC_RX        32u
++#define CCCI_RPC_TX        33u
++#define MD_PKT_MAX         4096u
++#define MD_DRDI_OFF        0x110000u        /* MD_DRDI (AMMS DRDI copy target), 64 KiB */
++#define MD_DRDI_SIZE       0x10000u
++#define MD_IMG_MAGIC       0x58881688u      /* MTK image header (0x200 bytes): magic, size, name[32] */
++
++extern int sweet_ufs_part_pread(const char *name, uint64_t off, void *dst, uint32_t len);
++
++static uint8_t md_pkt[MD_PKT_MAX], md_tx[MD_PKT_MAX];
++static uint16_t md_tx_seq[128];
++static int md_hs2;                       /* HS2 seen: no assert bit on RPC / FS replies any more */
++static int md_answer_level;              /* 0 listen (md 3), 1 runtime data (md 4), 2 + RPC answers (md 5) */
++
++static uint32_t
++md_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static void
++md_put32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)(v >> 16);
++	p[3] = (uint8_t)(v >> 24);
++}
++
++/* ccci_ringbuf_write into ring q's tx half, then md_ccif_send (H2D_RINGQ0 + q) */
++static int
++md_ring_send(uint32_t q, const uint8_t *pkt, uint32_t plen, uint32_t t)
++{
++	uint32_t r = md_ring[q];
++	uint32_t rxlen = md_rd(md_ncw, r + 8), rd = md_rd(md_ncw, r + 12), wr = md_rd(md_ncw, r + 16);
++	uint32_t len = md_rd(md_ncw, r + 20), buf = r + 24 + rxlen;
++	uint32_t tot = (8 + plen + 8 + 7) & ~7u;
++	uint32_t room = rd == wr ? len - 1 : rd < wr ? len - wr - 1 + rd : rd - wr - 1;
++	if (len == 0 || tot >= room || wr >= len) {
++		printf("SWEET MD: %u ms: q%u tx full or bad (read %#x write %#x length %#x, need %#x)\n", t, q, rd, wr, len, tot);
++		return ENOSPC;
++	}
++#define MD_TW(o, v) md_wr(md_ncw, buf + ((wr + (o)) % len), (v))
++	MD_TW(0, 0xaabbaabbu);
++	MD_TW(4, plen);
++	for (uint32_t i = 0; i < tot - 16; i += 4) {
++		uint32_t w = 0;
++		for (uint32_t k = 0; k < 4; k++) {
++			w |= (uint32_t)(i + k < plen ? pkt[i + k] : 0) << (8 * k);
++		}
++		MD_TW(8 + i, w);
++	}
++	MD_TW(tot - 8, 0xccddeeffu);
++	MD_TW(tot - 4, 0xccddeeffu);
++#undef MD_TW
++	md_wr(md_ncw, r + 16, (wr + tot) % len);
++	uint32_t busy = md_rd(md_ccif_ap, APCCIF_BUSY);
++	if (busy & (1u << q)) {
++		printf("SWEET MD: %u ms: q%u: CCIF channel busy, packet left in the ring\n", t, q);
++	} else {
++		md_wr(md_ccif_ap, APCCIF_BUSY, 1u << q);
++		md_wr(md_ccif_ap, APCCIF_TCHNUM, q);
++	}
++	return 0;
++}
++
++/* RPC reply (rpc_msg_handler): same header with channel CCCI_RPC_TX, op | 0xffff0000, params {len, data, pad 4} */
++static void
++md_rpc_reply(uint32_t q, uint32_t t, uint32_t op, uint32_t nparams, const uint32_t *lens, const uint8_t *const *bufs)
++{
++	uint32_t o = 24;
++	for (uint32_t i = 0; i < nparams; i++) {
++		md_put32(md_tx + o, lens[i]);
++		memcpy(md_tx + o + 4, bufs[i], lens[i]);
++		for (uint32_t k = lens[i]; k & 3u; k++) {
++			md_tx[o + 4 + k] = 0;
++		}
++		o += 4 + ((lens[i] + 3) & ~3u);
++	}
++	uint32_t seq = md_tx_seq[CCCI_RPC_TX]++ & 0x7fffu;
++	md_put32(md_tx + 0, md_le32(md_pkt + 0));
++	md_put32(md_tx + 4, o);
++	md_put32(md_tx + 8, CCCI_RPC_TX | seq << 16 | (md_hs2 ? 0u : 1u << 31));
++	md_put32(md_tx + 12, md_le32(md_pkt + 12));
++	md_put32(md_tx + 16, op | 0xffff0000u);
++	md_put32(md_tx + 20, nparams);
++	if (md_ring_send(q, md_tx, o, t) == 0) {
++		printf("SWEET MD: %u ms: q%u RPC reply %#x: %u params, %u bytes, seq %u\n", t, q, op | 0xffff0000u, nparams, o, seq);
++	}
++}
++
++/* AMMS DRDI control (0x4014): the RF parameter sets of this board from md1img_a's md1drdi section, copied
++ * into MD_DRDI. Request (0xbc bytes): cmd (1 init, 2 copy), seq, -, -, version / last, count, -, -, then
++ * init: count x {start, size}; copy: count x {src, dst, len}. Answer: i32 status, 8 bytes {status, seq, 0,
++ * 0, version or "more" 0xff, 0, flag, 0} (Plinius ccci-server.py, MT6878; ccci_rpcd on Android) */
++static int64_t md_drdi_off = -1;
++static uint32_t md_drdi_size, md_drdi_nsets;
++
++static void
++md_drdi_find(void)
++{
++	uint8_t h[0x200];
++	uint64_t off = 0;
++	md_drdi_off = -2;
++	for (int i = 0; i < 16; i++) {
++		int error = sweet_ufs_part_pread("md1img_a", off, h, sizeof(h));
++		if (error || md_le32(h) != MD_IMG_MAGIC) {
++			printf("SWEET MD: md1img_a: no image header at %#llx (error %d, magic %#x)%s\n", (unsigned long long)off,
++			    error, error ? 0 : md_le32(h), i ? "" : " (partition not readable?)");
++			return;
++		}
++		uint32_t size = md_le32(h + 4);
++		char name[33];
++		memcpy(name, h + 8, 32);
++		name[32] = 0;
++		printf("SWEET MD: md1img_a: image \"%s\" at %#llx, %#x bytes\n", name, (unsigned long long)off + 0x200, size);
++		if (strncmp(name, "md1drdi", 8) == 0) {
++			md_drdi_off = (int64_t)off + 0x200;
++			md_drdi_size = size;
++			return;
++		}
++		off = (off + 0x200 + size + 15) & ~15ull;
++	}
++}
++
++static void
++md_rpc_drdi(uint32_t q, uint32_t t, const uint8_t *req, uint32_t rlen)
++{
++	uint8_t out[8] = {0};
++	int32_t ret = 0;
++	if (md_drdi_off == -1) {
++		md_drdi_find();
++	}
++	out[1] = req[1];
++	if (rlen != 0xbc || md_drdi_off < 0) {
++		printf("SWEET MD: %u ms: DRDI: %s\n", t, rlen != 0xbc ? "request of an unknown size" : "no md1drdi image");
++		out[0] = 0xff;
++		ret = -1;
++	} else if (req[0] == 1) {                    /* init */
++		uint32_t n = req[5];
++		out[4] = 3;
++		if (req[4] != 3 || n >= 16) {
++			out[0] = out[6] = 0xff;
++			ret = -1;
++		} else {
++			for (uint32_t i = 0; i < n; i++) {
++				uint32_t st = md_le32(req + 8 + 8 * i), sz = md_le32(req + 12 + 8 * i);
++				if (st > md_drdi_size || sz > md_drdi_size - st) {
++					out[0] = 0xfe;
++					out[6] = 0xff;
++					ret = -1;
++				}
++			}
++		}
++		if (ret == 0) {
++			md_drdi_nsets = n;
++		}
++		printf("SWEET MD: %u ms: DRDI init: version %u, %u sets, md1drdi %#x bytes: %s\n", t, req[4], n, md_drdi_size,
++		    ret ? "refused" : "ok");
++	} else if (req[0] == 2) {                    /* copy */
++		uint32_t n = MIN(md_drdi_nsets, 15u), copied = 0;
++		static uint8_t chunk[0x1000];
++		for (uint32_t i = 0; i < n && ret == 0; i++) {
++			uint32_t src = md_le32(req + 8 + 12 * i), dst = md_le32(req + 12 + 12 * i), ln = md_le32(req + 16 + 12 * i);
++			if (ln == 0) {
++				continue;
++			}
++			if (ln > MD_DRDI_SIZE || src > md_drdi_size || ln > md_drdi_size - src || dst > MD_DRDI_SIZE ||
++			    ln > MD_DRDI_SIZE - dst || (dst & 3u)) {
++				printf("SWEET MD: %u ms: DRDI copy: set %u out of range (%#x -> %#x, %#x)\n", t, i, src, dst, ln);
++				out[0] = 0xff;
++				ret = -1;
++				break;
++			}
++			for (uint32_t k = 0; k < ln && ret == 0; k += sizeof(chunk)) {
++				uint32_t c = MIN(ln - k, (uint32_t)sizeof(chunk));
++				if (sweet_ufs_part_pread("md1img_a", (uint64_t)md_drdi_off + src + k, chunk, c)) {
++					out[0] = 0xff;
++					ret = -1;
++					break;
++				}
++				for (uint32_t b = 0; b < c; b += 4) {
++					uint32_t w = 0;
++					for (uint32_t z = 0; z < 4 && b + z < c; z++) {
++						w |= (uint32_t)chunk[b + z] << (8 * z);
++					}
++					md_wr(md_ncw, MD_DRDI_OFF + dst + k + b, w);
++				}
++			}
++			copied += ln;
++			printf("SWEET MD: %u ms: DRDI copy: set %u: md1drdi +%#x -> DRDI +%#x, %#x bytes\n", t, i, src, dst, ln);
++		}
++		out[4] = req[4] == 1 ? 0 : 0xff;
++		printf("SWEET MD: %u ms: DRDI copy: %u sets, %#x bytes%s: %s\n", t, n, copied, req[4] == 1 ? ", last" : "",
++		    ret ? "failed" : "ok");
++	} else {
++		printf("SWEET MD: %u ms: DRDI: unknown command %u\n", t, req[0]);
++		out[0] = 0xff;
++		ret = -1;
++	}
++	uint8_t rb[4];
++	md_put32(rb, (uint32_t)ret);
++	const uint32_t lens[2] = {4, 8};
++	const uint8_t *bufs[2] = {rb, out};
++	md_rpc_reply(q, t, 0x4014, 2, lens, bufs);
++}
++
++/* this phone's device tree: mediatek,gpio_usage_mapping (MD view number = cell 1) and the SIM hot-plug EINTs */
++static const struct {
++	const char *md, *dt;
++	int num;
++} md_gpios[] = {
++	{"GPIO_SIM1_HOT_PLUG", NULL, 42}, {"GPIO_SIM2_HOT_PLUG", NULL, 43}, {"GPIO_SIM2_SCLK", NULL, 44},
++	{"GPIO_SIM2_SRST", NULL, 45}, {"GPIO_SIM2_SIO", NULL, 46}, {"GPIO_SIM1_SIO", NULL, 47},
++	{"GPIO_SIM1_SRST", NULL, 48}, {"GPIO_SIM1_SCLK", NULL, 49},
++	{"GPIO_FDD_Band_Support_Detection_1", "GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN", 10},
++	{"GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN", NULL, 10},
++};
++/* number, debounce (ms), polarity, sensitivity, socket type, dedicated, source pin (get_eint_attr_val) */
++static const int32_t md_eint[2][7] = {{0, 10, 0, 0, 0, 0, 1}, {1, 10, 0, 0, 0, 0, 2}};
++
++static void
++md_rpc(uint32_t q, uint32_t t, uint32_t plen)
++{
++	uint32_t op = md_le32(md_pkt + 16), np = md_le32(md_pkt + 20), o = 24;
++	uint32_t lens[6] = {0};
++	const uint8_t *bufs[6] = {0};
++	for (uint32_t i = 0; i < np && i < 6; i++) {
++		if (o + 4 > plen) {
++			np = i;
++			break;
++		}
++		lens[i] = md_le32(md_pkt + o);
++		bufs[i] = md_pkt + o + 4;
++		if (lens[i] > plen - o - 4) {
++			np = i;
++			break;
++		}
++		o += 4 + ((lens[i] + 3) & ~3u);
++	}
++	char name[48] = {0};
++	if (np >= 1 && lens[0]) {
++		memcpy(name, bufs[0], MIN(lens[0], (uint32_t)sizeof(name) - 1));
++	}
++	printf("SWEET MD: %u ms: RPC request %#x, %u params (lengths %u %u %u)%s%s\n", t, op, np, lens[0], lens[1], lens[2],
++	    name[0] >= 0x20 ? ", name " : "", name[0] >= 0x20 ? name : "");
++	if (md_answer_level < 2) {
++		return;
++	}
++	uint8_t a[4], b[68];
++	const uint32_t l44[2] = {4, 4};
++	const uint8_t *ab[2] = {a, b};
++	if (op == 0x4014 && np >= 1) {
++		md_rpc_drdi(q, t, bufs[0], lens[0]);
++	} else if (op == 0x4002 && np >= 2) {           /* GET_GPIO_NUM: both params = MD view number, or -5 */
++		int32_t num = -5;
++		for (uint32_t i = 0; i < sizeof(md_gpios) / sizeof(md_gpios[0]); i++) {
++			if (strcmp(name, md_gpios[i].md) == 0) {
++				num = md_gpios[i].num;
++			}
++		}
++		printf("SWEET MD: %u ms: RPC GPIO %s = %d\n", t, name, num);
++		md_put32(a, (uint32_t)num);
++		const uint8_t *aa[2] = {a, a};
++		md_rpc_reply(q, t, op, 2, l44, aa);
++	} else if (op == 0x4005 && np >= 3) {           /* GET_EINT_ATTR: {0, value} or {err, err} */
++		uint32_t type = lens[2] >= 4 ? md_le32(bufs[2]) : 99;
++		int sim = strcmp(name, "MD1_SIM1_HOT_PLUG_EINT") == 0 ? 0 : strcmp(name, "MD1_SIM2_HOT_PLUG_EINT") == 0 ? 1 : -1;
++		int32_t err = type >= 7 ? -12 : sim < 0 ? -11 : 0;
++		printf("SWEET MD: %u ms: RPC EINT %s attribute %u = %d%s\n", t, name, type, err ? err : md_eint[sim][type],
++		    err ? " (error)" : "");
++		md_put32(a, (uint32_t)err);
++		md_put32(b, (uint32_t)(err ? err : md_eint[sim][type]));
++		md_rpc_reply(q, t, op, 2, l44, ab);
++	} else if (op == 0x400e && np == 1) {           /* DTSI_QUERY: md_attr_node values are 0x0f0f0f0f (not set) */
++		md_put32(a, 0);
++		memset(b, 0x0f, sizeof(b));
++		const uint32_t l[2] = {4, 68};
++		printf("SWEET MD: %u ms: RPC DTSI query \"%.60s\" = 0x0f0f0f0f\n", t, lens[0] > 2 ? (const char *)bufs[0] + 2 : "");
++		md_rpc_reply(q, t, op, 2, l, ab);
++	} else if (op == 0x400d && np == 1) {           /* LHIF_MAPPING: accepted */
++		md_put32(a, 0);
++		const uint8_t *aa[2] = {a, a};
++		printf("SWEET MD: %u ms: RPC LHIF mapping ccmni%u -> queue %u\n", t, lens[0] >= 8 ? md_le32(bufs[0]) : 0,
++		    lens[0] >= 8 ? md_le32(bufs[0] + 4) : 0);
++		md_rpc_reply(q, t, op, 2, l44, aa);
++	} else if (op == 0x4012 && np == 1) {           /* TRNG */
++		uint32_t rnd = 0;
++		read_random(&rnd, sizeof(rnd));
++		md_put32(a, 0);
++		md_put32(b, rnd);
++		md_rpc_reply(q, t, op, 2, l44, ab);
++	} else {
++		printf("SWEET MD: %u ms: RPC %#x not answered (unknown)\n", t, op);
++	}
++}
++
+ /* consume the packets the modem put in ring q (ccci_ringbuf_readable / _read / _move_rpointer), logging each */
+ static void
+ md_ring_drain(uint32_t q, uint32_t t)
+@@ -688,40 +994,42 @@ md_ring_drain(uint32_t q, uint32_t t)
+ 		}
+ #define MD_RW(o) md_rd(md_ncw, buf + ((rd + (o)) % len))
+ 		uint32_t h0 = MD_RW(0), plen = MD_RW(4);
+-		uint32_t total = (8 + plen + 8 + 7) & ~7u;
+-		if (h0 != 0xaabbaabbu || plen < 16 || total > size) {
++		uint32_t tot = (8 + plen + 8 + 7) & ~7u;
++		if (h0 != 0xaabbaabbu || plen < 16 || plen > MD_PKT_MAX || tot > size) {
+ 			printf("SWEET MD: %u ms: q%u read %#x write %#x: bad packet (header %#x, length %u, %u readable): %08x %08x"
+ 			    " %08x %08x\n", t, q, rd, wr, h0, plen, size, MD_RW(8), MD_RW(12), MD_RW(16), MD_RW(20));
+ 			return;
+ 		}
+-		uint32_t d0 = MD_RW(8), d1 = MD_RW(12), ch = MD_RW(16), res = MD_RW(20);
+-		uint32_t f0 = MD_RW(total - 8), f1 = MD_RW(total - 4);
++		for (uint32_t i = 0; i < plen; i += 4) {
++			md_put32(md_pkt + i, MD_RW(8 + i));
++		}
++		uint32_t f0 = MD_RW(tot - 8), f1 = MD_RW(tot - 4);
++#undef MD_RW
++		md_wr(md_ncw, r, (rd + tot) % len);
++		uint32_t d0 = md_le32(md_pkt), d1 = md_le32(md_pkt + 4), ch = md_le32(md_pkt + 8), res = md_le32(md_pkt + 12);
+ 		md_pkts++;
+ 		printf("SWEET MD: %u ms: q%u packet %u: %u bytes, ccci_header %08x %08x ch %u seq %u%s reserved %08x%s\n", t, q,
+ 		    md_pkts, plen, d0, d1, ch & 0xffff, (ch >> 16) & 0x7fff, (ch >> 31) ? " assert" : "", res,
+ 		    (f0 == 0xccddeeffu && f1 == 0xccddeeffu) ? "" : " (bad footer)");
+-		if (md_pkts <= 48 && plen > 16) {
+-			uint8_t b[192] = {0};
+-			uint32_t pl = MIN(plen - 16, (uint32_t)sizeof(b));
+-			for (uint32_t i = 0; i < pl; i += 4) {
+-				uint32_t w = MD_RW(24 + i);
+-				for (uint32_t j = 0; j < 4 && i + j < pl; j++) {
+-					b[i + j] = (uint8_t)(w >> (8 * j));
+-				}
+-			}
++		if (md_pkts <= 64 && plen > 16) {
++			uint32_t pl = MIN(plen - 16, 192u);
+ 			for (uint32_t i = 0; i < MIN(pl, 64u); i += 32) {
+ 				char line[160];
+ 				int k = snprintf(line, sizeof(line), "SWEET MD:     +%02x:", i);
+ 				for (uint32_t j = i; j < MIN(pl, i + 32); j += 4) {
+-					k += snprintf(line + k, sizeof(line) - (size_t)k, " %02x%02x%02x%02x", b[j], b[j + 1], b[j + 2],
+-					    b[j + 3]);
++					k += snprintf(line + k, sizeof(line) - (size_t)k, " %08x", md_le32(md_pkt + 16 + j));
+ 				}
+ 				printf("%s\n", line);
+ 			}
+-			md_ptext(b, pl);
++			md_ptext(md_pkt + 16, pl);
+ 		}
+-#undef MD_RW
+-		md_wr(md_ncw, r, (rd + total) % len);
++		if ((ch & 0xffff) == CCCI_RPC_RX) {
++			md_rpc(q, t, plen);
++		} else if ((ch & 0xffff) == CCCI_CONTROL_RX) {
++			md_hs2 = 1;
++			printf("SWEET MD: %u ms: control message (HS2?) %08x %08x reserved %08x\n", t, d0, d1, res);
++		}
++		sweet_log_kick();
+ 	}
+ }
+ 
+@@ -774,9 +1082,12 @@ md_start_listen(int answer)
+ 	printf("SWEET MD: let MD go: ret %#llx, boot status %#llx %#llx, boot slave %#llx\n", (unsigned long long)r[0],
+ 	    (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3]);
+ 	sweet_log_kick();
+-	/* listen: md 3 3 s, md 4 5 s: the CCIF receive channels (2 ms), ATF's boot status (100 ms) */
++	/* listen: md 3 3 s, md 4 5 s, md 5 10 s: the CCIF receive channels (2 ms), ATF's boot status (100 ms) */
+ 	uint64_t s1 = ~0ull, s2 = ~0ull;
+-	uint32_t hs1_at = 0, last = ~0u, exp = 0, until = answer ? 5000 : 3000, step = answer ? 2 : 5;
++	uint32_t hs1_at = 0, last = ~0u, exp = 0, until = answer > 1 ? 10000 : answer ? 5000 : 3000, step = answer ? 2 : 5;
++	md_answer_level = answer;
++	md_hs2 = 0;
++	memset(md_tx_seq, 0, sizeof(md_tx_seq));
+ 	for (uint32_t t = 0; t <= until; t += step) {
+ 		v = md_rd(md_ccif_ap, APCCIF_RCHNUM);
+ 		if (v != last) {
+@@ -849,16 +1160,16 @@ int wp210_md(uint32_t n);
+ int
+ wp210_md(uint32_t n)
+ {
+-	if (n != 1 && n != 2 && n != 3 && n != 4 && n != 9) {
++	if (n != 1 && n != 2 && n != 3 && n != 4 && n != 5 && n != 9) {
+ 		printf("SWEET MD: \"md %u\": md 1 look, md 2 + ATF boot status, md 3 start and listen, md 4 start and answer,"
+-		    " md 9 power off\n", n);
++		    " md 5 + RPC answers, md 9 power off\n", n);
+ 		return EINVAL;
+ 	}
+ 	int error = md_map();
+ 	if (error) {
+ 		return error;
+ 	}
+-	if (n == 3 || n == 4 || n == 9) {
++	if (n == 3 || n == 4 || n == 5 || n == 9) {
+ 		if (n != 9 && md_started) {
+ 			printf("SWEET MD: md %u: the modem was already started in this boot; reboot first (restart is not done yet)\n", n);
+ 			return EBUSY;
+@@ -874,7 +1185,7 @@ wp210_md(uint32_t n)
+ 		if (n != 9) {
+ 			md_started = 1;
+ 		}
+-		error = n == 9 ? md_power_off() : md_start_listen(n == 4);
++		error = n == 9 ? md_power_off() : md_start_listen((int)n - 3);
+ 		sweet_log_kick();
+ 		return error;
+ 	}
+-- 
+2.43.0
+
