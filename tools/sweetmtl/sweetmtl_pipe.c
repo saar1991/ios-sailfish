@@ -98,6 +98,13 @@ sweet_drm_log(const char *fmt, ...)
 }
 
 #define SWEETMTL_OFF_FILE "/private/var/tmp/sweetmtl-off"
+/*
+ * Diagnostics (files the user creates; read once per process): one command list logged in detail, the depth
+ * test or the stencil test off.
+ */
+#define SWEETMTL_DUMP_FILE "/var/mobile/gpu/sweetmtl-framedump"
+#define SWEETMTL_NODEPTH_FILE "/var/mobile/gpu/sweetmtl-nodepth"
+#define SWEETMTL_NOSTENCIL_FILE "/var/mobile/gpu/sweetmtl-nostencil"
 
 void sweetgl_gpu_failed(const char *why);
 void
@@ -191,6 +198,8 @@ struct smtl_pso {
 	unsigned nvb;
 	unsigned vb_buffer[32];		/* gallium vertex buffer slot -> Metal buffer index */
 	char label[64];
+	char name[64];			/* the vertex function's */
+	bool dumped;			/* frame dump: its first draw logged */
 };
 
 struct pool_chunk {
@@ -928,6 +937,15 @@ smtl_dsa_new(struct smtl_dev *d, const struct smtl_dsa_desc *s)
 {
 	struct smtl_dsa *x = calloc(1, sizeof(*x));
 	struct pipe_depth_stencil_alpha_state *st = &x->st;
+	static int nodepth = -1, nostencil = -1;
+	if (nodepth < 0) {
+		nodepth = access(SWEETMTL_NODEPTH_FILE, F_OK) == 0;
+		nostencil = access(SWEETMTL_NOSTENCIL_FILE, F_OK) == 0;
+		if (nodepth || nostencil) {
+			smtl_log("diagnostics: depth test %s, stencil test %s (%s, %s)", nodepth ? "OFF" : "on", nostencil ? "OFF" : "on",
+				 SWEETMTL_NODEPTH_FILE, SWEETMTL_NOSTENCIL_FILE);
+		}
+	}
 	st->depth_enabled = s->depth_func != 7 || s->depth_write;
 	st->depth_func = s->depth_func & 7;
 	st->depth_writemask = s->depth_write;
@@ -942,6 +960,12 @@ smtl_dsa_new(struct smtl_dev *d, const struct smtl_dsa_desc *s)
 			st->stencil[i].valuemask = f[i]->read_mask & 0xff;
 			st->stencil[i].writemask = f[i]->write_mask & 0xff;
 		}
+	}
+	if (nodepth && st->depth_enabled) {
+		st->depth_func = PIPE_FUNC_ALWAYS;
+	}
+	if (nostencil) {
+		st->stencil[0].enabled = st->stencil[1].enabled = 0;
 	}
 	(void)d;
 	return x;
@@ -1005,6 +1029,7 @@ smtl_pso_new(struct smtl_dev *d, const struct smtl_pso_desc *desc, char *err, si
 	struct smtl_pso *p = calloc(1, sizeof(*p));
 	p->dev = d;
 	snprintf(p->label, sizeof(p->label), "%s", desc->label ? desc->label : "");
+	snprintf(p->name, sizeof(p->name), "%s", desc->vertex.name ? desc->vertex.name : "?");
 	p->vs.nir = translate(d, &desc->vertex, MESA_SHADER_VERTEX, NULL, &p->vs, err, errsize);
 	if (p->vs.nir == NULL) {
 		free(p);
@@ -1580,7 +1605,11 @@ struct replay {
 	struct pipe_stencil_ref sref;
 	struct pipe_blend_color bc;
 	unsigned fbw, fbh;
+	struct pipe_framebuffer_state fb;
 	bool in_pass;
+	/* frame dump */
+	bool dumping;
+	unsigned dump_draw, dump_pass, dump_pass_draw;
 	struct rs_cache rsc[64];
 	unsigned nrsc;
 	void *bound_vs, *bound_fs, *bound_blend, *bound_ve, *bound_dsa, *bound_rs;
@@ -1701,6 +1730,7 @@ pass_begin(struct replay *r, const struct smtl_pass *p)
 		}
 	}
 	r->ctx->set_framebuffer_state(r->ctx, &fb);
+	r->fb = fb;
 	r->fbw = fb.width;
 	r->fbh = fb.height;
 	/* clears: per color attachment (each its own color), depth and stencil together */
@@ -1882,20 +1912,185 @@ forget_bound(struct replay *r)
 	r->bound_vs = r->bound_fs = r->bound_blend = r->bound_ve = r->bound_dsa = r->bound_rs = NULL;
 }
 
+
+/* ------------------------------------------------------------------------------------------------ frame dump */
+/*
+ * With SWEETMTL_DUMP_FILE present, one command list of 20 or more draws is logged: each pass, the first 8
+ * draws and the first draw of every pipeline (state, buffer contents, indices), and the color, depth and
+ * stencil at three points (center, upper left, lower right quarter) after each of the first pass's first 3
+ * draws and at the end of the first 6 passes (read back after a flush, so that frame is slower).
+ */
+static bool
+dump_wanted(const struct smtl_cmds *c)
+{
+	static unsigned lists, done;
+	if (done || c->draws < 20 || lists++ % 30 != 0) {
+		return false;
+	}
+	if (access(SWEETMTL_DUMP_FILE, F_OK) != 0) {
+		return false;
+	}
+	done = 1;
+	return true;
+}
+
+static void
+dump_buf(const char *what, unsigned idx, const struct smtl_res *b, size_t off)
+{
+	if (b == NULL) {
+		smtl_log("dump   %s b%u: none", what, idx);
+		return;
+	}
+	if (b->cpu == NULL || off >= b->size) {
+		smtl_log("dump   %s b%u: %zu+%zu, no CPU view", what, idx, b->size, off);
+		return;
+	}
+	const uint8_t *q = (const uint8_t *)b->cpu + off;
+	size_t n = MIN2((b->size - off) / 4, 8);
+	char line[200];
+	int k = snprintf(line, sizeof(line), "dump   %s b%u: %zu+%zu:", what, idx, b->size, off);
+	for (size_t i = 0; i < n && k < (int)sizeof(line) - 16; i++) {
+		float f;
+		memcpy(&f, q + 4 * i, 4);
+		k += snprintf(line + k, sizeof(line) - (size_t)k, " %.4g", f);
+	}
+	uint32_t w[2] = {0};
+	memcpy(w, q, MIN2(n, 2) * 4);
+	if (k < (int)sizeof(line) - 24) {
+		snprintf(line + k, sizeof(line) - (size_t)k, " [%08x %08x]", w[0], w[1]);
+	}
+	smtl_log("%s", line);
+}
+
+static void
+dump_draw(struct replay *r, const struct c_draw *x, bool indexed)
+{
+	struct smtl_pso *p = r->pso;
+	smtl_log("dump draw %u (pass %u #%u): %s prim %u count %u start %u instances %u base %u", r->dump_draw, r->dump_pass,
+		 r->dump_pass_draw, p->name, x->prim, x->count, x->start, x->instances, x->base_instance);
+	if (indexed && x->ib) {
+		unsigned v[6] = {0};
+		const uint8_t *q = x->ib->cpu ? (const uint8_t *)x->ib->cpu + x->offset : NULL;
+		for (unsigned i = 0; q && i < 6 && i < x->count && x->offset + (i + 1) * x->index_size <= x->ib->size; i++) {
+			uint16_t h16;
+			if (x->index_size == 2) {
+				memcpy(&h16, q + 2 * i, 2);
+				v[i] = h16;
+			} else {
+				memcpy(&v[i], q + 4 * i, 4);
+			}
+		}
+		smtl_log("dump   indices %u-bit at %zu of %zu, base vertex %d: %u %u %u %u %u %u", x->index_size * 8, x->offset, x->ib->size,
+			 x->base_vertex, v[0], v[1], v[2], v[3], v[4], v[5]);
+	}
+	const struct pipe_depth_stencil_alpha_state *z = r->dsa ? &r->dsa->st : NULL;
+	float vw = r->vp.scale[0] * 2, vh = -r->vp.scale[1] * 2;
+	smtl_log("dump   depth %u func %u write %u | stencil %u func %u ops %u/%u/%u masks %02x/%02x ref %u | vp %.1f,%.1f %.1fx%.1f z %.3f..%.3f",
+		 z ? z->depth_enabled : 0, z ? z->depth_func : 0, z ? z->depth_writemask : 0, z ? z->stencil[0].enabled : 0,
+		 z ? z->stencil[0].func : 0, z ? z->stencil[0].fail_op : 0, z ? z->stencil[0].zfail_op : 0, z ? z->stencil[0].zpass_op : 0,
+		 z ? z->stencil[0].valuemask : 0, z ? z->stencil[0].writemask : 0, r->sref.ref_value[0], r->vp.translate[0] - vw / 2,
+		 r->vp.translate[1] - vh / 2, vw, vh, r->vp.translate[2], r->vp.translate[2] + r->vp.scale[2]);
+	smtl_log("dump   scissor %u,%u..%u,%u cull %u ccw %u fill %u clamp %u | blend %u mask %x | vs buffers %x fs buffers %x textures %x/%x",
+		 r->sc.minx, r->sc.miny, r->sc.maxx, r->sc.maxy, r->rs.cull_face, r->rs.front_ccw, r->rs.fill_front, r->rs.depth_clamp,
+		 p->blend.rt[0].blend_enable, p->blend.rt[0].colormask, p->vs.info.buffers, p->fs.info.buffers, p->vs.info.textures,
+		 p->fs.info.textures);
+	uint32_t vm = p->vs.info.buffers;
+	for (unsigned k = 0; k < p->nvb; k++) {
+		vm |= 1u << p->vb_buffer[k];
+	}
+	for (unsigned i = 0; i < 31; i++) {
+		if (vm & (1u << i)) {
+			dump_buf("vs", i, r->buf[0][i].r, r->buf[0][i].off);
+		}
+	}
+	for (unsigned i = 0; i < 31; i++) {
+		if (p->fs.info.buffers & (1u << i)) {
+			dump_buf("fs", i, r->buf[1][i].r, r->buf[1][i].off);
+		}
+	}
+}
+
+static bool
+read_texel(struct replay *r, const struct pipe_surface *sf, unsigned x, unsigned y, void *out, size_t n)
+{
+	if (sf->texture == NULL) {
+		return false;
+	}
+	struct pipe_box box;
+	u_box_3d((int)x, (int)y, (int)sf->first_layer, 1, 1, 1, &box);
+	struct pipe_transfer *t = NULL;
+	void *p = r->ctx->texture_map(r->ctx, sf->texture, sf->level, PIPE_MAP_READ, &box, &t);
+	if (p == NULL) {
+		return false;
+	}
+	memcpy(out, p, n);
+	r->ctx->texture_unmap(r->ctx, t);
+	return true;
+}
+
+static void
+dump_read(struct replay *r, const char *when)
+{
+	struct pipe_fence_handle *f = NULL;
+	r->ctx->flush(r->ctx, &f, 0);
+	if (f) {
+		r->d->screen->fence_finish(r->d->screen, NULL, f, 5000000000ull);
+		r->d->screen->fence_reference(r->d->screen, &f, NULL);
+	}
+	unsigned xs[3] = {r->fbw / 2, r->fbw / 4, r->fbw * 3 / 4}, ys[3] = {r->fbh / 2, r->fbh / 4, r->fbh * 3 / 4};
+	uint32_t c[3] = {0}, st[3] = {0};
+	float z[3] = {0};
+	bool hc = false, hz = false;
+	for (int k = 0; k < 3; k++) {
+		hc = (r->fb.nr_cbufs > 0 && read_texel(r, &r->fb.cbufs[0], xs[k], ys[k], &c[k], 4)) || hc;
+		uint8_t t[8] = {0};
+		size_t zn = r->fb.zsbuf.texture ? util_format_get_blocksize(r->fb.zsbuf.format) : 0;
+		if (zn && zn <= 8 && read_texel(r, &r->fb.zsbuf, xs[k], ys[k], t, zn)) {
+			hz = true;
+			memcpy(&z[k], t, 4);
+			st[k] = zn == 8 ? t[4] : t[3];
+		}
+	}
+	smtl_log("dump read %s: color %08x %08x %08x%s | depth %.4f %.4f %.4f stencil %u %u %u%s", when, c[0], c[1], c[2],
+		 hc ? "" : " (none)", z[0], z[1], z[2], st[0], st[1], st[2], hz ? "" : " (none)");
+}
+
 static void
 replay(struct replay *r, struct smtl_cmds *c)
 {
 	struct pipe_context *ctx = r->ctx;
 	static unsigned logged_bad;
 	forget_bound(r);
+	r->dumping = dump_wanted(c);
+	r->dump_draw = r->dump_pass = r->dump_pass_draw = 0;
+	if (r->dumping) {
+		smtl_log("dump: command list of %u draws in %u passes", c->draws, c->passes);
+	}
 	for (size_t off = 0; off < c->len;) {
 		struct cmd *h = (struct cmd *)(c->data + off);
 		off += h->size;
 		switch (h->type) {
 		case C_RENDER_BEGIN:
 			pass_begin(r, &((struct c_pass *)h)->p);
+			if (r->dumping) {
+				const struct smtl_pass *pp = &((struct c_pass *)h)->p;
+				smtl_log("dump pass %u: %ux%u color0 %s load %u store %u, depth %s load %u (clear %.3f), stencil load %u (clear %u)",
+					 r->dump_pass, r->fbw, r->fbh,
+					 r->fb.nr_cbufs ? util_format_short_name(r->fb.cbufs[0].format) : "none", pp->color[0].load,
+					 pp->color[0].store, r->fb.zsbuf.texture ? util_format_short_name(r->fb.zsbuf.format) : "none",
+					 pp->depth.load, (double)pp->clear_depth, pp->stencil.load, (unsigned)pp->clear_stencil);
+				r->dump_pass_draw = 0;
+			}
 			break;
 		case C_RENDER_END:
+			if (r->dumping) {
+				if (r->dump_pass < 6) {
+					char w[32];
+					snprintf(w, sizeof(w), "end of pass %u", r->dump_pass);
+					dump_read(r, w);
+				}
+				r->dump_pass++;
+			}
 			pass_end(r);
 			break;
 		case C_PSO:
@@ -2007,7 +2202,21 @@ replay(struct replay *r, struct smtl_cmds *c)
 				dr.start = (unsigned)(x->offset / x->index_size);
 				dr.index_bias = x->base_vertex;
 			}
+			bool dump_this = r->dumping && (r->dump_draw < 8 || !r->pso->dumped);
+			if (dump_this) {
+				dump_draw(r, x, h->type == C_DRAW_INDEXED);
+				r->pso->dumped = true;
+			}
 			ctx->draw_vbo(ctx, &info, 0, NULL, &dr, 1);
+			if (r->dumping) {
+				if (r->dump_pass == 0 && r->dump_pass_draw < 3) {
+					char w[32];
+					snprintf(w, sizeof(w), "after draw %u", r->dump_draw);
+					dump_read(r, w);
+				}
+				r->dump_draw++;
+				r->dump_pass_draw++;
+			}
 			break;
 		}
 		case C_COPY_BUFFER: {
