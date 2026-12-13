@@ -106,6 +106,8 @@ sweet_drm_log(const char *fmt, ...)
 #define SWEETMTL_DUMP_FILE "/var/mobile/gpu/sweetmtl-framedump"
 #define SWEETMTL_NODEPTH_FILE "/var/mobile/gpu/sweetmtl-nodepth"
 #define SWEETMTL_NOSTENCIL_FILE "/var/mobile/gpu/sweetmtl-nostencil"
+#define SWEETMTL_NOCULL_FILE "/var/mobile/gpu/sweetmtl-nocull"
+#define SWEETMTL_FLIPWINDING_FILE "/var/mobile/gpu/sweetmtl-flipwinding"
 
 void sweetgl_gpu_failed(const char *why);
 void
@@ -1111,6 +1113,16 @@ smtl_pso_new(struct smtl_dev *d, const struct smtl_pso_desc *desc, char *err, si
 			break;
 		}
 	}
+	{
+		char vl[200];
+		int k = 0;
+		for (unsigned i = 0; i < p->nve && k < (int)sizeof(vl) - 40; i++) {
+			const struct pipe_vertex_element *e = &p->ve[i];
+			k += snprintf(vl + k, sizeof(vl) - (size_t)k, " %s@%u/b%u/s%u%s", util_format_short_name(e->src_format), e->src_offset,
+				      p->vb_buffer[e->vertex_buffer_index], e->src_stride, e->instance_divisor ? "/inst" : "");
+		}
+		smtl_log("pipeline %s vertex layout:%s", desc->vertex.name, p->nve ? vl : " none");
+	}
 	smtl_log("pipeline %s / %s: %u varyings, %u vertex attributes in %u buffers, constant data %u + %u bytes",
 		 desc->vertex.name, desc->fragment.name ? desc->fragment.name : "-", p->vs.info.nvaryings, util_bitcount(p->vs.info.vertex_inputs),
 		 p->nvb, p->vs.info.constdata_size, p->fs.info.constdata_size);
@@ -1889,7 +1901,26 @@ draw_state(struct replay *r)
 		r->ctx->bind_depth_stencil_alpha_state(r->ctx, dsa);
 		r->bound_dsa = dsa;
 	}
+	/* diagnostics: culling off / the other winding as front (files, read once) */
+	static int nocull = -1, flipwinding = -1;
+	if (nocull < 0) {
+		nocull = access(SWEETMTL_NOCULL_FILE, F_OK) == 0;
+		flipwinding = access(SWEETMTL_FLIPWINDING_FILE, F_OK) == 0;
+		if (nocull || flipwinding) {
+			smtl_log("diagnostics: culling %s, front winding %s (%s, %s)", nocull ? "OFF" : "as asked",
+				 flipwinding ? "FLIPPED" : "as mapped", SWEETMTL_NOCULL_FILE, SWEETMTL_FLIPWINDING_FILE);
+		}
+	}
+	unsigned cull_was = r->rs.cull_face, ccw_was = r->rs.front_ccw;
+	if (nocull) {
+		r->rs.cull_face = PIPE_FACE_NONE;
+	}
+	if (flipwinding) {
+		r->rs.front_ccw = !r->rs.front_ccw;
+	}
 	void *rs = rs_cso(r);
+	r->rs.cull_face = cull_was;
+	r->rs.front_ccw = ccw_was;
 	if (rs != r->bound_rs) {
 		r->ctx->bind_rasterizer_state(r->ctx, rs);
 		r->bound_rs = rs;
