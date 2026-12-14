@@ -20,5 +20,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: sweetfsd
-          path: tools/sweetfsd/out/sweetfsd
+          path: |
+            tools/sweetfsd/out/sweetfsd
+            tools/sweetfsd/out/sweetat
           if-no-files-found: error

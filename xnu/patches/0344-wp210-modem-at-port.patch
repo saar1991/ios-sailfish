@@ -1,0 +1,242 @@
+From a418e3ba7ec871974c21ae18197290e11d108b92 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 08:56:07 +0200
+Subject: [PATCH] wp210: /dev/sweetat, the modem's AT port (Android's ttyC0:
+ CCCI_UART2 on ring q5)
+
+0343 brought the modem to READY under iOS (HS2 at 936 ms) and it then announced its AT interface on
+CCCI_UART2_RX ("+EIND: 128"). The md 6 thread now keeps everything that arrives on channel 10 in a 16 KiB
+FIFO (content not logged) and /dev/sweetat (minor 4, root 0600, one opener) gives it out on read (waiting up
+to 1 s, EAGAIN when nothing came); a write sends one packet of AT input (at most CCCI_MTU bytes) on
+CCCI_UART2_TX in ring q5, with the header Android's char port writes (data0 0, data1 length, reserved 0)
+and a per-channel sequence. Writes need md 6 and HS2.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/sweet_ufs.c |  17 ++++++
+ bsd/dev/wp210_md.c  | 124 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 141 insertions(+)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 50d5064..1da16df 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1581,6 +1581,10 @@ extern int wp210_ccci_open(int flags);
+ extern int wp210_ccci_close(void);
+ extern int wp210_ccci_read(struct uio *uio);
+ extern int wp210_ccci_write(struct uio *uio);
++extern int wp210_at_open(int flags);                 /* 0344: /dev/sweetat (minor 4), the modem's AT port */
++extern int wp210_at_close(void);
++extern int wp210_at_read(struct uio *uio);
++extern int wp210_at_write(struct uio *uio);
+ #define SB_CHUNK        (256u << 10)
+ static uint64_t sb_first, sb_nblocks;
+ static bool sb_writable, sb_validated;
+@@ -1854,6 +1858,9 @@ sweet_dev_open(dev_t dev, int flags, __unused int devtype, __unused struct proc
+ 	if (minor(dev) == 3) {
+ 		return wp210_ccci_open(flags);
+ 	}
++	if (minor(dev) == 4) {
++		return wp210_at_open(flags);
++	}
+ 	return ENXIO;
+ }
+ 
+@@ -1863,6 +1870,9 @@ sweet_dev_close(dev_t dev, __unused int flags, __unused int devtype, __unused st
+ 	if (minor(dev) == 3) {
+ 		return wp210_ccci_close();
+ 	}
++	if (minor(dev) == 4) {
++		return wp210_at_close();
++	}
+ 	if (minor(dev) == 0 && sb_validated) {
+ 		lck_mtx_lock(&sweet_ufs_lock);
+ 		(void)ufs_sync_cache();
+@@ -1881,6 +1891,9 @@ sweet_dev_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (minor(dev) == 3) {
+ 		return wp210_ccci_read(uio);
+ 	}
++	if (minor(dev) == 4) {
++		return wp210_at_read(uio);
++	}
+ 	if (minor(dev) == 1) {
+ 		uint64_t total = sl_open_total;
+ 		uint64_t start = total > SWEET_LOG_SIZE ? total - SWEET_LOG_SIZE : 0;
+@@ -2154,6 +2167,9 @@ sweet_dev_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (minor(dev) == 3) {
+ 		return wp210_ccci_write(uio);
+ 	}
++	if (minor(dev) == 4) {
++		return wp210_at_write(uio);
++	}
+ 	if (minor(dev) != 0 || !sb_writable) {
+ 		return EROFS;
+ 	}
+@@ -2236,6 +2252,7 @@ sweet_dev_start(void)
+ 	devfs_make_node(makedev(sd_cmajor, 2), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0200, "sweetctl");
+ 	/* 0341: the modem's file requests for sweetfsd (wp210_md.c) */
+ 	devfs_make_node(makedev(sd_cmajor, 3), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "sweetccci");
++	devfs_make_node(makedev(sd_cmajor, 4), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "sweetat");
+ 	uint32_t w = 1;
+ 	PE_parse_boot_argn("sweetbootw", &w, sizeof(w));
+ 	lck_mtx_lock(&sweet_ufs_lock);
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index 61bbcff..035e340 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -29,6 +29,8 @@
+  *         the thread but by sweetfsd through /dev/sweetccci: read() gives one ccci packet (header + data),
+  *         write() takes one reply packet (channel CCCI_FS_TX; length, sequence and assert bit are set here)
+  *         for ring q4. Exceptions (D2H_EXCEPTION_INIT) are logged with the exception memory and acknowledged.
++ *   /dev/sweetat (0344): the modem's AT port (Android's ttyC0: CCCI_UART2 on ring q5); read gives what the
++ *         modem sent (kept in a 16 KiB FIFO from HS2 on), write sends one packet of AT input. Needs md 6 and HS2.
+  *   md 9  power off only (stops the md 6 service first; the same sequence as in md 3; 9, not 0, so a bare "md"
+  *         does nothing)
+  *
+@@ -1082,6 +1084,37 @@ md_rpc(uint32_t q, uint32_t t, uint32_t plen)
+ 	}
+ }
+ 
++/* ------------------------------------------------------------------- 0344: AT channel (ttyC0) */
++
++#define CCCI_UART2_RX      10u              /* ttyC0 on Android: the modem's AT command port */
++#define CCCI_UART2_TX      12u
++#define MD_AT_Q            5u               /* DATA_AT_CMD_Q */
++#define MD_AT_FIFO         16384u
++#define MD_AT_MTU          3456u            /* CCCI_MTU */
++
++static uint8_t md_at_fifo[MD_AT_FIFO];
++static uint32_t md_at_head, md_at_len, md_at_dropped, md_at_rx, md_at_tx;
++static int md_at_open, md_at_event;
++
++/* the modem's AT output, kept for /dev/sweetat (oldest bytes dropped when the reader is away too long) */
++static void
++md_at_put(const uint8_t *d, uint32_t n)
++{
++	lck_mtx_lock(&md_mtx);
++	for (uint32_t i = 0; i < n; i++) {
++		if (md_at_len == MD_AT_FIFO) {
++			md_at_head = (md_at_head + 1) % MD_AT_FIFO;
++			md_at_len--;
++			md_at_dropped++;
++		}
++		md_at_fifo[(md_at_head + md_at_len) % MD_AT_FIFO] = d[i];
++		md_at_len++;
++	}
++	md_at_rx += n;
++	lck_mtx_unlock(&md_mtx);
++	thread_wakeup((event_t)&md_at_event);
++}
++
+ /* take one packet out of ring q's rx half (ccci_ringbuf_readable / _read / _move_rpointer): its length,
+  * 0 when there is none, -1 after a bad packet (logged; the ring is left alone) */
+ static int
+@@ -1138,6 +1171,11 @@ md_ring_drain(uint32_t q, uint32_t t)
+ 			printf("SWEET MD: %u ms: q%u packet %u: %u bytes, ccci_header %08x %08x ch %u seq %u%s reserved %08x\n", t,
+ 			    q, md_pkts, plen, d0, d1, ch & 0xffff, (ch >> 16) & 0x7fff, (ch >> 31) ? " assert" : "", res);
+ 		}
++		if ((ch & 0xffff) == CCCI_UART2_RX) {
++			md_at_put(md_pkt + 16, plen - 16);      /* for /dev/sweetat; content not logged */
++			sweet_log_kick();
++			continue;
++		}
+ 		if ((md_pkts <= 64 || (ch & 0xffff) == CCCI_CONTROL_RX) && plen > 16) {
+ 			uint32_t pl = MIN(plen - 16, 192u);
+ 			for (uint32_t i = 0; i < MIN(pl, 64u); i += 32) {
+@@ -1282,6 +1320,92 @@ wp210_ccci_write(struct uio *uio)
+ 	return error;
+ }
+ 
++int wp210_at_open(int flags);
++int
++wp210_at_open(int flags)
++{
++	if (!(flags & FREAD) || !(flags & FWRITE)) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&md_mtx);
++	int busy = md_at_open;
++	md_at_open = 1;
++	lck_mtx_unlock(&md_mtx);
++	if (busy) {
++		return EBUSY;
++	}
++	printf("SWEET MD: /dev/sweetat opened (%u bytes waiting, %u dropped so far)\n", md_at_len, md_at_dropped);
++	return 0;
++}
++
++int wp210_at_close(void);
++int
++wp210_at_close(void)
++{
++	md_at_open = 0;
++	printf("SWEET MD: /dev/sweetat closed (AT: %u bytes to the modem, %u from it)\n", md_at_tx, md_at_rx);
++	return 0;
++}
++
++/* the modem's AT output: what is there, waiting up to 1 s for something; EAGAIN when nothing came */
++int wp210_at_read(struct uio *uio);
++int
++wp210_at_read(struct uio *uio)
++{
++	static uint8_t tmp[1024];
++	for (int w = 0; w < 50; w++) {
++		uint32_t n = 0;
++		lck_mtx_lock(&md_mtx);
++		user_ssize_t want = uio_resid(uio);
++		n = MIN(md_at_len, (uint32_t)MIN(want, (user_ssize_t)sizeof(tmp)));
++		for (uint32_t i = 0; i < n; i++) {
++			tmp[i] = md_at_fifo[(md_at_head + i) % MD_AT_FIFO];
++		}
++		md_at_head = (md_at_head + n) % MD_AT_FIFO;
++		md_at_len -= n;
++		lck_mtx_unlock(&md_mtx);
++		if (n) {
++			return uiomove((caddr_t)tmp, (int)n, uio);
++		}
++		md_sleep(&md_at_event, 20);
++	}
++	return EAGAIN;
++}
++
++/* AT input for the modem: one packet per write (at most CCCI_MTU bytes), channel CCCI_UART2_TX on ring q5,
++ * header as Android's char port writes it (data0 0, data1 length, reserved 0) */
++int wp210_at_write(struct uio *uio);
++int
++wp210_at_write(struct uio *uio)
++{
++	static uint8_t pkt[16 + MD_AT_MTU];
++	user_ssize_t n = uio_resid(uio);
++	if (n <= 0) {
++		return 0;
++	}
++	if (!md_svc_run || md_svc_level < 3 || !md_hs2) {
++		return ENXIO;
++	}
++	if (n > (user_ssize_t)MD_AT_MTU) {
++		n = MD_AT_MTU;
++	}
++	lck_mtx_lock(&md_mtx);
++	int error = uiomove((caddr_t)pkt + 16, (int)n, uio);
++	if (error == 0) {
++		uint32_t seq = md_tx_seq[CCCI_UART2_TX]++ & 0x7fffu;
++		md_put32(pkt, 0);
++		md_put32(pkt + 4, (uint32_t)n + 16);
++		md_put32(pkt + 8, CCCI_UART2_TX | seq << 16);
++		md_put32(pkt + 12, 0);
++		error = md_ring_send(MD_AT_Q, pkt, (uint32_t)n + 16, md_ms());
++		if (error == 0) {
++			md_at_tx += (uint32_t)n;
++		}
++	}
++	lck_mtx_unlock(&md_mtx);
++	return error;
++}
++
+ /* ------------------------------------------------------------------------- 0343: CCB control headers */
+ 
+ /* port_smem.c ccb_configs[] (20 entries: 18 DHL, MD monitor, META): dl_page_size, ul_page_size, dl_buff_size,
+-- 
+2.43.0
+
