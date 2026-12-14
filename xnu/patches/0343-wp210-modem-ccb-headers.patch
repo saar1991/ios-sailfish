@@ -1,0 +1,76 @@
+From d90754b6421f4374ce9fa1863e90db07e91ece4b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 08:29:23 +0200
+Subject: [PATCH] wp210: modem start writes the 20 CCB control headers
+ (ccci_ccb_init_users) before the release
+
+0342 (2026-12-14 08:26): SAR answered, then about 200 file operations (two passes over the LTE/NR NVRAM
+records, all fine) and the DTSI query; at 3.8 s the modem asserted: "[EX Early Stage] Assert fail:
+ccci_shm_bm.c 603 0x0 0x0 0" (mcu/service/hif/ncccisrv/ccci_shm_bm), read from MDSS_DBG after the exception
+channel. MT6895-Mainline found the same assert (line 602 in their firmware): cccisrv_task_init reads
+dl_page_size from the CCB control headers in SMEM_USER_RAW_CCB_CTRL, which Android's ccci_mdinit writes
+(ccci_ccb_init_users) before the modem starts. md_ccb_init now zeroes that 4 KiB region (0x8e028000) and
+writes one 64-byte header per ccb_configs[] entry of this kernel's port_smem.c: dl/ul page and buffer sizes
+and the 0xEEFF0011 guard words.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/wp210_md.c | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index 896b67b..61bbcff 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -1282,6 +1282,39 @@ wp210_ccci_write(struct uio *uio)
+ 	return error;
+ }
+ 
++/* ------------------------------------------------------------------------- 0343: CCB control headers */
++
++/* port_smem.c ccb_configs[] (20 entries: 18 DHL, MD monitor, META): dl_page_size, ul_page_size, dl_buff_size,
++ * ul_buff_size. Totals 458752 / 32768 / 1064960 = Android's "CCB user" log of this phone. */
++static const uint32_t md_ccb_cfg[20][4] = {
++	{1024, 1024, 32768, 32768}, {20480, 128, 122880, 128}, {512, 1024, 36864, 32768}, {512, 128, 32768, 128},
++	{512, 128, 32768, 128}, {512, 128, 131072, 128}, {128, 128, 128, 128}, {128, 128, 128, 128},
++	{128, 128, 128, 128}, {128, 128, 128, 128}, {128, 128, 128, 128}, {128, 128, 128, 128},
++	{128, 128, 128, 128}, {128, 128, 128, 128}, {128, 128, 128, 128}, {128, 128, 128, 128},
++	{128, 128, 128, 128}, {128, 128, 640, 128}, {512, 1024, 16384, 16384}, {66560, 66560, 532480, 532480},
++};
++#define MD_CCB_CTRL_OFF    0x28000u         /* SMEM_USER_RAW_CCB_CTRL, 4 KiB (SMF_NCLR_FIRST: not cleared above) */
++
++/* what ccci_mdinit's ccci_ccb_init_users() writes before the modem starts: one 64-byte header per entry,
++ * +0x14 dl_page_size, +0x18 dl_buff_size, +0x1c 0xEEFF0011, +0x34 ul_page_size, +0x38 ul_buff_size,
++ * +0x3c 0xEEFF0011, the rest 0 (layout decoded from the vendor library by MT6895-Mainline). Without it the
++ * modem's cccisrv_task_init reads dl_page_size 0 and asserts in ccci_shm_bm.c (seen with 0342 at 3.8 s). */
++static void
++md_ccb_init(void)
++{
++	md_zero(md_ncw, MD_CCB_CTRL_OFF, 0x1000);
++	for (uint32_t i = 0; i < 20; i++) {
++		uint32_t h = MD_CCB_CTRL_OFF + 0x40 * i;
++		md_wr(md_ncw, h + 0x14, md_ccb_cfg[i][0]);
++		md_wr(md_ncw, h + 0x18, md_ccb_cfg[i][2]);
++		md_wr(md_ncw, h + 0x1c, 0xeeff0011u);
++		md_wr(md_ncw, h + 0x34, md_ccb_cfg[i][1]);
++		md_wr(md_ncw, h + 0x38, md_ccb_cfg[i][3]);
++		md_wr(md_ncw, h + 0x3c, 0xeeff0011u);
++	}
++	printf("SWEET MD: CCB control headers: 20 at 0x8e028000 (DHL 18, MD monitor, META)\n");
++}
++
+ static void
+ md_sram_log(const char *what)
+ {
+@@ -1322,6 +1355,7 @@ md_start_listen(int answer)
+ 		return EIO;
+ 	}
+ 	md_smem_clear();
++	md_ccb_init();
+ 	error = md_power_on();
+ 	sweet_log_kick();
+ 	if (error) {
+-- 
+2.43.0
+
