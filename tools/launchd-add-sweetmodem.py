@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Add the modem job (sweetfsd, which starts the modem) to iOS's launchd.plist, leaving every other job as it is.
+"""Add the modem job (modem-boot.sh: sweetfsd, and the modem start) to iOS's launchd.plist, leaving every other job as it is.
 
   launchd-add-sweetmodem.py IN.plist OUT.plist
 
 IN is the phone's /System/Library/xpc/launchd.plist (binary plist, read by launchd at boot with
 launchd_unsecure_cache=1; a plistlib round trip must be byte-identical). The job runs
-/private/var/mobile/modem/sweetfsd as root at boot and keeps it running (KeepAlive, 60 s throttle), like the
-GPS service (launchd-add-sweetgps.py): the modem's file service, logging to fsd.log (the previous boot's in
-fsd.log.1). Once /dev/sweetccci is open it starts the modem ("md 6", xnu 0341) if
-/var/mobile/modem/autostart exists, so removing that file turns the modem autostart off without touching
-launchd.plist. The radio stays off (AT+CFUN=0) until something switches it on.
+/private/var/mobile/Library/sweetssh/bin/sh (the ssh bundle's dash; iOS has no /bin/sh)
+/private/var/mobile/modem/modem-boot.sh as root at boot and keeps it running (KeepAlive, 60 s
+throttle), like the GPS service (launchd-add-sweetgps.py). modem-boot.sh (notes/scripts) rotates fsd.log,
+starts the modem ("md 6", xnu 0341) 3 s later if /var/mobile/modem/autostart exists, and execs sweetfsd
+(any build), so removing that file turns the modem autostart off without touching launchd.plist. The
+radio stays off (AT+CFUN=0) until something switches it on.
 Undo: put the original file back.
 """
 import plistlib
@@ -19,7 +20,7 @@ KEY = '/System/Library/LaunchDaemons/com.sweet.modem.plist'
 D = '/private/var/mobile/modem'
 JOB = {
     'Label': 'com.sweet.modem',
-    'ProgramArguments': [f'{D}/sweetfsd', '-l', f'{D}/fsd.log', '-m', f'{D}/autostart', f'{D}/nv'],
+    'ProgramArguments': ['/private/var/mobile/Library/sweetssh/bin/sh', f'{D}/modem-boot.sh'],
     'WorkingDirectory': D,
     'RunAtLoad': True,
     'KeepAlive': True,
