@@ -1,0 +1,98 @@
+From d586c2e9477f1be4d23eb2abd6505557b7d6295f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 08:11:44 +0200
+Subject: [PATCH] wp210: modem RPCs 0x4010 (SAR index), 0x400f (property), card
+ type, GPIO value, Android's default for the rest
+
+md 6 with sweetfsd (2026-12-14 08:09): the modem read and wrote its NVRAM (about 50 file operations: IMEI
+and calibration records, BITMAP, backups to protect_f), looked for the MCF OTA files (absent, as on
+Android) and then sent RPC 0x4010 (SAR_TABLE_IDX_QUERY), which nothing answered, so it waited. Now:
+- 0x4010: {0, 0xffff}, ccci_rpcd's "no table match" (the modem's default SAR table), as documented by
+  MT6895-Mainline/mtk-ccci-userspace from the vendor binary;
+- 0x400f QUERY_AP_SYS_PROPERTY: {strlen, value + NUL}, an unset property answers "" (property_get), every
+  name is logged so the values Android has can be filled in;
+- 0x4013 QUERY_CARD_TYPE: the request's parameters echoed, as ccci_rpc_work_helper does;
+- 0x4006 GET_GPIO_VAL: the pin's data-in;
+- any other op: FS_NO_OP (-1), ccci_rpc_work_helper's default, instead of no answer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/wp210_md.c | 54 ++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index 63e4b92..896b67b 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -917,6 +917,25 @@ static const struct {
+ /* number, debounce (ms), polarity, sensitivity, socket type, dedicated, source pin (get_eint_attr_val) */
+ static const int32_t md_eint[2][7] = {{0, 10, 0, 0, 0, 0, 1}, {1, 10, 0, 0, 0, 0, 2}};
+ 
++/* QUERY_AP_SYS_PROPERTY: Android property values the modem asks for; unset ones answer "" (property_get on an
++ * unset property). Filled in as the modem's questions show up in the log. */
++static const struct {
++	const char *name, *value;
++} md_props[] = {
++	{"", ""},
++};
++
++static const char *
++md_prop(const char *name)
++{
++	for (uint32_t i = 0; i < sizeof(md_props) / sizeof(md_props[0]); i++) {
++		if (md_props[i].name[0] && strcmp(name, md_props[i].name) == 0) {
++			return md_props[i].value;
++		}
++	}
++	return "";
++}
++
+ static void
+ md_rpc(uint32_t q, uint32_t t, uint32_t plen)
+ {
+@@ -1027,8 +1046,39 @@ md_rpc(uint32_t q, uint32_t t, uint32_t plen)
+ 		md_put32(a, 0);
+ 		md_put32(b, rnd);
+ 		md_rpc_reply(q, t, op, 2, l44, ab);
+-	} else {
+-		printf("SWEET MD: %u ms: RPC %#x not answered (unknown)\n", t, op);
++	} else if (op == 0x4010 && np == 1) {           /* SAR_TABLE_IDX_QUERY (ccci_rpcd): status 0, index 0xffff */
++		md_put32(a, 0);
++		md_put32(b, 0xffff);
++		printf("SWEET MD: %u ms: RPC SAR table index query (%#x) -> 0xffff (no table match: the modem's default)\n", t,
++		    lens[0] >= 4 ? md_le32(bufs[0]) : 0);
++		md_rpc_reply(q, t, op, 2, l44, ab);
++	} else if (op == 0x400f && np == 1) {           /* QUERY_AP_SYS_PROPERTY (ccci_rpcd): strlen, value + NUL */
++		char pname[96] = {0};
++		memcpy(pname, bufs[0], MIN(lens[0], (uint32_t)sizeof(pname) - 1));
++		const char *val = md_prop(pname);
++		uint32_t vl = (uint32_t)strlen(val);
++		md_put32(a, vl);
++		const uint32_t l[2] = {4, vl + 1};
++		const uint8_t *pb[2] = {a, (const uint8_t *)val};
++		printf("SWEET MD: %u ms: RPC property \"%s\" -> \"%s\"\n", t, pname, val);
++		md_rpc_reply(q, t, op, 2, l, pb);
++	} else if (op == 0x4013) {                        /* QUERY_CARD_TYPE: Android echoes the request's parameters */
++		printf("SWEET MD: %u ms: RPC card type query: parameters echoed (as Android)\n", t);
++		md_rpc_reply(q, t, op, np, lens, bufs);
++	} else if (op == 0x4006 && np == 1 && lens[0] >= 4) {   /* GET_GPIO_VAL by MD number */
++		uint32_t num = md_le32(bufs[0]);
++		int32_t val = num < 256 ? (int32_t)((md_rd(md_gpio, 0x200 + 0x10 * (num / 32)) >> (num % 32)) & 1u) : -1;
++		md_put32(a, (uint32_t)val);
++		const uint32_t l[1] = {4};
++		const uint8_t *vb[1] = {a};
++		printf("SWEET MD: %u ms: RPC GPIO value %u = %d\n", t, num, val);
++		md_rpc_reply(q, t, op, 1, l, vb);
++	} else {                                          /* ccci_rpc_work_helper's default: FS_NO_OP */
++		md_put32(a, (uint32_t)-1);
++		const uint32_t l[1] = {4};
++		const uint8_t *vb[1] = {a};
++		printf("SWEET MD: %u ms: RPC %#x has no handler here: answered FS_NO_OP (-1), as Android's default\n", t, op);
++		md_rpc_reply(q, t, op, 1, l, vb);
+ 	}
+ }
+ 
+-- 
+2.43.0
+
