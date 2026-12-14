@@ -1,0 +1,233 @@
+From 1430f1bc1988220dbe430c07f13d4a4622400dc1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 21:18:28 +0200
+Subject: [PATCH] wp210: modem transmit-power answer, assert bit on AT packets,
+ idle polling
+
+With the radio on (0344 test), the only system message the modem sent was MD_SW_MD1_TX_POWER_REQ (0x110,
+2.4 s after the start), which nothing answered. Android answers it from ccci_swtp.c through
+ID_UPDATE_TX_POWER = system message MD_SW_MD1_TX_POWER (0x10e) with the transmit-power mode; this phone has
+no "swtp-eint" pins (Android's log: swtp_init_delayed_work end: ret = -4), so the mode is the default
+SWTP_NO_TX_POWER (1, no back-off). The md 6 thread now sends exactly that on CCCI_SYSTEM_TX (ring q0), with
+the header proxy_send_msg_to_md builds (data0 CCCI_MAGIC_NUM, data1 the message, reserved the value) and
+the channel's sequence and assert bit as the CCIF hif sets them. Other system messages are logged as not
+answered; the system channel is never quiet in the log.
+
+AT packets now carry the assert bit too: ccci_md_inc_tx_seq_num sets it on every CCIF packet except RPC and
+FS replies after HS2.
+
+The service thread polled every 1 ms forever. It now polls every 1 ms while there is traffic and every
+20 ms after 2 s without any (receive channel bits, pending rings, or a write to the modem); writes to
+/dev/sweetat and /dev/sweetccci wake it. The first three switches to slow polling are logged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DToraEERiwczoxpWKEe42C
+---
+ bsd/dev/wp210_md.c | 103 +++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 95 insertions(+), 8 deletions(-)
+
+diff --git a/bsd/dev/wp210_md.c b/bsd/dev/wp210_md.c
+index 035e340..f448891 100644
+--- a/bsd/dev/wp210_md.c
++++ b/bsd/dev/wp210_md.c
+@@ -1154,6 +1154,58 @@ md_ring_take(uint32_t q, uint8_t *dst, uint32_t max, uint32_t t)
+ 	return (int)plen;
+ }
+ 
++/* ------------------------------------------------------------ 0345: system channel (port_sysmsg.c) */
++
++#define CCCI_SYSTEM_RX     2u
++#define CCCI_SYSTEM_TX     3u
++#define MD_SYS_Q           0u               /* port_cfg.c md1_ccci_ports: ccci_sys on queue 0 both ways */
++#define MD_SW_MD1_TX_POWER     0x10eu
++#define MD_SW_MD1_TX_POWER_REQ 0x110u
++#define SWTP_NO_TX_POWER   1u               /* ccci_swtp.h: no transmit-power back-off */
++
++static uint32_t md_sys_msgs;
++
++/* AP -> MD system message as proxy_send_msg_to_md builds it: data0 CCCI_MAGIC_NUM, data1 the message,
++ * channel CCCI_SYSTEM_TX on the sys port's queue 0, reserved the value; the CCIF hif sets the channel's next
++ * sequence number and the assert bit (ccci_md_inc_tx_seq_num: always, except RPC / FS after HS2) */
++static int
++md_sys_send(uint32_t t, uint32_t msg, uint32_t resv)
++{
++	uint8_t pkt[16];
++	lck_mtx_lock(&md_mtx);
++	uint32_t seq = md_tx_seq[CCCI_SYSTEM_TX]++ & 0x7fffu;
++	md_put32(pkt + 0, 0xffffffffu);
++	md_put32(pkt + 4, msg);
++	md_put32(pkt + 8, CCCI_SYSTEM_TX | seq << 16 | 1u << 31);
++	md_put32(pkt + 12, resv);
++	int error = md_ring_send(MD_SYS_Q, pkt, 16, t);
++	lck_mtx_unlock(&md_mtx);
++	printf("SWEET MD: %u ms: system message %#x (value %u) to the modem: %s, seq %u\n", t, msg, resv,
++	    error ? "not sent" : "sent", seq);
++	return error;
++}
++
++/* MD -> AP system messages (sys_msg_handler). MD_SW_MD1_TX_POWER_REQ: Android's SWTP answers with the
++ * transmit-power mode through ID_UPDATE_TX_POWER = MD_SW_MD1_TX_POWER; this phone has no "swtp-eint"
++ * pins (Android's log: swtp_init_delayed_work end: ret = -4), so the mode stays SWTP_NO_TX_POWER (1). The
++ * rest are only logged here. */
++static void
++md_sys_msg(uint32_t t, uint32_t d0, uint32_t d1, uint32_t res)
++{
++	md_sys_msgs++;
++	if (d0 != 0xffffffffu) {
++		printf("SWEET MD: %u ms: system channel packet without the magic (%08x %08x reserved %08x), ignored\n", t, d0, d1, res);
++		return;
++	}
++	if (d1 == MD_SW_MD1_TX_POWER_REQ) {
++		printf("SWEET MD: %u ms: system message %#x (MD_SW_MD1_TX_POWER_REQ): answering transmit-power mode %u (no back-off,"
++		    " as Android)\n", t, d1, SWTP_NO_TX_POWER);
++		md_sys_send(t, MD_SW_MD1_TX_POWER, SWTP_NO_TX_POWER);
++		return;
++	}
++	printf("SWEET MD: %u ms: system message %#x (reserved %#x) not answered\n", t, d1, res);
++}
++
+ /* consume the packets the modem put in ring q, logging each, answering RPC (md 5 / md 6) */
+ static void
+ md_ring_drain(uint32_t q, uint32_t t)
+@@ -1166,7 +1218,8 @@ md_ring_drain(uint32_t q, uint32_t t)
+ 		uint32_t plen = (uint32_t)got;
+ 		uint32_t d0 = md_le32(md_pkt), d1 = md_le32(md_pkt + 4), ch = md_le32(md_pkt + 8), res = md_le32(md_pkt + 12);
+ 		md_pkts++;
+-		int quiet = md_pkts > 400 && (ch & 0xffff) != CCCI_RPC_RX && (ch & 0xffff) != CCCI_CONTROL_RX && md_pkts % 50;
++		int quiet = md_pkts > 400 && (ch & 0xffff) != CCCI_RPC_RX && (ch & 0xffff) != CCCI_CONTROL_RX &&
++		    (ch & 0xffff) != CCCI_SYSTEM_RX && md_pkts % 50;
+ 		if (!quiet) {
+ 			printf("SWEET MD: %u ms: q%u packet %u: %u bytes, ccci_header %08x %08x ch %u seq %u%s reserved %08x\n", t,
+ 			    q, md_pkts, plen, d0, d1, ch & 0xffff, (ch >> 16) & 0x7fff, (ch >> 31) ? " assert" : "", res);
+@@ -1190,6 +1243,8 @@ md_ring_drain(uint32_t q, uint32_t t)
+ 		}
+ 		if ((ch & 0xffff) == CCCI_RPC_RX) {
+ 			md_rpc(q, t, plen);
++		} else if ((ch & 0xffff) == CCCI_SYSTEM_RX) {
++			md_sys_msg(t, d0, d1, res);
+ 		} else if ((ch & 0xffff) == CCCI_CONTROL_RX) {
+ 			if (!md_hs2) {
+ 				printf("SWEET MD: %u ms: first control message (HS2): %08x %08x reserved %08x\n", t, d0, d1, res);
+@@ -1205,8 +1260,21 @@ md_ring_drain(uint32_t q, uint32_t t)
+ #define CCCI_FS_TX         15u
+ #define MD_FS_Q            4u               /* DATA_FSD_Q (port_cfg.c: ccci_fs on queue 4 both ways) */
+ 
+-static volatile int md_svc_run, md_svc_stop, md_svc_level;
++static volatile int md_svc_run, md_svc_stop, md_svc_level, md_svc_poked;
+ static int md_svc_event;
++
++/* 0345: the service polls every 1 ms while there is traffic and every MD_SVC_IDLE_MS after MD_SVC_BUSY_MS
++ * without any; a write to the modem (AT, file reply) wakes it and makes it busy again */
++#define MD_SVC_BUSY_MS     2000u
++#define MD_SVC_IDLE_MS     20u
++
++static void
++md_svc_poke(void)
++{
++	md_svc_poked = 1;
++	thread_wakeup((event_t)&md_svc_event);
++}
++
+ static int md_fs_open, md_fs_event, md_fs_reqs, md_fs_reps;
+ static uint8_t md_fsr[MD_PKT_MAX], md_fsw[MD_PKT_MAX];
+ static uint64_t md_t0;
+@@ -1317,6 +1385,7 @@ wp210_ccci_write(struct uio *uio)
+ 	if (error == 0) {
+ 		md_fs_reps++;
+ 	}
++	md_svc_poke();
+ 	return error;
+ }
+ 
+@@ -1373,7 +1442,8 @@ wp210_at_read(struct uio *uio)
+ }
+ 
+ /* AT input for the modem: one packet per write (at most CCCI_MTU bytes), channel CCCI_UART2_TX on ring q5,
+- * header as Android's char port writes it (data0 0, data1 length, reserved 0) */
++ * header as Android's char port writes it (data0 0, data1 length, reserved 0); 0345: with the assert bit,
++ * which Android's CCIF hif sets on every packet but RPC / FS after HS2 (ccci_md_inc_tx_seq_num) */
+ int wp210_at_write(struct uio *uio);
+ int
+ wp210_at_write(struct uio *uio)
+@@ -1395,7 +1465,7 @@ wp210_at_write(struct uio *uio)
+ 		uint32_t seq = md_tx_seq[CCCI_UART2_TX]++ & 0x7fffu;
+ 		md_put32(pkt, 0);
+ 		md_put32(pkt + 4, (uint32_t)n + 16);
+-		md_put32(pkt + 8, CCCI_UART2_TX | seq << 16);
++		md_put32(pkt + 8, CCCI_UART2_TX | seq << 16 | 1u << 31);
+ 		md_put32(pkt + 12, 0);
+ 		error = md_ring_send(MD_AT_Q, pkt, (uint32_t)n + 16, md_ms());
+ 		if (error == 0) {
+@@ -1403,6 +1473,7 @@ wp210_at_write(struct uio *uio)
+ 		}
+ 	}
+ 	lck_mtx_unlock(&md_mtx);
++	md_svc_poke();                      /* the answer comes soon: fast polling */
+ 	return error;
+ }
+ 
+@@ -1489,11 +1560,13 @@ md_start_listen(int answer)
+ 	printf("SWEET MD: let MD go: ret %#llx, boot status %#llx %#llx, boot slave %#llx\n", (unsigned long long)r[0],
+ 	    (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3]);
+ 	sweet_log_kick();
+-	/* listen: md 3 3 s, md 4 5 s, md 5 10 s, md 6 until md 9: the CCIF receive channels (2 ms; md 6 1 ms),
++	/* listen: md 3 3 s, md 4 5 s, md 5 10 s, md 6 until md 9: the CCIF receive channels (2 ms; md 6 1 ms,
++	 * 0345: 20 ms after 2 s without traffic),
+ 	 * ATF's boot status (100 ms; md 6 1 s) */
+ 	uint64_t s1 = ~0ull, s2 = ~0ull;
+ 	uint32_t hs1_at = 0, last = ~0u, exp = 0, until = answer > 1 ? 10000 : answer ? 5000 : 3000, step = answer ? 2 : 5;
+-	uint32_t next_status = 0, next_kick = 0, fs_warned = 0, ee_dumped = 0;
++	uint32_t next_status = 0, next_kick = 0, fs_warned = 0, ee_dumped = 0, last_busy = 0, idle_logged = 0;
++	int was_idle = 0;
+ 	md_answer_level = answer;
+ 	md_hs2 = 0;
+ 	memset(md_tx_seq, 0, sizeof(md_tx_seq));
+@@ -1513,6 +1586,11 @@ md_start_listen(int answer)
+ 		}
+ 		if (v & 0xffffu) {
+ 			md_wr(md_ccif_ap, APCCIF_ACK, v & 0xffffu);
++			last_busy = t;
++		}
++		if (md_svc_poked) {
++			md_svc_poked = 0;
++			last_busy = t;
+ 		}
+ 		if ((v & ~exp) >> 16) {
+ 			uint32_t nb = (v & ~exp) >> 16;
+@@ -1554,6 +1632,7 @@ md_start_listen(int answer)
+ 			if (!pending) {
+ 				continue;
+ 			}
++			last_busy = t;
+ 			if (answer >= 3 && q == MD_FS_Q) {
+ 				thread_wakeup((event_t)&md_fs_event);     /* sweetfsd reads it through /dev/sweetccci */
+ 				if (!md_fs_open && t >= fs_warned) {
+@@ -1582,7 +1661,14 @@ md_start_listen(int answer)
+ 			break;
+ 		}
+ 		if (answer >= 3) {
+-			md_sleep(&md_svc_event, 1);
++			int idle = hs1_at && t - last_busy >= MD_SVC_BUSY_MS;
++			if (idle && !was_idle && idle_logged < 3) {
++				idle_logged++;
++				printf("SWEET MD: %u ms: no modem traffic for %u ms: polling every %u ms until the next packet or write%s\n",
++				    t, MD_SVC_BUSY_MS, MD_SVC_IDLE_MS, idle_logged == 3 ? " (not logged again)" : "");
++			}
++			was_idle = idle;
++			md_sleep(&md_svc_event, idle ? MD_SVC_IDLE_MS : 1);
+ 		} else {
+ 			delay(step * 1000);
+ 		}
+@@ -1624,7 +1710,8 @@ static void
+ md_svc_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	int error = md_start_listen(3);
+-	printf("SWEET MD: modem service ended (%d) after %u ring packets, %u file requests\n", error, md_pkts, md_fs_reqs);
++	printf("SWEET MD: modem service ended (%d) after %u ring packets, %u file requests, %u system messages\n", error, md_pkts,
++	    md_fs_reqs, md_sys_msgs);
+ 	sweet_log_kick();
+ 	md_svc_run = 0;
+ 	md_svc_thread_live = 0;
+-- 
+2.43.0
+

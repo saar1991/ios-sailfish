@@ -23,8 +23,12 @@
  * mainline port's re-implementation (karagos01/plinius-mainline, ccci_fs.py, for MT6878); this is an
  * independent C implementation. Nothing of the files' contents is ever logged.
  *
- *   usage: sweetfsd [-d] [-v] [ROOT [DEVICE]]  (-d: detach into its own session, for ssh; DEVICE "-": fd 3,
- *                                              for tests)
+ *   usage: sweetfsd [-d] [-v] [-l LOG] [-m FILE] [ROOT [DEVICE]]
+ *            -d: detach into its own session (for ssh); -v: log every request;
+ *            -l LOG: log into LOG (the previous one is kept as LOG.1), for launchd;
+ *            -m FILE: once the device is open, start the modem ("md 6" to /dev/sweetctl) if FILE exists
+ *                     (the boot job: -m /var/mobile/modem/autostart);
+ *            DEVICE "-": fd 3, for tests
  *          sweetfsd --untar TAR ROOT          unpack the tar made by modem-nvram-copy.sh on Android into ROOT
  *                                             (regular files and folders only; prints counts, never content)
  */
@@ -1705,6 +1709,58 @@ untar(const char *tarp, const char *dest)
 	return 0;
 }
 
+/* -l: the previous run's log becomes LOG.1, this run writes LOG (stdout and stderr) */
+static int
+open_log(const char *path)
+{
+	char old[1100];
+	snprintf(old, sizeof(old), "%s.1", path);
+	if (rename(path, old) != 0 && errno != ENOENT) {
+		fprintf(stderr, "sweetfsd: rename %s: %s\n", path, strerror(errno));
+	}
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+	if (fd < 0) {
+		fprintf(stderr, "sweetfsd: open %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	fflush(stdout);
+	fflush(stderr);
+	dup2(fd, 1);
+	dup2(fd, 2);
+	if (fd > 2) {
+		close(fd);
+	}
+	return 0;
+}
+
+/* -m: the boot job starts the modem itself once /dev/sweetccci is open (so no file request is missed),
+ * but only while the switch file exists; "md 6" runs once per boot, EBUSY means it already ran */
+static void
+start_modem(const char *flag)
+{
+	struct stat st;
+	if (stat(flag, &st) != 0) {
+		logf_("modem autostart: %s not found, not starting the modem (start it with: echo md 6 > /dev/sweetctl)", flag);
+		return;
+	}
+	int fd = open("/dev/sweetctl", O_WRONLY);
+	if (fd < 0) {
+		logf_("modem autostart: open /dev/sweetctl: %s", strerror(errno));
+		return;
+	}
+	static const char cmd[] = "md 6\n";
+	ssize_t w = write(fd, cmd, sizeof(cmd) - 1);
+	int e = errno;
+	close(fd);
+	if (w == (ssize_t)(sizeof(cmd) - 1)) {
+		logf_("modem autostart: md 6 started the modem service");
+	} else if (w < 0 && e == EBUSY) {
+		logf_("modem autostart: the modem was already started in this boot");
+	} else {
+		logf_("modem autostart: md 6: %s", w < 0 ? strerror(e) : "short write");
+	}
+}
+
 static void
 on_signal(int sig)
 {
@@ -1722,13 +1778,20 @@ main(int argc, char **argv)
 		return untar(argv[2], argv[3]);
 	}
 	int detach = 0;
+	const char *logp = NULL, *autop = NULL;
 	for (; ai < argc && argv[ai][0] == '-' && argv[ai][1]; ai++) {
 		if (!strcmp(argv[ai], "-v")) {
 			verbose = 1;
 		} else if (!strcmp(argv[ai], "-d")) {
 			detach = 1;
+		} else if (!strcmp(argv[ai], "-l") && ai + 1 < argc) {
+			logp = argv[++ai];
+		} else if (!strcmp(argv[ai], "-m") && ai + 1 < argc) {
+			autop = argv[++ai];
 		} else {
-			break;
+			fprintf(stderr, "usage: sweetfsd [-d] [-v] [-l LOG] [-m AUTOSTART_FILE] [ROOT [DEVICE]]\n"
+			    "       sweetfsd --untar TAR ROOT\n");
+			return 2;
 		}
 	}
 	if (detach) {
@@ -1742,6 +1805,9 @@ main(int argc, char **argv)
 			return 0;
 		}
 		setsid();
+	}
+	if (logp && open_log(logp) != 0) {
+		return 1;
 	}
 	if (ai < argc) {
 		rt = argv[ai++];
@@ -1788,6 +1854,9 @@ main(int argc, char **argv)
 			}
 			sleep(1);
 		}
+	}
+	if (autop) {
+		start_modem(autop);
 	}
 	logf_("waiting for the modem's file requests");
 	static uint8_t pkt[PKT_MAX];
