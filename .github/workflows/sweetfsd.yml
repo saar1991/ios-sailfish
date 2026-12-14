@@ -4,6 +4,10 @@ name: sweetfsd
 # xnu 0341 passes through /dev/sweetccci, from a copy of Android's modem NVRAM on the phone).
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: runner label (macos-15-intel, macos-15, macos-14; whichever has a free machine)
+        default: macos-15-intel
   push:
     paths:
       - "tools/sweetfsd/**"
@@ -11,7 +15,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
