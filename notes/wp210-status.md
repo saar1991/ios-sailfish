@@ -2761,3 +2761,8 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   - "Initramfs unpacking failed: Decoding failed" for LK's appended ramdisks (harmless: our init is built in); "unable to open an initial console" (no /dev/console in the archive); early_ioremap leak WARN from the XAGR writer (harmless).
   - mtk-wdt: enabled, timeout 31 s, pinged by the kernel. pstore did not survive (the forced power-off to reach fastboot is a full PMIC reset); expdb did.
 - Fifth image (run 51974458215, nura-boot.img 56a6166e…): reg cells fixed, phy_set_mode(DEVICE) in mtu3 probe for peripheral mode, /dev/console.
+
+## 2026-12-26 Nura stage 1 done: SSH over USB works
+- Sixth image (PHY wake-up): tphy u2 port before power-on DTM0 0x2000000 DTM1 0 ACR6 0x4b2 (REV6 0); after: DTM1 0x24, ACR6 0x401004b2; device mode DTM1 0x226. Still no link: mtu3 MISC_CTRL 0x80000000 (mtu3_regs_init clears VBUS_FRC_EN/VBUS_ON; only the OTG role-switch path forces them). OTG_STS 0x16401640.
+- Seventh image (run 51978342137, nura-boot.img a9127bbd…): VBUS forced for peripheral-only + mediatek,force-vbus: MISC_CTRL 0x80000003, OTG_STS 0x16c016c0 (as under iOS), link opstate 0x12; ping and SSH to 192.168.7.2 work (Windows reuses the iOS-era adapter, no connect sound). Clean dmesg apart from the known harmless lines (LK ramdisk "Decoding failed", XAGR early_ioremap leak WARN, /sys/firmware/fdt CRC).
+- Dropbear makes a new host key each boot: ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL.
