@@ -19,9 +19,10 @@ fsum() { $BB sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 check() {
 	[ -x $BB ] || stop "$BB missing (Magisk's busybox, for direct reads)"
 	[ -b $D ] || stop "$D is not a block device"
-	size=$(blockdev --getsize64 $D) || stop "blockdev failed"
-	blocks=$((size / 4096))
-	echo "sdc: $size bytes = $blocks blocks of 4 KiB"
+	# Android's sh does 32-bit arithmetic: use the 512-byte sector count (fits), not the byte size
+	sectors=$(blockdev --getsz $D) || stop "blockdev failed"
+	blocks=$((sectors / 8))
+	echo "sdc: $sectors sectors of 512 bytes = $blocks blocks of 4 KiB"
 	[ $blocks -ge $((TAIL_LBA + 8)) ] || stop "sdc is smaller than the GPT says"
 	[ "$(fsum $T/gpt_main.bin)" = "$MAIN_NEW" ] || stop "$T/gpt_main.bin missing or not the original"
 	[ "$(fsum $T/gpt_tail.bin)" = "$TAIL_NEW" ] || stop "$T/gpt_tail.bin missing or not the original"

@@ -5,9 +5,9 @@
 #   adb pull /data/local/tmp/gpt-primary.bin && adb pull /data/local/tmp/gpt-backup.bin
 D=/dev/block/sdc
 O=/data/local/tmp
-size=$(blockdev --getsize64 $D) || { echo "STOP: blockdev failed"; exit 1; }
-blocks=$((size / 4096))
-echo "sdc: $size bytes = $blocks blocks of 4 KiB, last LBA $((blocks - 1))"
+sectors=$(blockdev --getsz $D) || { echo "STOP: blockdev failed"; exit 1; }   # 512-byte sectors: fits 32-bit sh math
+blocks=$((sectors / 8))
+echo "sdc: $sectors sectors = $blocks blocks of 4 KiB, last LBA $((blocks - 1))"
 dd if=$D of=$O/gpt-primary.bin bs=4096 count=8 2>/dev/null || { echo "STOP: primary read failed"; exit 1; }
 dd if=$D of=$O/gpt-backup.bin bs=4096 skip=$((blocks - 8)) count=8 2>/dev/null || { echo "STOP: backup read failed"; exit 1; }
 chmod 644 $O/gpt-primary.bin $O/gpt-backup.bin
