@@ -2781,3 +2781,8 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
 - MT6375 on i2c5 (DEV_INFO 0x72 rev 0x02), ADC only: VBAT 4.39 V full, charger input 5.06 V ↔ 0 when
   unplugged. IBAT reads 0 on battery power (charge current only) → real percentage needs the gauge.
 - Next: MT6685 RTC (base tree has an MT6685 MFD core, no RTC driver).
+- Clock (wp210-nura run 52007798195, 4984963b…): MT6685 RTC, base 0x580 on SPMI USID 9; the time
+  counter starts at +0x12 (sec, min, hour, dom, dow, mth, yea; 2 bytes each, year from 1968), UTC.
+  +0x0a..+0x11 read 0, so not the MT6358 offset 0x0a. rtc-mt6685 is read only; RTC_HCTOSYS sets the
+  system clock at 3.3 s. swclock then set it back to its saved shutdown time → replaced by osclock
+  (rootfs build and on the phone). Confirmed 21:12:41 UTC = PC time. Stage 2c done.
