@@ -2752,3 +2752,12 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
 - Found in the base kernel: xaga_i2c_power_on (postcore) rewrote GPIO 8/9/29-34/109-112/131/132/135 modes/pulls and i2c/spi clock muxes; skipped on the WP210 now, as is the mini-rdump marker clear.
 - Second image (wp210-nura run 51968787062, nura-boot.img 2162739e…): startup system built into the kernel as /nura-init; printk mirrored into log_store (0x7ffbf000, LK copies it to expdb); panics stay on screen 60 s (panel-kick drives frames from panic_blink and stops TOPRGU).
 - Root on slot b is back (Magisk app 31.1 reinstalled; boot_b untouched).
+
+## 2026-12-26 Nura stage 1: kernel and init run; log via expdb works
+- Third image (on-screen progress): green 30 / white 0254: all initcalls ran, init started; screen kept LK's frame.
+- Fourth image (init status on the panel, warm restart at 150 s): status 0101 (no /dev/fb0, UDC there, "not attached", dropbear up). The XAGR printk ring came back through expdb (LK copies log_store at the next boot): full kernel log.
+  - simplefb: "cannot reserve video memory at [mem 0xfebc7000-0xfebc6fff]", -ENOMEM; panel-kick -ENOMEM: mt6895.dtsi's root has #size-cells 1, our root-level reg entries used 2.
+  - mtu3 peripheral probe OK, pullup D+, host saw nothing: peripheral-only mtu3 never calls phy_set_mode(DEVICE) (IDDIG not forced).
+  - "Initramfs unpacking failed: Decoding failed" for LK's appended ramdisks (harmless: our init is built in); "unable to open an initial console" (no /dev/console in the archive); early_ioremap leak WARN from the XAGR writer (harmless).
+  - mtk-wdt: enabled, timeout 31 s, pinged by the kernel. pstore did not survive (the forced power-off to reach fastboot is a full PMIC reset); expdb did.
+- Fifth image (run 51974458215, nura-boot.img 56a6166e…): reg cells fixed, phy_set_mode(DEVICE) in mtu3 probe for peripheral mode, /dev/console.
