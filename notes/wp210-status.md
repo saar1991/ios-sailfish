@@ -2804,3 +2804,10 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   VBAT 4.39 V > CV 4.35 V (Android charges higher). Earlier "Nura does not charge" was wrong.
   TCPC 29cf:6375, ROLE_CTRL 0x0a (Rd/Rd, no DRP), CC_STATUS 0x14, POWER_STATUS 0x0c (VBUS present),
   POWER_CTRL 0x68 (VBUS monitor off). OTG_V 0x1c (5050 mV), OTG_C 0x33. ACM + NCM gadget works.
+- 2026-12-27 fast charging (wp210-nura run 52149971742, dbda80d2…): battery thermistor via MT6375
+  AUXADC BATON/VREF (1838 mV pull-up, 10 k NTC, 24 k pull-up) ≈ 28.6 C. mt6375-fg charge control:
+  ICHG 3000 at 10-45 C (0.9 A/4.25 V cool/warm, off <0/>55), CV ≤ 4.35 V, VBUS OVP was 14.5 V
+  already (code 3). tcpci_mt6375 managed mode + PD: PD charger → 2000 mA / floor 8500 mV (9 V);
+  PC → 1500 mA / 4400 mV. Pitfall: power_supply_get_by_reference matches the supply's PARENT
+  device node — power-supplies pointing at a child node deferred tcpc forever, MTU3 role stayed
+  none, USB link lost (2 images). Also tcpci_mt6375 passes INPUT_VOLTAGE_LIMIT in mV.
