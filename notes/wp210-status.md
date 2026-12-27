@@ -2786,3 +2786,14 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
   +0x0a..+0x11 read 0, so not the MT6358 offset 0x0a. rtc-mt6685 is read only; RTC_HCTOSYS sets the
   system clock at 3.3 s. swclock then set it back to its saved shutdown time → replaced by osclock
   (rootfs build and on the phone). Confirmed 21:12:41 UTC = PC time. Stage 2c done.
+
+## 2026-12-27: Nura fuel gauge (wp210-nura run 52068724578, e7467575…)
+
+- mt6375-fg (read only, only the FG read latch is written): current and coulomb counter agree
+  (-76 → -83 mAh in 112 s ≈ -225 mA mean). Units ×2 (LK: 20 A range, unit multiple 2). Power-on OCV
+  register already consumed by LK (not ready). Start estimate 99.4 % at 4356 mV / -306 mA.
+- ΔV/ΔI between -430 and -208 mA ≈ 45 mΩ (instant); 120 mΩ in the DT over-compensates the OCV
+  estimate → lower it (~60 mΩ).
+- FOUND: with USB connected the battery still discharges (-219 mA, charger ADC IBUS ~25 mA): the
+  charger is not supplying the system under Nura (no charger driver; LK's settings likely lost or
+  input limit low). Next: read the charger state (read only), then minimal charger control.
