@@ -2797,3 +2797,10 @@ Implementation: `wf_fw_on()` in sweet_keys.c after stages A-C (`wf_mcu_on(1)` ke
 - FOUND: with USB connected the battery still discharges (-219 mA, charger ADC IBUS ~25 mA): the
   charger is not supplying the system under Nura (no charger driver; LK's settings likely lost or
   input limit low). Next: read the charger state (read only), then minimal charger control.
+- 2026-12-27 nura-usbinfo (run 52072400390, c2a0b7ba…; startup system after a forced restart left
+  the rescue flag): CHG_TOP1 0xb3 (charging, buck on, no HZ, OTG off), AICR 0x4e = 2000 mA, MIVR
+  4500 mV, CV 0x2d = 4350 mV, ICHG 0x28 = 2000 mA, IEOC 150 mA TE off, WDT off, timer on 10 h,
+  state EOC, BC1.2 port 0x0e (CDP). So charging works on LK's settings; the -220 mA with USB in was
+  VBAT 4.39 V > CV 4.35 V (Android charges higher). Earlier "Nura does not charge" was wrong.
+  TCPC 29cf:6375, ROLE_CTRL 0x0a (Rd/Rd, no DRP), CC_STATUS 0x14, POWER_STATUS 0x0c (VBUS present),
+  POWER_CTRL 0x68 (VBUS monitor off). OTG_V 0x1c (5050 mV), OTG_C 0x33. ACM + NCM gadget works.
